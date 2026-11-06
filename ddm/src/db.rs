@@ -66,16 +66,27 @@ impl Db {
         self.imported_matching(|r| r.nexthop == nexthop)
     }
 
-    pub fn imported_count(&self) -> usize {
-        lock!(self.data).imported.len()
+    /// The number of imported routes learned from the peer at `nexthop`.
+    pub fn imported_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        lock!(self.data)
+            .imported
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn imported_tunnel(&self) -> HashSet<TunnelRoute> {
         lock!(self.data).imported_tunnel.clone()
     }
 
-    pub fn imported_tunnel_count(&self) -> usize {
-        lock!(self.data).imported_tunnel.len()
+    /// The number of imported tunnel routes learned from the peer at
+    /// `nexthop`.
+    pub fn imported_tunnel_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        lock!(self.data)
+            .imported_tunnel
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn import(&self, r: &HashSet<Route>) {

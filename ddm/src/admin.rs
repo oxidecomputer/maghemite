@@ -7,6 +7,7 @@ use crate::defaults::{
     DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL,
 };
+use crate::oxstats::StatsServer;
 use crate::sm::{
     AdminEvent, Event, Interface, InterfaceState, PrefixSet, SessionStats,
     SmContext, StateMachine,
@@ -14,13 +15,17 @@ use crate::sm::{
 use camino::Utf8PathBuf;
 use ddm_api::DdmAdminApi;
 use ddm_api::ddm_admin_api_mod;
-use ddm_api_types::admin::{EnableStatsRequest, ExpirePathParams, PrefixMap};
+use ddm_api_types::admin::{
+    EnableStatsRequest, ExpirePathParams, PrefixMap, StatsProducer,
+};
 use ddm_api_types::db::{PeerInfo, RouterKind, TunnelRoute};
 use ddm_api_types::exchange::PathVector;
 use ddm_api_types::external_peers::ExternalPeers;
 use ddm_api_types::net::TunnelOrigin;
+use ddm_api_types_versions::v4;
 use dropshot::ApiDescription;
 use dropshot::ApiDescriptionBuildErrors;
+use dropshot::ClientErrorStatusCode;
 use dropshot::ConfigDropshot;
 use dropshot::ConfigLogging;
 use dropshot::ConfigLoggingLevel;
@@ -43,7 +48,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SendError, Sender, channel};
 use std::time::Duration;
 use tokio::spawn;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub const DDM_STATS_PORT: u16 = 8001;
@@ -61,7 +65,7 @@ pub struct ApiHandlerContext {
     pub db: Db,
     pub stats: Arc<RouterStats>,
     pub peers: IdOrdMap<SmContext>,
-    pub stats_handler: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub stats_handler: Arc<Mutex<Option<StatsServer>>>,
     pub tunables: Tunables,
     pub router_kind: RouterKind,
     pub rack_id: Option<Uuid>,
@@ -93,6 +97,9 @@ enum AdminError {
     #[error("address object {0} is in use by a non-external peer")]
     AddressObjectInUse(String),
 
+    #[error("stats are not enabled")]
+    StatsDisabled,
+
     #[error("admin event send: sending on a closed channel")]
     EventSend,
 
@@ -115,6 +122,15 @@ impl From<AdminError> for HttpError {
             AdminError::UnsupportedRouterKind(_)
             | AdminError::AddressObjectInUse(_) => {
                 Self::for_bad_request(None, msg)
+            }
+            AdminError::StatsDisabled => {
+                // Unlike for_not_found, this sends the message to the
+                // client, so it learns why nothing was found.
+                Self::for_client_error(
+                    None,
+                    ClientErrorStatusCode::NOT_FOUND,
+                    msg,
+                )
             }
             AdminError::EventSend | AdminError::StatsServer(_) => {
                 Self::for_internal_error(msg)
@@ -228,21 +244,38 @@ impl DdmAdminApi for DdmAdminApiImpl {
 
     async fn get_peers(
         ctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseOk<HashMap<u32, PeerInfo>>, HttpError> {
+    ) -> Result<HttpResponseOk<HashMap<String, PeerInfo>>, HttpError> {
+        let ctx = lock!(ctx.context());
+        Ok(HttpResponseOk(
+            ctx.peers
+                .iter()
+                .map(|sm| {
+                    (
+                        sm.config.aobj_name.clone(),
+                        sm.iface.snapshot().peer_info(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    async fn get_peers_v4(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashMap<u32, v4::db::PeerInfo>>, HttpError> {
         let ctx = lock!(ctx.context());
         let mut result = HashMap::new();
         for sm in ctx.peers.iter() {
             let iface = sm.iface.snapshot();
-            let Some((status, peer)) = iface.peer() else {
+            let Some(peer) = iface.peer() else {
                 continue;
             };
-            let if_index = iface.if_index;
+            let elapsed = iface.last_fsm_state_change.elapsed();
             result.insert(
-                if_index,
-                PeerInfo {
-                    status,
+                iface.if_index,
+                v4::db::PeerInfo {
+                    status: v4::db::PeerStatus::Exchange(elapsed),
                     addr: peer.addr,
-                    host: peer.hostname,
+                    host: peer.hostname.clone(),
                     kind: peer.kind,
                 },
             );
@@ -454,11 +487,20 @@ impl DdmAdminApi for DdmAdminApiImpl {
         let ctx = lock!(ctx.context());
         let mut jh = lock!(ctx.stats_handler);
         if let Some(ref h) = *jh {
-            h.abort();
+            h.handle.abort();
         }
         *jh = None;
 
         Ok(HttpResponseUpdatedNoContent())
+    }
+
+    async fn get_stats_producer(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<StatsProducer>, HttpError> {
+        let ctx = lock!(ctx.context());
+        let server = lock!(ctx.stats_handler);
+        let server = server.as_ref().ok_or(AdminError::StatsDisabled)?;
+        Ok(HttpResponseOk(server.producer.clone()))
     }
 
     async fn set_external_peers(

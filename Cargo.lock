@@ -1434,6 +1434,7 @@ dependencies = [
  "chrono",
  "ddm-api",
  "ddm-api-types",
+ "ddm-api-types-versions",
  "ddm-protocol",
  "dpd-client",
  "dropshot 0.18.0",
@@ -1531,12 +1532,15 @@ dependencies = [
  "ddm-api-types-versions",
  "mg-common",
  "oxide-tokio-rt",
+ "oximeter",
  "oxnet",
+ "reqwest 0.13.5",
  "slog",
  "slog-async",
  "slog-envlogger",
  "slog-term",
  "tabwriter",
+ "uuid",
 ]
 
 [[package]]
