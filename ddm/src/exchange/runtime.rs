@@ -8,11 +8,11 @@
 //! forwarding platform via [`crate::sys`]. illumos-only.
 
 use super::ExchangeError;
-use crate::db::{Route, effective_route_set};
+use crate::db::{Route, TunnelRoute, effective_route_set};
 use crate::discovery::Version;
 use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
 use crate::{err, inf, wrn};
-use ddm_api_types::db::{RouterKind, TunnelRoute};
+use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
 use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
@@ -68,7 +68,10 @@ pub(crate) fn announce_tunnel(
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::TunnelUpdate::announce(
-        endpoints.into_iter().map(Into::into).collect(),
+        endpoints
+            .into_iter()
+            .map(|x| x.to_wire(vec![ctx.router_id.clone()]))
+            .collect(),
     );
     send_update(ctx, config, update.into(), peer, rt, log)
 }
@@ -94,7 +97,10 @@ pub(crate) fn withdraw_tunnel(
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::TunnelUpdate::withdraw(
-        endpoints.into_iter().map(Into::into).collect(),
+        endpoints
+            .into_iter()
+            .map(|x| x.to_wire(vec![ctx.router_id.clone()]))
+            .collect(),
     );
     send_update(ctx, config, update.into(), peer, rt, log)
 }
@@ -157,7 +163,10 @@ pub(crate) fn pull(
     stop: Arc<AtomicBool>,
 ) -> Result<(), ExchangeError> {
     let pr: v3::PullResponse = match peer.version {
-        Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
+        Version::V2 => v3::PullResponse::from_v2(
+            do_pull_v2(ctx, peer.addr, &rt)?,
+            &peer.hostname,
+        ),
         Version::V3 => do_pull(ctx, peer.addr, &rt)?,
     };
 
@@ -338,8 +347,8 @@ async fn push_handler_v2(
     ctx: RequestContext<Arc<ExchangeHandlerContext>>,
     request: TypedBody<v2::Update>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-    let update_v2 = request.into_inner();
-    let update = v3::Update::from(update_v2);
+    let peer = &ctx.context().peer.hostname;
+    let update = v3::Update::from_v2(request.into_inner(), peer);
     push_handler_common(ctx, update).await
 }
 
@@ -416,11 +425,13 @@ async fn pull_handler_common(
             pv.path.push(ctx.ctx.router_id.clone());
             underlay.insert(pv);
         }
-        for route in &ctx.ctx.db.imported_tunnel() {
+        for route in ctx.ctx.db.imported_tunnel() {
             if route.nexthop == ctx.peer.addr {
                 continue;
             }
-            tunnel.insert(route.origin.into());
+            let mut tv = v3::TunnelOrigin::from(route);
+            tv.path.push(ctx.ctx.router_id.clone());
+            tunnel.insert(tv);
         }
     }
     let originated = ctx.ctx.db.originated();
@@ -433,7 +444,11 @@ async fn pull_handler_common(
     }
 
     let originated_tunnel = ctx.ctx.db.originated_tunnel();
-    tunnel.extend(originated_tunnel.into_iter().map(v3::TunnelOrigin::from));
+    tunnel.extend(
+        originated_tunnel
+            .into_iter()
+            .map(|x| x.to_wire(vec![ctx.ctx.router_id.clone()])),
+    );
 
     Ok(HttpResponseOk(v3::PullResponse {
         underlay: if underlay.is_empty() {
@@ -461,6 +476,15 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
                 ctx.log,
                 ctx.config.if_name,
                 "loop detected: dropping announcement: {x:?}"
+            );
+        }
+    }
+    if let (Some(t), Some(s)) = (&update.tunnel, &sans_loops.tunnel) {
+        for x in t.announce.difference(&s.announce) {
+            wrn!(
+                ctx.log,
+                ctx.config.if_name,
+                "loop detected: dropping tunnel announcement: {x:?}"
             );
         }
     }
@@ -505,18 +529,12 @@ fn handle_tunnel_update(
     let before = effective_route_set(&db.imported_tunnel());
 
     for x in &update.announce {
-        import.insert(TunnelRoute {
-            origin: x.into(),
-            nexthop: peer.addr,
-        });
+        import.insert(TunnelRoute::received(x, peer.addr));
     }
     db.import_tunnel(&import);
 
     for x in &update.withdraw {
-        remove.insert(TunnelRoute {
-            origin: x.into(),
-            nexthop: peer.addr,
-        });
+        remove.insert(TunnelRoute::received(x, peer.addr));
     }
     db.delete_import_tunnel(&remove);
 
@@ -528,8 +546,8 @@ fn handle_tunnel_update(
 
     let after = effective_route_set(&db.imported_tunnel());
 
-    let to_add = after.difference(&before).copied().collect();
-    let to_del = before.difference(&after).copied().collect();
+    let to_add = after.difference(&before).cloned().collect();
+    let to_del = before.difference(&after).cloned().collect();
 
     if let Err(e) =
         crate::sys::add_tunnel_routes(&ctx.log, &ctx.config.if_name, &to_add)
