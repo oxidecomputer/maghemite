@@ -77,10 +77,11 @@ impl IllumosBackend {
                 self.log,
                 "[{}] adding route {} -> {}", r.ifname, r.dest, r.gw,
             );
-            match libnet::ensure_route_present(
-                IpNet::V6(r.dest),
-                IpAddr::V6(r.gw),
+            match libnet::ensure_route_present::<libnet::Ipv6>(
+                r.dest,
+                r.gw,
                 Some(r.ifname.as_str().to_string()),
+                None,
             ) {
                 Ok(()) => {
                     info!(
@@ -116,9 +117,9 @@ impl IllumosBackend {
                 "[{}] removing route {} -> {}", r.ifname, r.dest, r.gw,
             );
 
-            match libnet::delete_route(
-                IpNet::V6(r.dest),
-                IpAddr::V6(r.gw),
+            match libnet::delete_route::<libnet::Ipv6>(
+                r.dest,
+                r.gw,
                 Some(r.ifname.as_str().to_string()),
             ) {
                 Ok(()) => {
@@ -131,12 +132,9 @@ impl IllumosBackend {
                     );
                 }
                 // The routing socket returns ESRCH when the route is already
-                // gone; don't report it as a failure or callers will keep
-                // retrying the removal. ESRCH has no stable io::ErrorKind
-                // mapping, so match on the raw errno.
-                Err(libnet::route::Error::IoError(e))
-                    if e.raw_os_error() == Some(libc::ESRCH) =>
-                {
+                // gone, which libnet reports as DoesNotExist; don't report it
+                // as a failure or callers will keep retrying the removal.
+                Err(libnet::route::Error::DoesNotExist) => {
                     info!(
                         self.log,
                         "[{}] route {} -> {} already removed",
