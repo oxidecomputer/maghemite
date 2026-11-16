@@ -33,7 +33,7 @@ struct Desired {
 impl Desired {
     fn new(data: &DbData) -> Self {
         Self {
-            underlay: desired_underlay(&data.imported),
+            underlay: desired_underlay(data),
             tunnel: effective_route_set(&data.imported_tunnel)
                 .iter()
                 .map(|r| r.origin)

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 pub struct Update {
     pub underlay: Option<UnderlayUpdate>,
+    pub bootstrap: Option<BootstrapUpdate>,
     pub tunnel: Option<TunnelUpdate>,
 }
 
@@ -23,19 +24,25 @@ impl Update {
     /// path, because they have already gone through that router.
     pub fn break_loops(&self, router_id: &str) -> Self {
         // compilation barrier. a new route class must be checked here.
-        let Self { underlay, tunnel } = self;
+        let Self {
+            underlay,
+            bootstrap,
+            tunnel,
+        } = self;
         Self {
             underlay: underlay.as_ref().map(|u| u.break_loops(router_id)),
+            bootstrap: bootstrap.as_ref().map(|b| b.break_loops(router_id)),
             tunnel: tunnel.as_ref().map(|t| t.break_loops(router_id)),
         }
     }
 
-    /// Build an `Update` whose underlay/tunnel halves carry the announcements
-    /// from `pr`. Used by [`pull`] to project a pull response back into the
-    /// update event stream.
+    /// Build an `Update` whose underlay/bootstrap/tunnel halves carry the
+    /// announcements from `pr`. Used by [`pull`] to project a pull response
+    /// back into the update event stream.
     pub fn announce(pr: PullResponse) -> Self {
         Self {
             underlay: pr.underlay.map(UnderlayUpdate::announce),
+            bootstrap: pr.bootstrap.map(BootstrapUpdate::announce),
             tunnel: pr.tunnel.map(TunnelUpdate::announce),
         }
     }
@@ -43,8 +50,13 @@ impl Update {
     /// Whether this update announces or withdraws nothing.
     pub fn is_empty(&self) -> bool {
         // compilation barrier. a new route class must be checked here.
-        let Self { underlay, tunnel } = self;
+        let Self {
+            underlay,
+            bootstrap,
+            tunnel,
+        } = self;
         underlay.as_ref().is_none_or(UnderlayUpdate::is_empty)
+            && bootstrap.as_ref().is_none_or(BootstrapUpdate::is_empty)
             && tunnel.as_ref().is_none_or(TunnelUpdate::is_empty)
     }
 }
@@ -52,6 +64,7 @@ impl Update {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 pub struct PullResponse {
     pub underlay: Option<HashSet<PathVector>>,
+    pub bootstrap: Option<HashSet<PathVector>>,
     pub tunnel: Option<HashSet<TunnelOrigin>>,
 }
 
@@ -59,6 +72,138 @@ pub struct PullResponse {
 pub struct UnderlayUpdate {
     pub announce: HashSet<PathVector>,
     pub withdraw: HashSet<PathVector>,
+}
+
+impl UnderlayUpdate {
+    /// Whether this update announces or withdraws nothing.
+    pub fn is_empty(&self) -> bool {
+        self.announce.is_empty() && self.withdraw.is_empty()
+    }
+
+    pub fn announce(prefixes: HashSet<PathVector>) -> Self {
+        Self {
+            announce: prefixes,
+            ..Default::default()
+        }
+    }
+    pub fn withdraw(prefixes: HashSet<PathVector>) -> Self {
+        Self {
+            withdraw: prefixes,
+            ..Default::default()
+        }
+    }
+    pub fn with_path_element(&self, element: String) -> Self {
+        Self {
+            announce: self
+                .announce
+                .iter()
+                .map(|x| {
+                    let mut pv = x.clone();
+                    pv.path.push(element.clone());
+                    pv
+                })
+                .collect(),
+            withdraw: self
+                .withdraw
+                .iter()
+                .map(|x| {
+                    let mut pv = x.clone();
+                    pv.path.push(element.clone());
+                    pv
+                })
+                .collect(),
+        }
+    }
+    pub fn break_loops(&self, hostname: &str) -> Self {
+        Self {
+            announce: self
+                .announce
+                .iter()
+                .filter(|x| !x.path.iter().any(|h| h == hostname))
+                .cloned()
+                .collect(),
+            withdraw: self.withdraw.clone(),
+        }
+    }
+}
+
+impl From<UnderlayUpdate> for Update {
+    fn from(u: UnderlayUpdate) -> Self {
+        Update {
+            underlay: Some(u),
+            bootstrap: None,
+            tunnel: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
+pub struct BootstrapUpdate {
+    pub announce: HashSet<PathVector>,
+    pub withdraw: HashSet<PathVector>,
+}
+
+impl BootstrapUpdate {
+    /// Whether this update announces or withdraws nothing.
+    pub fn is_empty(&self) -> bool {
+        self.announce.is_empty() && self.withdraw.is_empty()
+    }
+
+    pub fn announce(prefixes: HashSet<PathVector>) -> Self {
+        Self {
+            announce: prefixes,
+            ..Default::default()
+        }
+    }
+    pub fn withdraw(prefixes: HashSet<PathVector>) -> Self {
+        Self {
+            withdraw: prefixes,
+            ..Default::default()
+        }
+    }
+    pub fn with_path_element(&self, element: String) -> Self {
+        Self {
+            announce: self
+                .announce
+                .iter()
+                .map(|x| {
+                    let mut pv = x.clone();
+                    pv.path.push(element.clone());
+                    pv
+                })
+                .collect(),
+            withdraw: self
+                .withdraw
+                .iter()
+                .map(|x| {
+                    let mut pv = x.clone();
+                    pv.path.push(element.clone());
+                    pv
+                })
+                .collect(),
+        }
+    }
+    pub fn break_loops(&self, hostname: &str) -> Self {
+        Self {
+            announce: self
+                .announce
+                .iter()
+                .filter(|x| !x.path.iter().any(|h| h == hostname))
+                .cloned()
+                .collect(),
+            withdraw: self.withdraw.clone(),
+        }
+    }
+}
+
+impl From<BootstrapUpdate> for Update {
+    fn from(b: BootstrapUpdate) -> Self {
+        Update {
+            underlay: None,
+            bootstrap: Some(b),
+            tunnel: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
@@ -74,6 +219,7 @@ impl TunnelUpdate {
             ..Default::default()
         }
     }
+
     pub fn withdraw(prefixes: HashSet<TunnelOrigin>) -> Self {
         Self {
             withdraw: prefixes,
@@ -116,6 +262,16 @@ impl TunnelUpdate {
     }
 }
 
+impl From<TunnelUpdate> for Update {
+    fn from(t: TunnelUpdate) -> Self {
+        Update {
+            underlay: None,
+            bootstrap: None,
+            tunnel: Some(t),
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
 )]
@@ -136,77 +292,6 @@ pub struct TunnelOrigin {
     /// The routers this route was advertised through, starting with its
     /// originator. Each router appends itself before advertising the route.
     pub path: Vec<String>,
-}
-
-impl UnderlayUpdate {
-    pub fn announce(prefixes: HashSet<PathVector>) -> Self {
-        Self {
-            announce: prefixes,
-            ..Default::default()
-        }
-    }
-    pub fn withdraw(prefixes: HashSet<PathVector>) -> Self {
-        Self {
-            withdraw: prefixes,
-            ..Default::default()
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.announce.is_empty() && self.withdraw.is_empty()
-    }
-
-    pub fn with_path_element(&self, element: String) -> Self {
-        Self {
-            announce: self
-                .announce
-                .iter()
-                .map(|x| {
-                    let mut pv = x.clone();
-                    pv.path.push(element.clone());
-                    pv
-                })
-                .collect(),
-            withdraw: self
-                .withdraw
-                .iter()
-                .map(|x| {
-                    let mut pv = x.clone();
-                    pv.path.push(element.clone());
-                    pv
-                })
-                .collect(),
-        }
-    }
-    pub fn break_loops(&self, hostname: &str) -> Self {
-        Self {
-            announce: self
-                .announce
-                .iter()
-                .filter(|x| !x.path.iter().any(|h| h == hostname))
-                .cloned()
-                .collect(),
-            withdraw: self.withdraw.clone(),
-        }
-    }
-}
-
-impl From<UnderlayUpdate> for Update {
-    fn from(u: UnderlayUpdate) -> Self {
-        Update {
-            underlay: Some(u),
-            tunnel: None,
-        }
-    }
-}
-
-impl From<TunnelUpdate> for Update {
-    fn from(t: TunnelUpdate) -> Self {
-        Update {
-            underlay: None,
-            tunnel: Some(t),
-        }
-    }
 }
 
 #[cfg(test)]

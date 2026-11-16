@@ -15,6 +15,7 @@ use crate::sm::{
     SmContext,
 };
 use crate::{err, inf, wrn};
+use ddm_api_types::admin::PrefixKind;
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
 use ddm_protocol::{v2, v3};
@@ -63,6 +64,18 @@ pub(crate) fn announce_underlay(
     send_update(ctx, config, update.into(), peer, rt, log)
 }
 
+pub(crate) fn announce_bootstrap(
+    ctx: &SmContext,
+    config: Config,
+    prefixes: HashSet<v3::PathVector>,
+    peer: &PeerIdentity,
+    rt: Arc<tokio::runtime::Handle>,
+    log: Logger,
+) -> Result<(), ExchangeError> {
+    let update = v3::BootstrapUpdate::announce(prefixes);
+    send_update(ctx, config, update.into(), peer, rt, log)
+}
+
 pub(crate) fn announce_tunnel(
     ctx: &SmContext,
     config: Config,
@@ -89,6 +102,18 @@ pub(crate) fn withdraw_underlay(
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::UnderlayUpdate::withdraw(prefixes);
+    send_update(ctx, config, update.into(), peer, rt, log)
+}
+
+pub(crate) fn withdraw_bootstrap(
+    ctx: &SmContext,
+    config: Config,
+    prefixes: HashSet<v3::PathVector>,
+    peer: &PeerIdentity,
+    rt: Arc<tokio::runtime::Handle>,
+    log: Logger,
+) -> Result<(), ExchangeError> {
+    let update = v3::BootstrapUpdate::withdraw(prefixes);
     send_update(ctx, config, update.into(), peer, rt, log)
 }
 
@@ -444,10 +469,11 @@ async fn pull_handler_common(
     let ctx = ctx.context();
 
     let mut underlay = HashSet::new();
+    let mut bootstrap = HashSet::new();
     let mut tunnel = HashSet::new();
 
     if ctx.tx_allowances.redistributed {
-        for route in &ctx.ctx.db.imported() {
+        for route in &ctx.ctx.db.imported_underlay() {
             // don't redistribute prefixes to their originators
             if route.nexthop == ctx.peer.addr {
                 continue;
@@ -459,6 +485,17 @@ async fn pull_handler_common(
             pv.path.push(ctx.ctx.router_id.clone());
             underlay.insert(pv);
         }
+        for route in &ctx.ctx.db.imported_bootstrap() {
+            if route.nexthop == ctx.peer.addr {
+                continue;
+            }
+            let mut pv = v3::PathVector {
+                destination: route.destination,
+                path: route.path.clone(),
+            };
+            pv.path.push(ctx.ctx.router_id.clone());
+            bootstrap.insert(pv);
+        }
         for route in ctx.ctx.db.imported_tunnel() {
             if route.nexthop == ctx.peer.addr {
                 continue;
@@ -468,14 +505,26 @@ async fn pull_handler_common(
             tunnel.insert(tv);
         }
     }
+
     if ctx.tx_allowances.underlay {
-        let originated = ctx.ctx.db.originated();
+        let originated = ctx.ctx.db.originated_underlay();
         for prefix in &originated {
             let pv = v3::PathVector {
                 destination: *prefix,
                 path: vec![ctx.ctx.router_id.clone()],
             };
             underlay.insert(pv);
+        }
+    }
+
+    if ctx.tx_allowances.bootstrap {
+        let originated = ctx.ctx.db.originated_bootstrap();
+        for prefix in &originated {
+            let pv = v3::PathVector {
+                destination: *prefix,
+                path: vec![ctx.ctx.router_id.clone()],
+            };
+            bootstrap.insert(pv);
         }
     }
 
@@ -503,6 +552,11 @@ async fn pull_handler_common(
         } else {
             Some(underlay)
         },
+        bootstrap: if bootstrap.is_empty() {
+            None
+        } else {
+            Some(bootstrap)
+        },
         tunnel: if tunnel.is_empty() {
             None
         } else {
@@ -522,7 +576,16 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
             wrn!(
                 ctx.log,
                 ctx.config.if_name,
-                "loop detected: dropping announcement: {x:?}"
+                "loop detected: dropping underlay announcement: {x:?}"
+            );
+        }
+    }
+    if let (Some(b), Some(s)) = (&update.bootstrap, &sans_loops.bootstrap) {
+        for x in b.announce.difference(&s.announce) {
+            wrn!(
+                ctx.log,
+                ctx.config.if_name,
+                "loop detected: dropping bootstrap announcement: {x:?}"
             );
         }
     }
@@ -542,7 +605,23 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     }
 
     if let Some(underlay_update) = &update.underlay {
-        handle_underlay_update(underlay_update, ctx, peer);
+        handle_standard_update(
+            PrefixKind::Underlay,
+            &underlay_update.announce,
+            &underlay_update.withdraw,
+            ctx,
+            peer,
+        );
+    }
+
+    if let Some(bootstrap_update) = &update.bootstrap {
+        handle_standard_update(
+            PrefixKind::Bootstrap,
+            &bootstrap_update.announce,
+            &bootstrap_update.withdraw,
+            ctx,
+            peer,
+        );
     }
 
     if let Some(tunnel_update) = &update.tunnel {
@@ -552,9 +631,9 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     // distribute updates, unless there is nothing to distribute
 
     if ctx.config.kind == RouterKind::Transit
-        && let Err(e) = ctx
-            .tx
-            .send(Event::Peer(PeerEvent::Redistribute(update.clone())))
+        && let Err(e) = ctx.tx.send(Event::Peer(PeerEvent::Redistribute(
+            Box::new(update.clone()),
+        )))
     {
         wrn!(
             ctx.log,
@@ -584,32 +663,39 @@ fn handle_tunnel_update(
     db.delete_import_tunnel(&remove);
 }
 
-fn handle_underlay_update(
-    update: &v3::UnderlayUpdate,
+fn handle_standard_update(
+    kind: PrefixKind,
+    announce: &HashSet<PathVector>,
+    withdraw: &HashSet<PathVector>,
     ctx: &SmContext,
     peer: &PeerIdentity,
 ) {
-    let mut import = HashSet::new();
     let db = &ctx.db;
 
-    for prefix in &update.announce {
+    let mut import = HashSet::new();
+    for prefix in announce {
         import.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.if_name.clone(),
+            addrobj_name: ctx.config.addrobj_name.clone(),
             path: prefix.path.clone(),
+            kind,
         });
     }
-    db.import(&import);
+    match kind {
+        PrefixKind::Underlay => db.import_underlay(&import),
+        PrefixKind::Bootstrap => db.import_bootstrap(&import),
+    }
 
-    let mut withdraw = HashSet::new();
-    for prefix in &update.withdraw {
-        withdraw.insert(Route {
+    let mut delete = HashSet::new();
+    for prefix in withdraw {
+        delete.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.if_name.clone(),
+            addrobj_name: ctx.config.addrobj_name.clone(),
             path: prefix.path.clone(),
+            kind,
         });
     }
-    db.delete_import(&withdraw);
+    db.delete_import(kind, &delete);
 }

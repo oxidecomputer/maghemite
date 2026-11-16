@@ -14,6 +14,7 @@
 //! reconciler handles them; transits keep tunnel routes in the RIB for
 //! redistribution.
 
+use crate::db::DbData;
 use ddm_lower::{InterfaceName, Route};
 use derive_more::Display;
 use std::collections::HashSet;
@@ -34,18 +35,23 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The underlay routes implied by a [`DbData`] snapshot.
 ///
-/// The db tracks imported routes per path, but the dataplane only knows
-/// (destination, nexthop) vectors. The conversion drops the path and the set
-/// collapses the duplicates.
-pub(crate) fn desired_underlay(
-    imported: &HashSet<crate::db::Route>,
-) -> HashSet<Route> {
-    imported
+/// The db tracks imported underlay and bootstrap routes per path, but the
+/// dataplane only knows (destination, nexthop) vectors, and forwards both
+/// kinds of route the same way. The conversion drops the path and kind, and
+/// the set collapses the duplicates.
+pub(crate) fn desired_underlay(data: &DbData) -> HashSet<Route> {
+    data.imported_underlay
         .iter()
+        .chain(&data.imported_bootstrap)
         .map(|r| Route {
             dest: r.destination.clear_host(),
             gw: r.nexthop,
-            ifname: InterfaceName::new(r.ifname.clone()),
+            // An illumos address object is named <interface>/<tag>.
+            ifname: InterfaceName::new(
+                r.addrobj_name
+                    .split_once('/')
+                    .map_or(r.addrobj_name.as_str(), |(ifname, _)| ifname),
+            ),
         })
         .collect()
 }
@@ -61,24 +67,29 @@ enum ReconcilerTrigger {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::db::DbData;
+    use ddm_api_types::admin::PrefixKind;
     use pretty_assertions::assert_eq;
 
     #[test]
     fn test_desired_underlay_collapses_paths() {
         let mut data = DbData::default();
-        // Two imported routes that differ only in path map to the same
-        // dataplane route.
-        for path in [vec!["a".to_string()], vec!["b".to_string()]] {
-            data.imported.insert(crate::db::Route {
-                destination: "fd00:1::/64".parse().unwrap(),
-                nexthop: "fe80::1".parse().unwrap(),
-                ifname: "cxgbe0".to_string(),
-                path,
-            });
-        }
+        // Imported routes that differ only in path or kind map to the same
+        // dataplane route, on the interface of their address object.
+        let route = |path: &str, kind| crate::db::Route {
+            destination: "fd00:1::/64".parse().unwrap(),
+            nexthop: "fe80::1".parse().unwrap(),
+            addrobj_name: "cxgbe0/ll".to_string(),
+            path: vec![path.to_string()],
+            kind,
+        };
+        data.imported_underlay
+            .insert(route("a", PrefixKind::Underlay));
+        data.imported_underlay
+            .insert(route("b", PrefixKind::Underlay));
+        data.imported_bootstrap
+            .insert(route("a", PrefixKind::Bootstrap));
 
-        let desired = desired_underlay(&data.imported);
+        let desired = desired_underlay(&data);
         let expected = HashSet::from([Route {
             dest: "fd00:1::/64".parse().unwrap(),
             gw: "fe80::1".parse().unwrap(),
@@ -91,11 +102,12 @@ mod test {
     fn test_desired_underlay_clears_host_bits() {
         let mut data = DbData::default();
         for dest in ["fd80:252f:7f85:13f0::1/64", "fd80:252f:7f85:13f0::/64"] {
-            data.imported.insert(crate::db::Route {
+            data.imported_underlay.insert(crate::db::Route {
                 destination: dest.parse().unwrap(),
                 nexthop: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
-                ifname: "vioif1".to_string(),
+                addrobj_name: "vioif1/ll".to_string(),
                 path: vec!["a".to_string()],
+                kind: PrefixKind::Underlay,
             });
         }
 
@@ -104,6 +116,6 @@ mod test {
             gw: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
             ifname: InterfaceName::new("vioif1"),
         }]);
-        assert_eq!(desired_underlay(&data.imported), expected);
+        assert_eq!(desired_underlay(&data), expected);
     }
 }

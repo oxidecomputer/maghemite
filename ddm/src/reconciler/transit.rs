@@ -65,7 +65,7 @@ impl TransitReconciler {
                     ReconcilerTrigger::WatchNotification
                 }
             };
-            let desired = desired_underlay(&rx.borrow_and_update().imported);
+            let desired = desired_underlay(&rx.borrow_and_update());
             self.reconcile(desired, trigger).await;
         }
     }

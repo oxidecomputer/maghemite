@@ -1,5 +1,6 @@
 use std::{collections::HashMap, net::Ipv6Addr, sync::Arc};
 
+use ddm_api_types_versions::latest::admin::{OriginatedPrefix, PrefixKind};
 use ddm_api_types_versions::latest::net::TunnelOrigin;
 use dpd_client::types::{
     Ipv4Route, Ipv6Route, LinkId, LinkState, PortId, PortMedia, PortPrbsMode,
@@ -65,7 +66,10 @@ async fn sync_prefix_test() {
         assert_eq!(dpd.v4_routes.lock().unwrap().len(), 4);
         assert_eq!(
             *ddm.originated.lock().unwrap(),
-            vec!["fd00:a:b:c::/64".parse::<oxnet::Ipv6Net>().unwrap()],
+            vec![OriginatedPrefix {
+                kind: PrefixKind::Underlay,
+                prefix: "fd00:a:b:c::/64".parse().unwrap(),
+            }],
         );
 
         tx.send(()).unwrap();
