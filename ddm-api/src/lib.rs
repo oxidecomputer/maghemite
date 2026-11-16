@@ -2,17 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use ddm_api_types_versions::latest;
-use ddm_api_types_versions::v1;
-use ddm_api_types_versions::v2;
-use ddm_api_types_versions::v3;
-use ddm_api_types_versions::v4;
-use dropshot::HttpError;
-use dropshot::HttpResponseOk;
-use dropshot::HttpResponseUpdatedNoContent;
-use dropshot::Path;
-use dropshot::RequestContext;
-use dropshot::TypedBody;
+use ddm_api_types_versions::{latest, v1, v2, v3, v4};
+use dropshot::{
+    HttpError, HttpResponseOk, HttpResponseUpdatedNoContent, Path,
+    RequestContext, TypedBody,
+};
 use dropshot_api_manager_types::api_versions;
 use oxnet::Ipv6Net;
 use std::collections::{HashMap, HashSet};
@@ -115,10 +109,30 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = GET,
         path = "/originated",
+        versions = VERSION_MULTIRACK..,
     }]
     async fn get_originated(
         ctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseOk<HashSet<Ipv6Net>>, HttpError>;
+    ) -> Result<
+        HttpResponseOk<HashSet<latest::admin::OriginatedPrefix>>,
+        HttpError,
+    >;
+
+    #[endpoint {
+        operation_id = "get_originated",
+        method = GET,
+        path = "/originated",
+        versions = ..VERSION_MULTIRACK,
+    }]
+    async fn get_originated_v1(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<Ipv6Net>>, HttpError> {
+        // Before MULTIRACK, prefixes carried no kind.
+        let resp = Self::get_originated(ctx).await?;
+        Ok(HttpResponseOk(
+            resp.0.into_iter().map(|p| p.prefix).collect(),
+        ))
+    }
 
     #[endpoint {
         method = GET,
@@ -144,10 +158,21 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = GET,
         path = "/prefixes",
+        versions = VERSION_MULTIRACK..,
     }]
     async fn get_prefixes(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<latest::admin::PrefixMap>, HttpError>;
+
+    #[endpoint {
+        operation_id = "get_prefixes",
+        method = GET,
+        path = "/prefixes",
+        versions = ..VERSION_MULTIRACK,
+    }]
+    async fn get_prefixes_v1(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<v1::admin::PrefixMap>, HttpError>;
 
     /// Get the tunnel routes imported from peers.
     ///
@@ -190,11 +215,35 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = PUT,
         path = "/prefix",
+        versions = VERSION_MULTIRACK..,
     }]
     async fn advertise_prefixes(
         ctx: RequestContext<Self::Context>,
-        request: TypedBody<HashSet<Ipv6Net>>,
+        request: TypedBody<HashSet<latest::admin::OriginatedPrefix>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    #[endpoint {
+        operation_id = "advertise_prefixes",
+        method = PUT,
+        path = "/prefix",
+        versions = ..VERSION_MULTIRACK,
+    }]
+    async fn advertise_prefixes_v1(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<Ipv6Net>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        // Before MULTIRACK, every originated prefix was an underlay prefix.
+        let request = request.map(|prefixes| {
+            prefixes
+                .into_iter()
+                .map(|prefix| latest::admin::OriginatedPrefix {
+                    kind: latest::admin::PrefixKind::Underlay,
+                    prefix,
+                })
+                .collect()
+        });
+        Self::advertise_prefixes(ctx, request).await
+    }
 
     #[endpoint {
         method = PUT,
@@ -222,11 +271,35 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = DELETE,
         path = "/prefix",
+        versions = VERSION_MULTIRACK..,
     }]
     async fn withdraw_prefixes(
         ctx: RequestContext<Self::Context>,
-        request: TypedBody<HashSet<Ipv6Net>>,
+        request: TypedBody<HashSet<latest::admin::OriginatedPrefix>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    #[endpoint {
+        operation_id = "withdraw_prefixes",
+        method = DELETE,
+        path = "/prefix",
+        versions = ..VERSION_MULTIRACK,
+    }]
+    async fn withdraw_prefixes_v1(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<Ipv6Net>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        // Before MULTIRACK, every originated prefix was an underlay prefix.
+        let request = request.map(|prefixes| {
+            prefixes
+                .into_iter()
+                .map(|prefix| latest::admin::OriginatedPrefix {
+                    kind: latest::admin::PrefixKind::Underlay,
+                    prefix,
+                })
+                .collect()
+        });
+        Self::withdraw_prefixes(ctx, request).await
+    }
 
     #[endpoint {
         method = DELETE,
@@ -355,6 +428,43 @@ pub trait DdmAdminApi {
         versions = VERSION_MULTIRACK..,
     }]
     async fn clear_rack_prefix(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    /// Get the underlay address of this router.
+    ///
+    /// Returns 404 if none is set.
+    #[endpoint {
+        method = GET,
+        path = "/underlay-address",
+        versions = VERSION_MULTIRACK..,
+    }]
+    async fn get_underlay_address(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<latest::admin::UnderlayAddress>, HttpError>;
+
+    /// Set the underlay address of this router.
+    ///
+    /// Replaces any previous underlay address.
+    #[endpoint {
+        method = PUT,
+        path = "/underlay-address",
+        versions = VERSION_MULTIRACK..,
+    }]
+    async fn set_underlay_address(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<latest::admin::UnderlayAddress>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    /// Clear the underlay address of this router.
+    ///
+    /// Succeeds if none is set.
+    #[endpoint {
+        method = DELETE,
+        path = "/underlay-address",
+        versions = VERSION_MULTIRACK..,
+    }]
+    async fn clear_underlay_address(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
