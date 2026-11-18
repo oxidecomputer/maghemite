@@ -154,7 +154,7 @@ impl Producer for Stats {
         for peer in ctx.peers.iter() {
             // The interface field carries the address object name, which
             // identifies sessions everywhere else in ddm.
-            let if_name = peer.config.aobj_name.clone();
+            let if_name = peer.config.addrobj_name.clone();
             let (imported_underlay_prefixes, imported_tunnel_endpoints) =
                 peer.imported_counts();
             samples.push(ddm_session_counter!(
