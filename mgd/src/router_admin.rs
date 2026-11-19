@@ -250,6 +250,7 @@ async fn apply_router(
         found => found,
     }
     .map_err(Error::from)?;
+    ctx.lower.ensure(&router_db, &ctx.log, &ctx.mg_lower_stats);
 
     apply_max_paths(&router_db, spec)?;
     apply_bgp(ctx, &router_db, spec).await?;
@@ -383,13 +384,17 @@ fn routers_with_duplicate_neighbors(
     with_duplicates
 }
 
-/// Stop a router's BGP and BFD sessions, then delete the router.
+/// Stop a router's mg-lower thread and its BGP and BFD sessions, then delete
+/// the router.
 /// Assumes `id` is not the default router.
 async fn teardown_router(
     ctx: &Arc<HandlerContext>,
     id: RouterUuid,
 ) -> Result<(), HttpError> {
     let router_db = ctx.db.router(id).map_err(Error::from)?;
+
+    // Stopping the mg-lower thread removes the router from dpd and ddm.
+    ctx.lower.stop(id).await;
 
     delete_bgp_routers(ctx, &router_db).await?;
 

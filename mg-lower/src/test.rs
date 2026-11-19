@@ -1,4 +1,11 @@
-use std::{collections::HashMap, net::Ipv6Addr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv6Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use ddm_api_types_versions::latest::net::TunnelOrigin;
 use dpd_client::types::{
@@ -6,8 +13,11 @@ use dpd_client::types::{
     PortSpeed, Route,
 };
 use mg_api_types::rdb::path::Path;
-use oxnet::{IpNet, Ipv4Net};
-use rdb::Rib;
+use mg_common::stats::MgLowerStats;
+use mg_common::wait_for;
+use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+use rdb::types::{RouterInfo, RouterUuid};
+use rdb::{DEFAULT_ROUTER_ID, Rib, RouterDb, StaticRouteKey};
 
 use crate::dendrite::get_routes_for_prefix;
 use crate::platform::test::{TestDdm, TestDpd, TestSwitchZone};
@@ -49,6 +59,7 @@ async fn sync_prefix_test() {
         let log = util::test::logger();
 
         crate::sync_prefix(
+            DEFAULT_ROUTER_ID,
             tep,
             &rib,
             &"4.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
@@ -100,6 +111,7 @@ async fn sync_link_down_test() {
 
         let do_sync = || {
             crate::sync_prefix(
+                DEFAULT_ROUTER_ID,
                 tep,
                 &rib,
                 &"3.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
@@ -185,7 +197,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
 
     // Add three initial prefixes to dpd
     dpd.v4_routes.lock().unwrap().insert(
-        "1.0.0.0/24".parse().unwrap(),
+        (DEFAULT_ROUTER_ID, "1.0.0.0/24".parse().unwrap()),
         vec![dpd_client::types::Route::V4(Ipv4Route {
             link_id: LinkId(0),
             port_id: PortId::Qsfp("qsfp0".parse().unwrap()),
@@ -195,7 +207,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
         })],
     );
     dpd.v4_routes.lock().unwrap().insert(
-        "2.0.0.0/24".parse().unwrap(),
+        (DEFAULT_ROUTER_ID, "2.0.0.0/24".parse().unwrap()),
         vec![dpd_client::types::Route::V4(Ipv4Route {
             link_id: LinkId(0),
             port_id: PortId::Qsfp("qsfp0".parse().unwrap()),
@@ -205,7 +217,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
         })],
     );
     dpd.v4_routes.lock().unwrap().insert(
-        "3.0.0.0/24".parse().unwrap(),
+        (DEFAULT_ROUTER_ID, "3.0.0.0/24".parse().unwrap()),
         vec![dpd_client::types::Route::V4(Ipv4Route {
             link_id: LinkId(0),
             port_id: PortId::Qsfp("qsfp1".parse().unwrap()),
@@ -320,7 +332,7 @@ async fn sync_v4_over_v6_readback() {
         // Pre-populate dpd with a Route::V6 entry for an IPv4 prefix,
         // exactly as `route_ipv4_over_ipv6_add` would store it.
         dpd.v4_routes.lock().unwrap().insert(
-            "5.0.0.0/24".parse().unwrap(),
+            (DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()),
             vec![Route::V6(Ipv6Route {
                 link_id: LinkId(0),
                 port_id: PortId::Qsfp("qsfp0".parse().unwrap()),
@@ -333,9 +345,14 @@ async fn sync_v4_over_v6_readback() {
         let log = util::test::logger();
         let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
-        let result =
-            get_routes_for_prefix(&dpd, &prefix, rt.clone(), log.clone())
-                .expect("get_routes_for_prefix should not error");
+        let result = get_routes_for_prefix(
+            DEFAULT_ROUTER_ID,
+            &dpd,
+            &prefix,
+            rt.clone(),
+            log.clone(),
+        )
+        .expect("get_routes_for_prefix should not error");
 
         // The route we just inserted must be visible.  With the current
         // bugs the result is empty because Route::V6 is dropped.
@@ -400,27 +417,47 @@ async fn sync_v4_over_v6_idempotent() {
         let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
         // First sync — installs the route.
-        crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
-            .expect("first sync_prefix");
+        crate::sync_prefix(
+            DEFAULT_ROUTER_ID,
+            tep,
+            &rib,
+            &prefix,
+            &dpd,
+            &ddm,
+            &sw,
+            &log,
+            &rt,
+        )
+        .expect("first sync_prefix");
 
         let count_after_first = dpd
             .v4_routes
             .lock()
             .unwrap()
-            .get(&"5.0.0.0/24".parse().unwrap())
+            .get(&(DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()))
             .map(|v| v.len())
             .unwrap_or(0);
         assert_eq!(count_after_first, 1, "first sync should install 1 route");
 
         // Second sync — should be a no-op; route is already on the ASIC.
-        crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
-            .expect("second sync_prefix");
+        crate::sync_prefix(
+            DEFAULT_ROUTER_ID,
+            tep,
+            &rib,
+            &prefix,
+            &dpd,
+            &ddm,
+            &sw,
+            &log,
+            &rt,
+        )
+        .expect("second sync_prefix");
 
         let count_after_second = dpd
             .v4_routes
             .lock()
             .unwrap()
-            .get(&"5.0.0.0/24".parse().unwrap())
+            .get(&(DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()))
             .map(|v| v.len())
             .unwrap_or(0);
         assert_eq!(
@@ -459,7 +496,7 @@ async fn sync_v4_over_v6_removal() {
         // Pre-populate dpd with a v4-over-v6 route (as if a prior sync
         // installed it).
         dpd.v4_routes.lock().unwrap().insert(
-            "5.0.0.0/24".parse().unwrap(),
+            (DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()),
             vec![Route::V6(Ipv6Route {
                 link_id: LinkId(0),
                 port_id: PortId::Qsfp("qsfp0".parse().unwrap()),
@@ -475,15 +512,25 @@ async fn sync_v4_over_v6_removal() {
         let log = util::test::logger();
         let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
-        crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
-            .expect("sync_prefix");
+        crate::sync_prefix(
+            DEFAULT_ROUTER_ID,
+            tep,
+            &rib,
+            &prefix,
+            &dpd,
+            &ddm,
+            &sw,
+            &log,
+            &rt,
+        )
+        .expect("sync_prefix");
 
         // The v4-over-v6 route should have been removed.
         let remaining = dpd
             .v4_routes
             .lock()
             .unwrap()
-            .get(&"5.0.0.0/24".parse().unwrap())
+            .get(&(DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()))
             .map(|v| v.len())
             .unwrap_or(0);
         assert_eq!(
@@ -521,7 +568,7 @@ async fn sync_mixed_v4_and_v4_over_v6() {
         // Pre-populate dpd with both a V4 and a V6 route under the same
         // IPv4 prefix.
         dpd.v4_routes.lock().unwrap().insert(
-            "5.0.0.0/24".parse().unwrap(),
+            (DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()),
             vec![
                 Route::V4(Ipv4Route {
                     link_id: LinkId(0),
@@ -578,15 +625,25 @@ async fn sync_mixed_v4_and_v4_over_v6() {
         let log = util::test::logger();
         let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
-        crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
-            .expect("sync_prefix");
+        crate::sync_prefix(
+            DEFAULT_ROUTER_ID,
+            tep,
+            &rib,
+            &prefix,
+            &dpd,
+            &ddm,
+            &sw,
+            &log,
+            &rt,
+        )
+        .expect("sync_prefix");
 
         // Should still be exactly 2 routes — one V4, one V6.
         let count = dpd
             .v4_routes
             .lock()
             .unwrap()
-            .get(&"5.0.0.0/24".parse().unwrap())
+            .get(&(DEFAULT_ROUTER_ID, "5.0.0.0/24".parse().unwrap()))
             .map(|v| v.len())
             .unwrap_or(0);
         assert_eq!(
@@ -599,4 +656,253 @@ async fn sync_mixed_v4_and_v4_over_v6() {
     });
 
     done.recv().unwrap();
+}
+
+/// Stopping a router removes what dpd and ddm hold for it and nothing of
+/// another router.
+#[tokio::test]
+async fn routers_are_isolated_in_the_switch() {
+    let rt = Arc::new(tokio::runtime::Handle::current());
+    let (tx, done) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let dpd = Arc::new(TestDpd::default());
+        v4_over_v6_link_setup(&dpd);
+        let ddm = Arc::new(TestDdm::default());
+        let db = rdb::test::get_test_db(
+            "mg_lower_routers_are_isolated",
+            util::test::logger(),
+        )
+        .expect("create test db");
+        let r1 =
+            router_with_route(db.db(), "r1", "fd00:0:0:1::1", "1.0.0.0/24");
+        let r2 =
+            router_with_route(db.db(), "r2", "fd00:0:0:2::1", "2.0.0.0/24");
+        let state = |router: &RouterDb| router_state(&dpd, &ddm, router);
+
+        let lower1 = Lower::start(&r1, &dpd, &ddm, &rt);
+        let lower2 = Lower::start(&r2, &dpd, &ddm, &rt);
+        wait_for!(
+            state(&r1) == synced(&r1, "1.0.0.0/24")
+                && state(&r2) == synced(&r2, "2.0.0.0/24"),
+            "both routers should sync"
+        );
+
+        lower1.stop();
+        assert_eq!(state(&r1), RouterState::default());
+        assert_eq!(state(&r2), synced(&r2, "2.0.0.0/24"));
+
+        lower2.stop();
+        tx.send(()).unwrap();
+    });
+
+    done.recv().unwrap();
+}
+
+/// A router is deleted from dpd even when ddm fails to withdraw its TEP
+/// prefix.
+#[tokio::test]
+async fn router_is_removed_when_ddm_fails() {
+    let rt = Arc::new(tokio::runtime::Handle::current());
+    let (tx, done) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let dpd = Arc::new(TestDpd::default());
+        v4_over_v6_link_setup(&dpd);
+        let ddm = Arc::new(TestDdm::default());
+        let db = rdb::test::get_test_db(
+            "mg_lower_router_is_removed_when_ddm_fails",
+            util::test::logger(),
+        )
+        .expect("create test db");
+        let r1 =
+            router_with_route(db.db(), "r1", "fd00:0:0:1::1", "1.0.0.0/24");
+
+        let lower = Lower::start(&r1, &dpd, &ddm, &rt);
+        wait_for!(
+            router_state(&dpd, &ddm, &r1) == synced(&r1, "1.0.0.0/24"),
+            "router should sync"
+        );
+
+        ddm.fail_withdraw_prefixes.store(true, Ordering::Relaxed);
+        lower.stop();
+        assert_eq!(router_state(&dpd, &ddm, &r1).endpoint, None);
+
+        tx.send(()).unwrap();
+    });
+
+    done.recv().unwrap();
+}
+
+/// A router that dpd still has under an old TEP is replaced, and the old TEP
+/// prefix is withdrawn from ddm.
+#[tokio::test]
+async fn leftover_router_with_old_tep_is_replaced() {
+    let rt = Arc::new(tokio::runtime::Handle::current());
+    let (tx, done) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let dpd = Arc::new(TestDpd::default());
+        v4_over_v6_link_setup(&dpd);
+        let ddm = Arc::new(TestDdm::default());
+        let db = rdb::test::get_test_db(
+            "mg_lower_leftover_router",
+            util::test::logger(),
+        )
+        .expect("create test db");
+        let r1 =
+            router_with_route(db.db(), "r1", "fd00:0:0:1::1", "1.0.0.0/24");
+
+        // dpd has the router under an old TEP with a route, and ddm
+        // advertises the old TEP prefix.
+        let old_tep: Ipv6Addr = "fd00:0:0:9::1".parse().unwrap();
+        dpd.endpoints.lock().unwrap().insert(r1.id(), old_tep);
+        dpd.v4_routes
+            .lock()
+            .unwrap()
+            .insert((r1.id(), "9.0.0.0/24".parse().unwrap()), Vec::new());
+        ddm.originated.lock().unwrap().push(tep_prefix(old_tep));
+
+        let lower = Lower::start(&r1, &dpd, &ddm, &rt);
+        wait_for!(
+            router_state(&dpd, &ddm, &r1) == synced(&r1, "1.0.0.0/24")
+                && !ddm
+                    .originated
+                    .lock()
+                    .unwrap()
+                    .contains(&tep_prefix(old_tep)),
+            "router should be replaced and synced"
+        );
+
+        lower.stop();
+        tx.send(()).unwrap();
+    });
+
+    done.recv().unwrap();
+}
+
+/// Create a router with one static route.
+fn router_with_route(
+    db: &rdb::Db,
+    name: &str,
+    tep: &str,
+    prefix: &str,
+) -> RouterDb {
+    let router = db
+        .create_router(RouterInfo {
+            id: RouterUuid::new_random(),
+            name: name.to_string(),
+            tep: tep.parse().unwrap(),
+        })
+        .expect("create router");
+    router
+        .add_static_routes(&[StaticRouteKey {
+            prefix: prefix.parse().unwrap(),
+            nexthop: "10.0.0.1".parse().unwrap(),
+            vlan_id: None,
+            rib_priority: 10,
+        }])
+        .expect("add static route");
+    router
+}
+
+fn tep_prefix(tep: Ipv6Addr) -> Ipv6Net {
+    Ipv6Net::new(tep, 64).unwrap()
+}
+
+/// What dpd and ddm hold for one router.
+#[derive(Debug, Default, PartialEq)]
+struct RouterState {
+    endpoint: Option<Ipv6Addr>,
+    routes: HashSet<Ipv4Net>,
+    /// The boundary address of each of the router's tunnel origins.
+    tunnel_origins: HashMap<IpNet, Ipv6Addr>,
+    tep_prefix_advertised: bool,
+}
+
+fn router_state(
+    dpd: &TestDpd,
+    ddm: &TestDdm,
+    router: &RouterDb,
+) -> RouterState {
+    let id = router.id();
+    RouterState {
+        endpoint: dpd.endpoints.lock().unwrap().get(&id).copied(),
+        routes: dpd
+            .v4_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, prefix)| *prefix)
+            .collect(),
+        tunnel_origins: ddm
+            .tunnel_originated
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|origin| origin.router_id == Some(id.0))
+            .map(|origin| (origin.overlay_prefix, origin.boundary_addr))
+            .collect(),
+        tep_prefix_advertised: ddm
+            .originated
+            .lock()
+            .unwrap()
+            .contains(&tep_prefix(router.tep())),
+    }
+}
+
+/// What dpd and ddm hold for a router whose only route is to `prefix`.
+fn synced(router: &RouterDb, prefix: &str) -> RouterState {
+    let prefix: Ipv4Net = prefix.parse().unwrap();
+    RouterState {
+        endpoint: Some(router.tep()),
+        routes: HashSet::from([prefix]),
+        tunnel_origins: HashMap::from([(prefix.into(), router.tep())]),
+        tep_prefix_advertised: true,
+    }
+}
+
+/// An mg-lower loop running for one router.
+struct Lower {
+    shutdown: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Lower {
+    fn start(
+        router: &RouterDb,
+        dpd: &Arc<TestDpd>,
+        ddm: &Arc<TestDdm>,
+        rt: &Arc<tokio::runtime::Handle>,
+    ) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = shutdown.clone();
+        let (router, dpd, ddm, rt) =
+            (router.clone(), dpd.clone(), ddm.clone(), rt.clone());
+        let thread = std::thread::spawn(move || {
+            let sw = TestSwitchZone {
+                routes: HashMap::default(),
+                default_ifname: Some(String::from("tfportqsfp0_0")),
+                default_gw: "1.2.3.4".parse().unwrap(),
+            };
+            crate::run(
+                router,
+                util::test::logger(),
+                Arc::new(MgLowerStats::default()),
+                rt,
+                flag,
+                &*dpd,
+                &*ddm,
+                &sw,
+            );
+        });
+        Self { shutdown, thread }
+    }
+
+    /// Stop the loop and wait for it to remove the router.
+    fn stop(self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.thread.join().expect("join mg-lower");
+    }
 }

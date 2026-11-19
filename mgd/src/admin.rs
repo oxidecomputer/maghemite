@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::{bfd_admin, bgp_admin, rib_admin, router_admin, static_admin};
+use crate::{
+    bfd_admin, bgp_admin, lower, rib_admin, router_admin, static_admin,
+};
 use bfd_admin::BfdContext;
 use bgp_admin::BgpContext;
 use camino::Utf8PathBuf;
@@ -11,6 +13,7 @@ use dropshot::{
     HttpResponseOk, HttpResponseUpdatedNoContent, Path, Query, RequestContext,
     TypedBody,
 };
+use lower::LowerContext;
 use mg_api::{MgAdminApi, mg_admin_api_mod};
 use mg_api_types::bfd::{BfdPeerConfig, BfdPeerInfo, DeleteBfdPeerPathParams};
 use mg_api_types::bgp::config::{
@@ -43,8 +46,6 @@ use rdb::Db;
 use slog::{Logger, error, info, o};
 use slog_error_chain::InlineErrorChain;
 use std::collections::HashMap;
-#[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-use std::net::Ipv6Addr;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
@@ -54,12 +55,11 @@ const UNIT_API_SERVER: &str = "api_server";
 pub use rdb::{DEFAULT_ROUTER_ID, DEFAULT_ROUTER_NAME};
 
 pub struct HandlerContext {
-    #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-    pub tep: Ipv6Addr, // tunnel endpoint address
     pub bgp: BgpContext,
     pub bfd: BfdContext,
     pub log: Logger,
     pub db: Db,
+    pub lower: LowerContext,
     pub mg_lower_stats: Arc<MgLowerStats>,
     pub stats_server_running: Mutex<bool>,
     pub oximeter_port: u16,
@@ -753,8 +753,6 @@ pub(crate) mod test {
     use client_common::println_nopipe;
     use mg_common::stats::MgLowerStats;
     use rdb::test::get_test_db;
-    #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-    use std::net::Ipv6Addr;
     use std::{
         env::temp_dir,
         fs::{create_dir_all, remove_dir_all},
@@ -774,8 +772,6 @@ pub(crate) mod test {
         let log = mg_common::log::init_file_logger(&format!("{name}.log"));
         let db = get_test_db(name, log.clone()).unwrap();
         Arc::new(HandlerContext {
-            #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-            tep: Ipv6Addr::UNSPECIFIED,
             bgp: BgpContext::new(
                 Arc::new(Mutex::new(SessionMap::new())),
                 log.clone(),
@@ -783,6 +779,10 @@ pub(crate) mod test {
             bfd: BfdContext::new(log.clone()),
             log: log.clone(),
             db: db.db().clone(),
+            lower: crate::lower::LowerContext::new(
+                "[::1]:12224".parse().unwrap(),
+                "[::1]:8000".parse().unwrap(),
+            ),
             mg_lower_stats: Arc::new(MgLowerStats::default()),
             stats_server_running: Mutex::new(false),
             oximeter_port: 0,

@@ -81,3 +81,7 @@ do
 done
 
 cp target/release/falcon-lab /work/release/falcon-lab
+
+# The falcon job has no clone; pass it the sidecar-lite commit the ddm tests
+# use.
+sed -n 's/^export SIDECAR_LITE_VERSION=//p' .github/buildomat/test-ddm-common.sh > /work/release/sidecar-lite-commit

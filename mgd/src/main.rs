@@ -38,6 +38,7 @@ mod bfd_admin;
 mod bgp_admin;
 mod error;
 mod log;
+mod lower;
 mod oxstats;
 mod rib_admin;
 mod router_admin;
@@ -154,17 +155,15 @@ async fn run(args: RunArgs) {
         .expect("open datastore file");
     let bgp = init_bgp(&args, &log);
 
-    let default_router = ensure_default_router(&db);
-    let tep_ula = default_router.tep();
+    ensure_default_router(&db);
     let bfd = BfdContext::new(log.clone());
 
     let (apply_tx, apply_rx) = tokio::sync::mpsc::channel(1);
     let context = Arc::new(HandlerContext {
-        #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-        tep: tep_ula,
         log: log.clone(),
         bgp,
         bfd,
+        lower: lower::LowerContext::new(args.dendrite_addr, args.ddm_addr),
         mg_lower_stats: Arc::new(MgLowerStats::default()),
         db: db.clone(),
         stats_server_running: Mutex::new(false),
@@ -181,37 +180,18 @@ async fn run(args: RunArgs) {
 
     if let Err(e) = sig_tx.send(context.clone()).await {
         dlog!(log, error, "error sending handler context to signal handler: {e}";
-            "params" => format!("tep {tep_ula}, dir {}, oximeter_port {}",
+            "params" => format!("dir {}, oximeter_port {}",
                 args.data_dir.clone(), args.oximeter_port
             ),
             "error" => format!("{e}")
         );
     }
 
-    #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
-    {
-        let rt = Arc::new(tokio::runtime::Handle::current());
-        let ctx = context.clone();
-        let log = log.clone();
-        let db = default_router;
-        let stats = context.mg_lower_stats.clone();
-        let dpd = mg_lower::ProductionDpd {
-            client: mg_lower::new_dpd_client(&log, args.dendrite_addr),
-        };
-        let ddm = mg_lower::ProductionDdm {
-            client: mg_lower::new_ddm_client(&log, args.ddm_addr)
-                .expect("failed to create ddm client"),
-        };
-        let sw = mg_lower::ProductionSwitchZone {};
-        Builder::new()
-            .name("mg-lower".to_string())
-            .spawn(move || {
-                mg_lower::run(ctx.tep, db, log, stats, rt, &dpd, &ddm, &sw);
-            })
-            .expect("failed to start mg-lower");
-    }
-
     for router_db in db.routers() {
+        context
+            .lower
+            .ensure(&router_db, &log, &context.mg_lower_stats);
+
         start_bgp_routers(
             context.clone(),
             &router_db,
@@ -588,9 +568,9 @@ fn initialize_static_routes(db: &rdb::RouterDb, log: &Logger) {
 }
 
 /// Create the default router if the database doesn't have it.
-fn ensure_default_router(db: &rdb::Db) -> rdb::RouterDb {
-    if let Ok(rdb) = db.router(admin::DEFAULT_ROUTER_ID) {
-        return rdb;
+fn ensure_default_router(db: &rdb::Db) {
+    if db.router(admin::DEFAULT_ROUTER_ID).is_ok() {
+        return;
     }
 
     db.create_router(rdb::types::RouterInfo {
@@ -598,7 +578,7 @@ fn ensure_default_router(db: &rdb::Db) -> rdb::RouterDb {
         name: admin::DEFAULT_ROUTER_NAME.to_string(),
         tep: router_admin::random_tep_ula(),
     })
-    .expect("create default router")
+    .expect("create default router");
 }
 
 #[cfg(test)]

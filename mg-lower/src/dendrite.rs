@@ -4,14 +4,16 @@
 
 use crate::{
     Error, MG_LOWER_TAG,
+    ddm::withdraw_tep_underlay_origin,
     log::dpd_log,
-    platform::{Dpd, SwitchZone},
+    platform::{Ddm, Dpd, SwitchZone},
 };
 #[cfg(target_os = "illumos")]
 use dpd_client::Client as DpdClient;
 use dpd_client::types::{self, LinkState, Route};
 use mg_api_types::rdb::path::Path;
 use oxnet::IpNet;
+use rdb::types::RouterUuid;
 use slog::Logger;
 #[cfg(target_os = "illumos")]
 use std::net::SocketAddr;
@@ -65,6 +67,45 @@ impl RouteHash {
         RouteHash::new(prefix, port_id, link_id, path.nexthop, path.vlan_id)
             .map_err(|e| Error::AddressFamilyMismatch(e.to_string()))
     }
+}
+
+/// Make sure the router exists in dpd with `tep` as its tunnel endpoint
+/// address. The default router always exists, so for it only the address is
+/// claimed.
+///
+/// A router that dpd already has with another address is replaced.
+pub(crate) fn ensure_router(
+    router: RouterUuid,
+    tep: Ipv6Addr,
+    dpd: &impl Dpd,
+    ddm: &impl Ddm,
+    rt: Arc<tokio::runtime::Handle>,
+    log: &Logger,
+) -> Result<(), Error> {
+    if router == rdb::DEFAULT_ROUTER_ID {
+        ensure_tep_addr(tep, dpd, rt, log);
+        return Ok(());
+    }
+    let create =
+        || rt.block_on(async { dpd.router_create(router, &tep).await });
+    let Err(e) = create() else {
+        return Ok(());
+    };
+    if e.status() != Some(reqwest::StatusCode::CONFLICT) {
+        return Err(e.into());
+    }
+    let old_tep = rt
+        .block_on(async { dpd.router_get(router).await })?
+        .into_inner();
+    dpd_log!(
+        log,
+        warn,
+        "router exists in dpd with TEP {old_tep}; replacing it with {tep}";
+    );
+    withdraw_tep_underlay_origin(ddm, old_tep, &rt, log);
+    rt.block_on(async { dpd.router_delete(router).await })?;
+    create()?;
+    Ok(())
 }
 
 pub(crate) fn ensure_tep_addr(
@@ -139,6 +180,7 @@ fn get_local_addrs(
 
 /// Perform a set of route additions and deletions via the Dendrite API.
 pub(crate) fn update_dendrite<'a, I>(
+    router: RouterUuid,
     to_add: I,
     to_del: I,
     dpd: &impl Dpd,
@@ -188,9 +230,9 @@ where
                     target,
                     replace: false,
                 };
-                if let Err(e) =
-                    rt.block_on(async { dpd.route_ipv4_add(&update).await })
-                {
+                if let Err(e) = rt.block_on(async {
+                    dpd.route_ipv4_add(router, &update).await
+                }) {
                     dpd_log!(log,
                         error,
                         "failed to create route {r:?} {e}";
@@ -230,9 +272,9 @@ where
                     target,
                     replace: false,
                 };
-                if let Err(e) =
-                    rt.block_on(async { dpd.route_ipv6_add(&update).await })
-                {
+                if let Err(e) = rt.block_on(async {
+                    dpd.route_ipv6_add(router, &update).await
+                }) {
                     dpd_log!(log,
                         error,
                         "failed to create route {r:?} {e}";
@@ -255,9 +297,9 @@ where
                     target,
                     replace: false,
                 };
-                if let Err(e) =
-                    rt.block_on(async { dpd.route_ipv4_add(&update).await })
-                {
+                if let Err(e) = rt.block_on(async {
+                    dpd.route_ipv4_add(router, &update).await
+                }) {
                     dpd_log!(log,
                         error,
                         "failed to create route {r:?} {e}";
@@ -285,7 +327,7 @@ where
             (IpNet::V4(cidr), tgt_ip) => {
                 if let Err(e) = rt.block_on(async {
                     dpd.route_ipv4_delete_target(
-                        &cidr, &port_id, &link_id, &tgt_ip,
+                        router, &cidr, &port_id, &link_id, &tgt_ip,
                     )
                     .await
                 }) {
@@ -302,7 +344,7 @@ where
             (IpNet::V6(cidr), IpAddr::V6(tgt_ip)) => {
                 if let Err(e) = rt.block_on(async {
                     dpd.route_ipv6_delete_target(
-                        &cidr, &port_id, &link_id, &tgt_ip,
+                        router, &cidr, &port_id, &link_id, &tgt_ip,
                     )
                     .await
                 }) {
@@ -406,7 +448,7 @@ fn get_port_and_link(
     {
         let (port, link, _vlan) = parse_tfport_name(iface)?;
         let port_name = format!("qsfp{port}");
-        let port_id = types::Qsfp::try_from(&port_name)
+        let port_id = types::Qsfp::try_from(port_name.as_str())
             .map(types::PortId::Qsfp)
             .map_err(|e| {
                 Error::Tfport(format!(
@@ -441,7 +483,7 @@ fn resolve_port_and_link(
 
     let (port, link, _vlan) = parse_tfport_name(&ifname)?;
     let port_name = format!("qsfp{port}");
-    let port_id = types::Qsfp::try_from(&port_name)
+    let port_id = types::Qsfp::try_from(port_name.as_str())
         .map(types::PortId::Qsfp)
         .map_err(|e| {
             Error::Tfport(format!(
@@ -455,6 +497,7 @@ fn resolve_port_and_link(
 }
 
 pub(crate) fn get_routes_for_prefix(
+    router: RouterUuid,
     dpd: &impl Dpd,
     prefix: &IpNet,
     rt: Arc<tokio::runtime::Handle>,
@@ -462,17 +505,18 @@ pub(crate) fn get_routes_for_prefix(
 ) -> Result<HashSet<RouteHash>, Error> {
     let result = match prefix {
         IpNet::V4(cidr) => {
-            let dpd_routes =
-                match rt.block_on(async { dpd.route_ipv4_get(cidr).await }) {
-                    Ok(routes) => routes,
-                    Err(e) => {
-                        if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
-                            return Ok(HashSet::new());
-                        }
-                        return Err(e.into());
+            let dpd_routes = match rt
+                .block_on(async { dpd.route_ipv4_get(router, cidr).await })
+            {
+                Ok(routes) => routes,
+                Err(e) => {
+                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                        return Ok(HashSet::new());
                     }
+                    return Err(e.into());
                 }
-                .into_inner();
+            }
+            .into_inner();
 
             let mut result: Vec<RouteHash> = Vec::new();
             for r in dpd_routes.iter() {
@@ -519,17 +563,18 @@ pub(crate) fn get_routes_for_prefix(
             result
         }
         IpNet::V6(cidr) => {
-            let dpd_routes =
-                match rt.block_on(async { dpd.route_ipv6_get(cidr).await }) {
-                    Ok(routes) => routes,
-                    Err(e) => {
-                        if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
-                            return Ok(HashSet::new());
-                        }
-                        return Err(e.into());
+            let dpd_routes = match rt
+                .block_on(async { dpd.route_ipv6_get(router, cidr).await })
+            {
+                Ok(routes) => routes,
+                Err(e) => {
+                    if e.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                        return Ok(HashSet::new());
                     }
+                    return Err(e.into());
                 }
-                .into_inner();
+            }
+            .into_inner();
 
             let mut result: Vec<RouteHash> = Vec::new();
             for r in dpd_routes.iter() {
