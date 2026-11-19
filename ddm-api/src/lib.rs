@@ -28,6 +28,7 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
+    (5, TUNNEL_ROUTER_ID),
     (4, OPENAPI_LINT),
     (3, EXTERNAL_PEERS),
     (2, PEER_DURATIONS),
@@ -108,11 +109,32 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = GET,
         path = "/originated-tunnel-endpoints",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_TUNNEL_ROUTER_ID..,
     }]
     async fn get_originated_tunnel_endpoints(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<HashSet<latest::net::TunnelOrigin>>, HttpError>;
+
+    #[endpoint {
+        operation_id = "get_originated_tunnel_endpoints",
+        method = GET,
+        path = "/originated-tunnel-endpoints",
+        versions = VERSION_OPENAPI_LINT..VERSION_TUNNEL_ROUTER_ID,
+    }]
+    async fn get_originated_tunnel_endpoints_v4(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<v1::net::TunnelOrigin>>, HttpError> {
+        // Older clients only know the default router, so the origins of
+        // other routers are left out.
+        let resp = Self::get_originated_tunnel_endpoints(ctx).await?;
+        let converted: HashSet<v1::net::TunnelOrigin> = resp
+            .0
+            .into_iter()
+            .filter(|o| o.router_id.is_none())
+            .map(Into::into)
+            .collect();
+        Ok(HttpResponseOk(converted))
+    }
 
     #[endpoint {
         operation_id = "get_originated_tunnel_endpoints",
@@ -123,7 +145,7 @@ pub trait DdmAdminApi {
     async fn get_originated_tunnel_endpoints_v1(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<HashSet<v1::net::TunnelOrigin>>, HttpError> {
-        Self::get_originated_tunnel_endpoints(ctx).await
+        Self::get_originated_tunnel_endpoints_v4(ctx).await
     }
 
     #[endpoint {
@@ -137,11 +159,31 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = GET,
         path = "/tunnel-endpoints",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_TUNNEL_ROUTER_ID..,
     }]
     async fn get_tunnel_endpoints(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<HashSet<latest::db::TunnelRoute>>, HttpError>;
+
+    #[endpoint {
+        operation_id = "get_tunnel_endpoints",
+        method = GET,
+        path = "/tunnel-endpoints",
+        versions = VERSION_OPENAPI_LINT..VERSION_TUNNEL_ROUTER_ID,
+    }]
+    async fn get_tunnel_endpoints_v4(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<v1::db::TunnelRoute>>, HttpError> {
+        // As in `get_originated_tunnel_endpoints_v4`.
+        let resp = Self::get_tunnel_endpoints(ctx).await?;
+        let converted: HashSet<v1::db::TunnelRoute> = resp
+            .0
+            .into_iter()
+            .filter(|r| r.origin.router_id.is_none())
+            .map(Into::into)
+            .collect();
+        Ok(HttpResponseOk(converted))
+    }
 
     #[endpoint {
         operation_id = "get_tunnel_endpoints",
@@ -152,7 +194,7 @@ pub trait DdmAdminApi {
     async fn get_tunnel_endpoints_v1(
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<HashSet<v1::db::TunnelRoute>>, HttpError> {
-        Self::get_tunnel_endpoints(ctx).await
+        Self::get_tunnel_endpoints_v4(ctx).await
     }
 
     #[endpoint {
@@ -167,12 +209,29 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = PUT,
         path = "/tunnel-endpoint",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_TUNNEL_ROUTER_ID..,
     }]
     async fn advertise_tunnel_endpoints(
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<latest::net::TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    #[endpoint {
+        operation_id = "advertise_tunnel_endpoints",
+        method = PUT,
+        path = "/tunnel-endpoint",
+        versions = VERSION_OPENAPI_LINT..VERSION_TUNNEL_ROUTER_ID,
+    }]
+    async fn advertise_tunnel_endpoints_v4(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<v1::net::TunnelOrigin>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        Self::advertise_tunnel_endpoints(
+            ctx,
+            request.map(|x| x.into_iter().map(Into::into).collect()),
+        )
+        .await
+    }
 
     #[endpoint {
         operation_id = "advertise_tunnel_endpoints",
@@ -184,7 +243,7 @@ pub trait DdmAdminApi {
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<v1::net::TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-        Self::advertise_tunnel_endpoints(ctx, request).await
+        Self::advertise_tunnel_endpoints_v4(ctx, request).await
     }
 
     #[endpoint {
@@ -199,12 +258,29 @@ pub trait DdmAdminApi {
     #[endpoint {
         method = DELETE,
         path = "/tunnel-endpoint",
-        versions = VERSION_OPENAPI_LINT..,
+        versions = VERSION_TUNNEL_ROUTER_ID..,
     }]
     async fn withdraw_tunnel_endpoints(
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<latest::net::TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    #[endpoint {
+        operation_id = "withdraw_tunnel_endpoints",
+        method = DELETE,
+        path = "/tunnel-endpoint",
+        versions = VERSION_OPENAPI_LINT..VERSION_TUNNEL_ROUTER_ID,
+    }]
+    async fn withdraw_tunnel_endpoints_v4(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<v1::net::TunnelOrigin>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        Self::withdraw_tunnel_endpoints(
+            ctx,
+            request.map(|x| x.into_iter().map(Into::into).collect()),
+        )
+        .await
+    }
 
     #[endpoint {
         operation_id = "withdraw_tunnel_endpoints",
@@ -216,7 +292,7 @@ pub trait DdmAdminApi {
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<v1::net::TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-        Self::withdraw_tunnel_endpoints(ctx, request).await
+        Self::withdraw_tunnel_endpoints_v4(ctx, request).await
     }
 
     #[endpoint {

@@ -21,6 +21,7 @@
 //! program forwarding state live in the [`runtime`] submodule and are
 //! illumos-only, since they call into [`crate::sys`] to install routes.
 
+use hyper::StatusCode;
 use thiserror::Error;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
@@ -48,4 +49,34 @@ pub enum ExchangeError {
 
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
+
+    #[error("http status: {0}")]
+    Status(StatusCode),
+}
+
+impl ExchangeError {
+    /// Whether the peer answered that it does not serve the version of the
+    /// request.
+    pub(crate) fn is_unsupported_version(&self) -> bool {
+        matches!(self, ExchangeError::Status(StatusCode::NOT_FOUND))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn only_a_404_makes_a_peer_fall_back() {
+        let not_found = ExchangeError::Status(StatusCode::NOT_FOUND);
+        assert!(not_found.is_unsupported_version());
+
+        let server_error =
+            ExchangeError::Status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!server_error.is_unsupported_version());
+
+        let json =
+            ExchangeError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        assert!(!json.is_unsupported_version());
+    }
 }

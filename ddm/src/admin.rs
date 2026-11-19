@@ -560,3 +560,117 @@ pub fn api_description()
 {
     ddm_admin_api_mod::api_description::<DdmAdminApiImpl>()
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use ddm_api_types_versions::v1;
+    use http_body_util::BodyExt;
+    use hyper::body::Bytes;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    async fn get<T: serde::de::DeserializeOwned>(
+        addr: SocketAddr,
+        path: &str,
+        version: impl std::fmt::Display,
+    ) -> T {
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let req = hyper::Request::builder()
+            .uri(format!("http://{addr}{path}"))
+            .header(omicron_common::api::VERSION_HEADER, version.to_string())
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert!(resp.status().is_success(), "{path} {version}: {resp:?}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    // Older clients see only the default router's tunnel origins. Current
+    // clients see every router's, with its id.
+    #[tokio::test]
+    async fn old_clients_see_only_default_router_origins() {
+        let log = Logger::root(slog::Discard, o!());
+        let db = Db::new();
+
+        let origin = |boundary_addr: &str, router_id| TunnelOrigin {
+            overlay_prefix: "0.0.0.0/0".parse().unwrap(),
+            boundary_addr: boundary_addr.parse().unwrap(),
+            vni: 99,
+            metric: 0,
+            router_id,
+        };
+        let route = |origin| TunnelRoute {
+            origin,
+            nexthop: "fe80::1".parse().unwrap(),
+        };
+        let default = origin("fd00:a::1", None);
+        let named = origin("fd00:b::1", Some(Uuid::new_v4()));
+        let origins = HashSet::from([default, named]);
+        let routes = HashSet::from([route(default), route(named)]);
+        db.originate_tunnel(&origins);
+        db.import_tunnel(&routes);
+
+        let context = Arc::new(Mutex::new(HandlerContext {
+            db,
+            stats: Arc::default(),
+            peers: Vec::new(),
+            stats_handler: Arc::default(),
+            tunables: Tunables::default(),
+            router_kind: RouterKind::Server,
+            rack_id: None,
+            sled_id: None,
+            router_id: String::new(),
+            log: log.clone(),
+        }));
+        let server = dropshot::ServerBuilder::new(
+            api_description().unwrap(),
+            context,
+            log,
+        )
+        .config(ConfigDropshot {
+            bind_address: "[::1]:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .version_policy(dropshot::VersionPolicy::Dynamic(Box::new(
+            dropshot::ClientSpecifiesVersionInHeader::new(
+                omicron_common::api::VERSION_HEADER,
+                ddm_api::latest_version(),
+            ),
+        )))
+        .start()
+        .unwrap();
+        let addr = server.local_addr();
+
+        for (old, originated, imported) in [
+            (
+                ddm_api::VERSION_EXTERNAL_PEERS,
+                "/originated_tunnel_endpoints",
+                "/tunnel_endpoints",
+            ),
+            (
+                ddm_api::VERSION_OPENAPI_LINT,
+                "/originated-tunnel-endpoints",
+                "/tunnel-endpoints",
+            ),
+        ] {
+            let old_origins: HashSet<v1::net::TunnelOrigin> =
+                get(addr, originated, &old).await;
+            assert_eq!(old_origins, HashSet::from([default.into()]));
+            let old_routes: HashSet<v1::db::TunnelRoute> =
+                get(addr, imported, &old).await;
+            assert_eq!(old_routes, HashSet::from([route(default).into()]));
+        }
+
+        let latest = ddm_api::latest_version();
+        let latest_origins: HashSet<TunnelOrigin> =
+            get(addr, "/originated-tunnel-endpoints", &latest).await;
+        assert_eq!(latest_origins, origins);
+        let latest_routes: HashSet<TunnelRoute> =
+            get(addr, "/tunnel-endpoints", &latest).await;
+        assert_eq!(latest_routes, routes);
+
+        server.close().await.unwrap();
+    }
+}

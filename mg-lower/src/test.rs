@@ -221,18 +221,21 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
         metric: 0,
         overlay_prefix: "1.0.0.0/24".parse().unwrap(),
         vni: 1701,
+        router_id: None,
     });
     ddm.tunnel_originated.lock().unwrap().push(TunnelOrigin {
         boundary_addr: tep,
         metric: 0,
         overlay_prefix: "2.0.0.0/24".parse().unwrap(),
         vni: 1701,
+        router_id: None,
     });
     ddm.tunnel_originated.lock().unwrap().push(TunnelOrigin {
         boundary_addr: tep,
         metric: 0,
         overlay_prefix: "3.0.0.0/24".parse().unwrap(),
         vni: 1701,
+        router_id: None,
     });
 
     // Add three initial prefixes to rib
@@ -390,6 +393,7 @@ async fn sync_v4_over_v6_idempotent() {
             metric: 0,
             overlay_prefix: "5.0.0.0/24".parse().unwrap(),
             vni: 1701,
+            router_id: None,
         });
 
         let log = util::test::logger();
@@ -568,6 +572,7 @@ async fn sync_mixed_v4_and_v4_over_v6() {
             metric: 0,
             overlay_prefix: "5.0.0.0/24".parse().unwrap(),
             vni: 1701,
+            router_id: None,
         });
 
         let log = util::test::logger();

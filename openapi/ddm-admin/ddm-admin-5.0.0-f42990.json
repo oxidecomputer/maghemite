@@ -6,7 +6,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "4.0.0"
+    "version": "5.0.0"
   },
   "paths": {
     "/disable-stats": {
@@ -667,6 +667,12 @@
           },
           "overlay_prefix": {
             "$ref": "#/components/schemas/IpNet"
+          },
+          "router_id": {
+            "nullable": true,
+            "description": "Id of the router that originated this tunnel endpoint. Absent for the default router.",
+            "type": "string",
+            "format": "uuid"
           },
           "vni": {
             "type": "integer",

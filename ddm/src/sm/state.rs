@@ -13,14 +13,15 @@ use super::{
 };
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
-use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate, Update};
+use ddm_protocol::v4::{PathVector, TunnelUpdate, UnderlayUpdate, Update};
 use libnet::get_ipaddr_info;
+use mg_common::lock;
 use slog::Logger;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::Duration;
 
@@ -198,7 +199,7 @@ impl State for Solicit {
                 }
             };
             match e {
-                Event::Neighbor(NeighborEvent::Advertise((addr, version))) => {
+                Event::Neighbor(NeighborEvent::Advertise((addr, _))) => {
                     dbg!(
                         self.log,
                         self.ctx.config.if_name,
@@ -208,7 +209,6 @@ impl State for Solicit {
                         Some(Box::new(Exchange::new(
                             self.ctx.clone(),
                             addr,
-                            version,
                             self.log.clone(),
                         ))),
                         event,
@@ -261,29 +261,30 @@ impl State for Solicit {
 
 struct Exchange {
     peer: Ipv6Addr,
-    version: Version,
+    /// Exchange version spoken with the peer. Starts at v4 and drops to v2
+    /// when the peer answers a pull or push with 404.
+    version: Arc<Mutex<Version>>,
     ctx: SmContext,
     log: Logger,
 }
 
 impl Exchange {
-    fn new(
-        ctx: SmContext,
-        peer: Ipv6Addr,
-        version: Version,
-        log: Logger,
-    ) -> Self {
+    fn new(ctx: SmContext, peer: Ipv6Addr, log: Logger) -> Self {
         Self {
             ctx,
             peer,
-            version,
+            version: Arc::new(Mutex::new(Version::V4)),
             log,
         }
     }
 
+    fn version(&self) -> Version {
+        *lock!(self.version)
+    }
+
     fn initial_pull(&mut self, stop: Arc<AtomicBool>) -> JoinHandle<()> {
         let peer = self.peer;
-        let version = self.version;
+        let version = self.version.clone();
         let rt = self.ctx.rt.clone();
         let log = self.log.clone();
         let interval = self.ctx.config.solicit_interval;
@@ -291,13 +292,22 @@ impl Exchange {
         let ctx = self.ctx.clone();
 
         spawn(move || {
-            while let Err(e) = crate::exchange::pull(
-                &ctx,
-                peer,
-                version,
-                rt.clone(),
-                stop.clone(),
-            ) {
+            loop {
+                let v = *lock!(version);
+                let Err(e) = crate::exchange::pull(
+                    &ctx,
+                    peer,
+                    v,
+                    rt.clone(),
+                    stop.clone(),
+                ) else {
+                    break;
+                };
+                if v != Version::V2 && e.is_unsupported_version() {
+                    inf!(log, if_name, "peer has no {v:?} exchange: {e}");
+                    *lock!(version) = Version::V2;
+                    continue;
+                }
                 sleep(interval);
                 wrn!(log, if_name, "exchange pull: {}", e);
                 if stop.load(Ordering::Relaxed) {
@@ -521,7 +531,7 @@ impl State for Exchange {
                         self.ctx.config.clone(),
                         pv,
                         self.peer,
-                        self.version,
+                        &self.version,
                         self.ctx.rt.clone(),
                         self.log.clone(),
                     ) {
@@ -560,7 +570,7 @@ impl State for Exchange {
                         self.ctx.config.clone(),
                         tv,
                         self.peer,
-                        self.version,
+                        &self.version,
                         self.ctx.rt.clone(),
                         self.log.clone(),
                     ) {
@@ -605,7 +615,7 @@ impl State for Exchange {
                         self.ctx.config.clone(),
                         pv,
                         self.peer,
-                        self.version,
+                        &self.version,
                         self.ctx.rt.clone(),
                         self.log.clone(),
                     ) {
@@ -644,7 +654,7 @@ impl State for Exchange {
                         self.ctx.config.clone(),
                         tv,
                         self.peer,
-                        self.version,
+                        &self.version,
                         self.ctx.rt.clone(),
                         self.log.clone(),
                     ) {
@@ -701,7 +711,7 @@ impl State for Exchange {
                     if let Err(e) = crate::exchange::pull(
                         &self.ctx,
                         self.peer,
-                        self.version,
+                        self.version(),
                         rt,
                         pull_stop.clone(),
                     ) {
@@ -762,7 +772,7 @@ impl State for Exchange {
                                 self.ctx.config.clone(),
                                 push.announce,
                                 self.peer,
-                                self.version,
+                                &self.version,
                                 self.ctx.rt.clone(),
                                 self.log.clone(),
                             )
@@ -798,7 +808,7 @@ impl State for Exchange {
                                 self.ctx.config.clone(),
                                 push.withdraw,
                                 self.peer,
-                                self.version,
+                                &self.version,
                                 self.ctx.rt.clone(),
                                 self.log.clone(),
                             )
@@ -909,9 +919,8 @@ impl State for Exchange {
                         event,
                     );
                 }
-                Event::Neighbor(NeighborEvent::Advertise((addr, version))) => {
+                Event::Neighbor(NeighborEvent::Advertise((addr, _))) => {
                     self.peer = addr;
-                    self.version = version;
                 }
             }
         }

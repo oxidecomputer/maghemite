@@ -286,6 +286,7 @@ pub(crate) fn sync_prefix(
             overlay_prefix: x.cidr,
             metric: DEFAULT_ROUTE_PRIORITY,
             vni: BOUNDARY_SERVICES_VNI,
+            router_id: None,
         })
         .collect::<HashSet<_>>();
 
