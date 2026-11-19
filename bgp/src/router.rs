@@ -610,6 +610,11 @@ impl<Cnx: BgpConnection + 'static> Router<Cnx> {
 
         let new: BTreeSet<&Ipv4Net> = prefix4.iter().collect();
 
+        // Skip the database write and network propagation if nothing changed
+        if new == current {
+            return Ok(());
+        }
+
         let to_withdraw: Vec<Ipv4Net> =
             current.difference(&new).map(|x| **x).collect();
 
@@ -713,6 +718,11 @@ impl<Cnx: BgpConnection + 'static> Router<Cnx> {
             .collect();
 
         let new: BTreeSet<&Ipv6Net> = prefix6.iter().collect();
+
+        // Skip the database write and network propagation if nothing changed
+        if new == current {
+            return Ok(());
+        }
 
         let to_withdraw: Vec<Ipv6Net> =
             current.difference(&new).map(|x| **x).collect();
