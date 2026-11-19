@@ -356,6 +356,11 @@ impl Db {
             .ok_or_else(|| Error::NotFound(format!("router {id}")))
     }
 
+    /// Get every router's database.
+    pub fn routers(&self) -> Vec<RouterDb> {
+        read_lock!(self.routers).iter().cloned().collect()
+    }
+
     pub fn slot(&self) -> Option<u16> {
         match self.slot.read() {
             Ok(v) => *v,
