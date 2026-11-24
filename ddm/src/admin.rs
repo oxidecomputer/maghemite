@@ -32,6 +32,7 @@ use dropshot::ConfigLoggingLevel;
 use dropshot::HttpError;
 use dropshot::HttpResponseOk;
 use dropshot::HttpResponseUpdatedNoContent;
+use dropshot::HttpServer;
 use dropshot::Path;
 use dropshot::RequestContext;
 use dropshot::TypedBody;
@@ -41,13 +42,12 @@ use oxnet::Ipv6Net;
 use slog::{Logger, error, info, o, warn};
 use slog_error_chain::InlineErrorChain;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SendError, Sender, channel};
 use std::time::Duration;
-use tokio::spawn;
 use uuid::Uuid;
 
 pub const DDM_STATS_PORT: u16 = 8001;
@@ -162,20 +162,12 @@ impl Default for Tunables {
     }
 }
 
-pub fn handler(
-    addr: IpAddr,
-    port: u16,
-    admin_port_file: Option<Utf8PathBuf>,
+pub fn launch_server(
+    addr: SocketAddr,
     context: Arc<Mutex<ApiHandlerContext>>,
-    log: Logger,
-) -> Result<(), String> {
-    let sa: SocketAddr = match addr {
-        IpAddr::V4(a) => SocketAddrV4::new(a, port).into(),
-        IpAddr::V6(a) => SocketAddrV6::new(a, port, 0, 0).into(),
-    };
-
+) -> Result<HttpServer<Arc<Mutex<ApiHandlerContext>>>, String> {
     let config = ConfigDropshot {
-        bind_address: sa,
+        bind_address: addr,
         default_request_body_max_bytes: 1024 * 1024 * 1024,
         ..Default::default()
     };
@@ -197,7 +189,7 @@ pub fn handler(
 
     // Bind the port synchronously, so bind failures propagate to the caller and
     // (in case of binding to port 0) the OS-assigned port is known.
-    let server = dropshot::ServerBuilder::new(api, context, ds_log)
+    dropshot::ServerBuilder::new(api, context, ds_log)
         .config(config)
         .version_policy(dropshot::VersionPolicy::Dynamic(Box::new(
             dropshot::ClientSpecifiesVersionInHeader::new(
@@ -209,26 +201,17 @@ pub fn handler(
             .min_version(ddm_api::oldest_version()),
         )))
         .start()
-        .map_err(|e| format!("admin: server start error: {e:?}"))?;
+        .map_err(|e| format!("admin: server start error: {e:?}"))
+}
 
-    let bound = server.local_addr();
-    info!(log, "admin: listening on {bound}");
-
-    if let Some(path) = admin_port_file {
-        port_file::write(&path, bound).map_err(|e| {
-            // Render the full error chain.
-            InlineErrorChain::new(&e).to_string()
-        })?;
-    }
-
-    spawn(async move {
-        match server.await {
-            Ok(()) => info!(log, "admin: server exited"),
-            Err(e) => error!(log, "admin: server error {:?}", e),
-        }
-    });
-
-    Ok(())
+pub fn write_port_file(
+    path: &Utf8PathBuf,
+    bound: SocketAddr,
+) -> Result<(), String> {
+    port_file::write(path, bound).map_err(|e| {
+        // Render the full error chain.
+        InlineErrorChain::new(&e).to_string()
+    })
 }
 
 pub enum DdmAdminApiImpl {}

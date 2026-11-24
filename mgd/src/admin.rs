@@ -8,8 +8,8 @@ use bgp_admin::BgpContext;
 use camino::Utf8PathBuf;
 use dropshot::{
     ApiDescription, ConfigDropshot, HttpError, HttpResponseDeleted,
-    HttpResponseOk, HttpResponseUpdatedNoContent, Path, Query, RequestContext,
-    TypedBody,
+    HttpResponseOk, HttpResponseUpdatedNoContent, HttpServer, Path, Query,
+    RequestContext, TypedBody,
 };
 use mg_api::{MgAdminApi, mg_admin_api_mod};
 use mg_api_types::bfd::{BfdPeerConfig, BfdPeerInfo, DeleteBfdPeerPathParams};
@@ -37,14 +37,13 @@ use mg_api_types_versions::{v1, v2, v4, v5};
 use mg_common::stats::MgLowerStats;
 use oxnet::IpNet;
 use rdb::Db;
-use slog::{Logger, error, info, o};
+use slog::{Logger, o};
 use slog_error_chain::InlineErrorChain;
 use std::collections::HashMap;
 #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
 use std::net::Ipv6Addr;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tokio::task::JoinHandle;
 
 const UNIT_API_SERVER: &str = "api_server";
 
@@ -60,16 +59,13 @@ pub struct HandlerContext {
     pub oximeter_port: u16,
 }
 
-pub fn start_server(
-    log: Logger,
-    addr: IpAddr,
-    port: u16,
-    admin_port_file: Option<Utf8PathBuf>,
+pub fn launch_server(
+    log: &Logger,
+    addr: SocketAddr,
     context: Arc<HandlerContext>,
-) -> Result<JoinHandle<()>, String> {
-    let sa = SocketAddr::new(addr, port);
+) -> Result<HttpServer<Arc<HandlerContext>>, String> {
     let ds_config = ConfigDropshot {
-        bind_address: sa,
+        bind_address: addr,
         default_request_body_max_bytes: 1024 * 1024 * 1024,
         ..Default::default()
     };
@@ -84,7 +80,7 @@ pub fn start_server(
 
     // Bind the port synchronously, so bind failures propagate to the caller and
     // (in case of binding to port 0) the OS-assigned port is known.
-    let server = dropshot::ServerBuilder::new(api, context, ds_log)
+    dropshot::ServerBuilder::new(api, context, ds_log)
         .config(ds_config)
         .version_policy(dropshot::VersionPolicy::Dynamic(Box::new(
             dropshot::ClientSpecifiesVersionInHeader::new(
@@ -96,26 +92,17 @@ pub fn start_server(
             .min_version(mg_api::oldest_version()),
         )))
         .start()
-        .map_err(|e| format!("admin: server start error: {e:?}"))?;
+        .map_err(|e| format!("admin: server start error: {e:?}"))
+}
 
-    let bound = server.local_addr();
-    info!(log, "listening on {bound}");
-
-    if let Some(path) = admin_port_file {
-        port_file::write(&path, bound).map_err(|e| {
-            // Render the full error chain.
-            InlineErrorChain::new(&e).to_string()
-        })?;
-    }
-
-    Ok(tokio::spawn(async move {
-        match server.await {
-            Ok(()) => info!(log, "admin: server exited"),
-            Err(e) => error!(log, "admin: server error {e:?}";
-                "error" => format!("{e}")
-            ),
-        }
-    }))
+pub fn write_port_file(
+    path: &Utf8PathBuf,
+    bound: SocketAddr,
+) -> Result<(), String> {
+    port_file::write(path, bound).map_err(|e| {
+        // Render the full error chain.
+        InlineErrorChain::new(&e).to_string()
+    })
 }
 
 pub enum MgAdminApiImpl {}

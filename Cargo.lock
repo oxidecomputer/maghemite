@@ -4304,6 +4304,7 @@ dependencies = [
  "anyhow",
  "backoff",
  "clap",
+ "dropshot 0.18.0",
  "libc",
  "libnet",
  "oximeter",
@@ -4313,6 +4314,7 @@ dependencies = [
  "slog-async",
  "slog-bunyan",
  "smf 0.10.0 (git+https://github.com/illumos/smf-rs?branch=main)",
+ "tokio",
  "uuid",
 ]
 
