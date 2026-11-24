@@ -18,7 +18,9 @@ use ddm::sm::{Interface, InterfaceState};
 use ddm::sm::{SmContext, StateMachine};
 use ddm_api_types::DEFAULT_ADMIN_PORT;
 use ddm_api_types::db::RouterKind;
-use mg_common::api_server::{ApiServerSet, spawn_api_server_manager};
+use mg_common::api_server::{
+    ApiServerSet, spawn_api_server_manager, write_port_file,
+};
 use mg_common::lock;
 use signal::handle_signals;
 use slog::{Drain, Logger, error};
@@ -275,23 +277,24 @@ async fn run() -> anyhow::Result<()> {
         error!(log, "send context to signal handler {e}");
     }
 
-    let launch = move |addr| ddm::admin::launch_server(addr, context.clone());
-    let mut servers =
-        ApiServerSet::new(log.new(slog::o!("unit" => "api-server-manager")));
+    let params = ddm::admin::api_server_params(context)
+        .map_err(anyhow::Error::msg)
+        .context("build ddmd admin API server parameters")?;
+    let mut servers = ApiServerSet::new(params, &log);
     let initial = addr_rx.borrow_and_update().clone();
-    servers.reconcile(&initial, &launch).await;
+    servers.reconcile(&initial).await;
 
     if let Some(path) = arg.admin_port_file {
         let bound = *servers
             .local_addrs()
             .first()
             .context("no ddmd admin API server running")?;
-        ddm::admin::write_port_file(&path, bound)
+        write_port_file(&path, bound)
             .map_err(anyhow::Error::msg)
             .context("write ddmd admin port file")?;
     }
 
-    spawn_api_server_manager(servers, addr_rx, launch);
+    spawn_api_server_manager(servers, addr_rx);
 
     std::thread::park();
     Ok(())

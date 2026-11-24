@@ -17,7 +17,9 @@ use mg_api_types::bgp::config::{
 use mg_api_types::rdb::neighbor::{BgpNeighborInfo, BgpUnnumberedNeighborInfo};
 use mg_api_types::rdb::router::BgpRouterInfo;
 use mg_api_types_versions::v11;
-use mg_common::api_server::{ApiServerSet, spawn_api_server_manager};
+use mg_common::api_server::{
+    ApiServerSet, spawn_api_server_manager, write_port_file,
+};
 use mg_common::cli::oxide_cli_style;
 use mg_common::lock;
 use mg_common::log::init_logger;
@@ -266,27 +268,22 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let launch = {
-        let log = log.clone();
-        let context = context.clone();
-        move |addr| admin::launch_server(&log, addr, context.clone())
-    };
-    let mut servers =
-        ApiServerSet::new(log.new(slog::o!("unit" => "api-server-manager")));
+    let params = admin::api_server_params(&log, context.clone());
+    let mut servers = ApiServerSet::new(params, &log);
     let initial = addr_rx.borrow_and_update().clone();
-    servers.reconcile(&initial, &launch).await;
+    servers.reconcile(&initial).await;
 
     if let Some(path) = args.admin_port_file {
         let bound = *servers
             .local_addrs()
             .first()
             .context("no mgd admin API server running")?;
-        admin::write_port_file(&path, bound)
+        write_port_file(&path, bound)
             .map_err(anyhow::Error::msg)
             .context("write mgd admin port file")?;
     }
 
-    spawn_api_server_manager(servers, addr_rx, launch)
+    spawn_api_server_manager(servers, addr_rx)
         .await
         .context("API server manager task failed")?;
     Ok(())

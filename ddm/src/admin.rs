@@ -12,7 +12,6 @@ use crate::sm::{
     AdminEvent, Event, Interface, InterfaceState, PrefixSet, SessionStats,
     SmContext, StateMachine,
 };
-use camino::Utf8PathBuf;
 use ddm_api::DdmAdminApi;
 use ddm_api::ddm_admin_api_mod;
 use ddm_api_types::admin::{
@@ -26,23 +25,24 @@ use ddm_api_types_versions::v4;
 use dropshot::ApiDescription;
 use dropshot::ApiDescriptionBuildErrors;
 use dropshot::ClientErrorStatusCode;
-use dropshot::ConfigDropshot;
+use dropshot::ClientSpecifiesVersionInHeader;
 use dropshot::ConfigLogging;
 use dropshot::ConfigLoggingLevel;
 use dropshot::HttpError;
 use dropshot::HttpResponseOk;
 use dropshot::HttpResponseUpdatedNoContent;
-use dropshot::HttpServer;
 use dropshot::Path;
 use dropshot::RequestContext;
 use dropshot::TypedBody;
+use dropshot::VersionPolicy;
 use iddqd::IdOrdMap;
+use mg_common::api_server::ApiServerParams;
 use mg_common::lock;
 use oxnet::Ipv6Net;
 use slog::{Logger, error, info, o, warn};
 use slog_error_chain::InlineErrorChain;
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -162,19 +162,12 @@ impl Default for Tunables {
     }
 }
 
-pub fn launch_server(
-    addr: SocketAddr,
+pub fn api_server_params(
     context: Arc<Mutex<ApiHandlerContext>>,
-) -> Result<HttpServer<Arc<Mutex<ApiHandlerContext>>>, String> {
-    let config = ConfigDropshot {
-        bind_address: addr,
-        default_request_body_max_bytes: 1024 * 1024 * 1024,
-        ..Default::default()
-    };
-
+) -> Result<ApiServerParams<Arc<Mutex<ApiHandlerContext>>>, String> {
     // TODO(#740): unify dropshot logger level handling with `mgd`, which
     // runs its dropshot logger at the parent log level.
-    let ds_log = ConfigLogging::StderrTerminal {
+    let log = ConfigLogging::StderrTerminal {
         level: ConfigLoggingLevel::Error,
     }
     .to_logger("admin")
@@ -185,33 +178,30 @@ pub fn launch_server(
         "unit" => UNIT_API_SERVER,
     ));
 
-    let api = api_description().map_err(|e| e.to_string())?;
-
-    // Bind the port synchronously, so bind failures propagate to the caller and
-    // (in case of binding to port 0) the OS-assigned port is known.
-    dropshot::ServerBuilder::new(api, context, ds_log)
-        .config(config)
-        .version_policy(dropshot::VersionPolicy::Dynamic(Box::new(
-            dropshot::ClientSpecifiesVersionInHeader::new(
-                omicron_common::api::VERSION_HEADER,
-                ddm_api::latest_version(),
-            )
-            // Reject requests for versions older than the oldest one that
-            // this server still supports.
-            .min_version(ddm_api::oldest_version()),
-        )))
-        .start()
-        .map_err(|e| format!("admin: server start error: {e:?}"))
+    Ok(ApiServerParams {
+        api: admin_api,
+        version_policy: admin_version_policy,
+        context,
+        request_body_max_bytes: 1024 * 1024 * 1024,
+        log,
+    })
 }
 
-pub fn write_port_file(
-    path: &Utf8PathBuf,
-    bound: SocketAddr,
-) -> Result<(), String> {
-    port_file::write(path, bound).map_err(|e| {
-        // Render the full error chain.
-        InlineErrorChain::new(&e).to_string()
-    })
+fn admin_api() -> Result<ApiDescription<Arc<Mutex<ApiHandlerContext>>>, String>
+{
+    api_description().map_err(|e| e.to_string())
+}
+
+fn admin_version_policy() -> VersionPolicy {
+    VersionPolicy::Dynamic(Box::new(
+        ClientSpecifiesVersionInHeader::new(
+            omicron_common::api::VERSION_HEADER,
+            ddm_api::latest_version(),
+        )
+        // Reject requests for versions older than the oldest one that
+        // this server still supports.
+        .min_version(ddm_api::oldest_version()),
+    ))
 }
 
 pub enum DdmAdminApiImpl {}

@@ -2,23 +2,72 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use dropshot::{HttpServer, ServerContext};
-use slog::{Logger, error, info};
+use camino::Utf8Path;
+use dropshot::{
+    ApiDescription, ConfigDropshot, HttpServer, ServerContext, VersionPolicy,
+};
+use slog::{Logger, error, info, o};
+use slog_error_chain::InlineErrorChain;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-pub struct ApiServerSet<C: ServerContext> {
+pub const UNIT_API_SERVER_MANAGER: &str = "api_server_manager";
+
+pub struct ApiServerParams<C: ServerContext> {
+    pub api: fn() -> Result<ApiDescription<C>, String>,
+    pub version_policy: fn() -> VersionPolicy,
+    pub context: C,
+    pub request_body_max_bytes: usize,
+    pub log: Logger,
+}
+
+pub fn launch_server<C: ServerContext + Clone>(
+    params: &ApiServerParams<C>,
+    addr: SocketAddr,
+) -> Result<HttpServer<C>, String> {
+    let config = ConfigDropshot {
+        bind_address: addr,
+        default_request_body_max_bytes: params.request_body_max_bytes,
+        ..Default::default()
+    };
+
+    let log = params.log.new(o!("bind_address" => addr.to_string()));
+
+    let api = (params.api)()?;
+
+    // Bind the port synchronously, so bind failures propagate to the caller and
+    // (in case of binding to port 0) the OS-assigned port is known.
+    dropshot::ServerBuilder::new(api, params.context.clone(), log)
+        .config(config)
+        .version_policy((params.version_policy)())
+        .start()
+        .map_err(|e| format!("server start error on {addr}: {e:?}"))
+}
+
+pub fn write_port_file(
+    path: &Utf8Path,
+    addr: SocketAddr,
+) -> Result<(), String> {
+    port_file::write(path, addr).map_err(|e| {
+        // Render the full error chain.
+        InlineErrorChain::new(&e).to_string()
+    })
+}
+
+pub struct ApiServerSet<C: ServerContext + Clone> {
+    params: ApiServerParams<C>,
     active: BTreeMap<SocketAddr, HttpServer<C>>,
     log: Logger,
 }
 
-impl<C: ServerContext> ApiServerSet<C> {
-    pub fn new(log: Logger) -> Self {
+impl<C: ServerContext + Clone> ApiServerSet<C> {
+    pub fn new(params: ApiServerParams<C>, log: &Logger) -> Self {
         Self {
+            params,
             active: BTreeMap::new(),
-            log,
+            log: log.new(o!("unit" => UNIT_API_SERVER_MANAGER)),
         }
     }
 
@@ -26,10 +75,7 @@ impl<C: ServerContext> ApiServerSet<C> {
         self.active.values().map(|s| s.local_addr()).collect()
     }
 
-    pub async fn reconcile<F>(&mut self, addrs: &[SocketAddr], launch: &F)
-    where
-        F: Fn(SocketAddr) -> Result<HttpServer<C>, String>,
-    {
+    pub async fn reconcile(&mut self, addrs: &[SocketAddr]) {
         let remove: Vec<SocketAddr> = self
             .active
             .keys()
@@ -50,7 +96,7 @@ impl<C: ServerContext> ApiServerSet<C> {
             if self.active.contains_key(addr) {
                 continue;
             }
-            match launch(*addr) {
+            match launch_server(&self.params, *addr) {
                 Ok(server) => {
                     info!(
                         self.log,
@@ -79,19 +125,14 @@ impl<C: ServerContext> ApiServerSet<C> {
     }
 }
 
-pub fn spawn_api_server_manager<C, F>(
+pub fn spawn_api_server_manager<C: ServerContext + Clone>(
     mut servers: ApiServerSet<C>,
     mut addrs: watch::Receiver<Vec<SocketAddr>>,
-    launch: F,
-) -> JoinHandle<()>
-where
-    C: ServerContext,
-    F: Fn(SocketAddr) -> Result<HttpServer<C>, String> + Send + Sync + 'static,
-{
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         while addrs.changed().await.is_ok() {
             let current = addrs.borrow_and_update().clone();
-            servers.reconcile(&current, &launch).await;
+            servers.reconcile(&current).await;
         }
         servers.close_all().await;
     })
