@@ -139,13 +139,12 @@ fn do_pull_common(
     let resp = client.request(req);
 
     rt.block_on(async move {
-        let body = timeout(Duration::from_millis(250), resp)
-            .await??
-            .into_body()
-            .collect()
-            .await?
-            .to_bytes();
-        Ok(body)
+        let resp = timeout(Duration::from_millis(250), resp).await??;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ExchangeError::Http(status));
+        }
+        Ok(resp.into_body().collect().await?.to_bytes())
     })
 }
 
@@ -243,7 +242,32 @@ fn send_update_common(
 
     rt.block_on(async move {
         match timeout(config.exchange_timeout, resp).await {
-            Ok(_) => Ok(()),
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                err!(
+                    log,
+                    config.if_name,
+                    "peer request to {} failed with status {}",
+                    uri,
+                    status,
+                );
+                ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
+                Err(ExchangeError::Http(status))
+            }
+            Ok(Err(e)) => {
+                err!(
+                    log,
+                    config.if_name,
+                    "peer request error to {}: {}",
+                    uri,
+                    e,
+                );
+                ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
+                Err(e.into())
+            }
             Err(e) => {
                 err!(
                     log,
