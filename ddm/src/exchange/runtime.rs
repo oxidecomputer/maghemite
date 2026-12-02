@@ -138,6 +138,11 @@ fn do_pull_common(
 
     let resp = client.request(req);
 
+    // TODO: Add a counter for pull failures.
+    //
+    // Note that this will require not using ? or moving the entire clause
+    // into a separate function and then checking for an error return. See
+    // https://github.com/oxidecomputer/maghemite/issues/1045
     rt.block_on(async move {
         let resp = timeout(Duration::from_millis(250), resp).await??;
         let status = resp.status();
