@@ -9,7 +9,7 @@
 
 use crate::db::Db;
 use crate::discovery::{self, Version};
-use ddm_api_types::db::{PeerStatus, RouterKind};
+use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
 use ddm_api_types::net::TunnelOrigin;
 use iddqd::{IdOrdItem, id_upcast};
 use oxnet::Ipv6Net;
@@ -199,22 +199,29 @@ pub enum FsmState {
     Exchange(PeerIdentity),
 }
 
-impl FsmState {
-    pub fn to_peer_status(&self, elapsed: Duration) -> PeerStatus {
-        match self {
-            FsmState::Init => PeerStatus::Init(elapsed),
-            FsmState::Solicit => PeerStatus::Solicit(elapsed),
-            FsmState::Exchange(_) => PeerStatus::Exchange(elapsed),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerIdentity {
     pub addr: Ipv6Addr,
     pub hostname: String,
     pub kind: RouterKind,
     pub version: Version,
+}
+
+impl From<PeerIdentity> for Peer {
+    fn from(p: PeerIdentity) -> Self {
+        let PeerIdentity {
+            addr,
+            hostname,
+            kind,
+            version,
+        } = p;
+        Self {
+            addr,
+            host: hostname,
+            kind,
+            version: version as u8,
+        }
+    }
 }
 
 impl Display for PeerIdentity {
@@ -253,14 +260,26 @@ impl InterfaceState {
         self.last_fsm_state_change = Instant::now();
     }
 
-    /// The peer this interface is exchanging routes with, if any, and how
-    /// long the interface has been in its current state.
-    pub fn peer(&self) -> Option<(PeerStatus, PeerIdentity)> {
-        let FsmState::Exchange(peer) = &self.fsm_state else {
-            return None;
+    /// The peer this interface is exchanging routes with, if any.
+    pub fn peer(&self) -> Option<&PeerIdentity> {
+        if let FsmState::Exchange(peer) = &self.fsm_state {
+            return Some(peer);
+        }
+        None
+    }
+
+    /// The session's state, as reported by the admin API.
+    pub fn peer_info(self) -> PeerInfo {
+        let status = match self.fsm_state {
+            FsmState::Init => PeerStatus::Init,
+            FsmState::Solicit => PeerStatus::Solicit,
+            FsmState::Exchange(p) => PeerStatus::Exchange(p.into()),
         };
-        let elapsed = self.last_fsm_state_change.elapsed();
-        Some((self.fsm_state.to_peer_status(elapsed), peer.clone()))
+        PeerInfo {
+            status,
+            duration: self.last_fsm_state_change.elapsed(),
+            external: self.external,
+        }
     }
 }
 
@@ -320,8 +339,6 @@ pub struct SessionStats {
     // Exchange
     pub updates_sent: AtomicU64,
     pub updates_received: AtomicU64,
-    pub imported_underlay_prefixes: AtomicU64,
-    pub imported_tunnel_endpoints: AtomicU64,
     pub update_send_fail: AtomicU64,
 }
 
@@ -338,6 +355,20 @@ pub struct SmContext {
     pub log: Logger,
     pub discovery_stop: Option<Arc<AtomicBool>>,
     pub first_run: bool,
+}
+
+impl SmContext {
+    /// The number of imported routes for this DDM session.
+    /// Returns `(underlay_count, tunnel_count)`.
+    pub fn imported_counts(&self) -> (u64, u64) {
+        match self.iface.snapshot().peer() {
+            Some(p) => (
+                self.db.imported_count_from(p.addr) as u64,
+                self.db.imported_tunnel_count_from(p.addr) as u64,
+            ),
+            None => (0, 0),
+        }
+    }
 }
 
 impl IdOrdItem for SmContext {

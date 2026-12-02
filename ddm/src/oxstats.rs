@@ -4,6 +4,7 @@
 
 use crate::admin::ApiHandlerContext;
 use chrono::{DateTime, Utc};
+use ddm_api_types::admin::StatsProducer;
 use mg_common::{
     lock,
     nexus::{local_underlay_address, run_oximeter},
@@ -92,9 +93,7 @@ macro_rules! ddm_session_quantity {
                 sled_id: $sled_id,
                 interface: $interface,
             },
-            &$kind {
-                datum: $value.load(Ordering::Relaxed),
-            },
+            &$kind { datum: $value },
         )?
     };
 }
@@ -153,7 +152,11 @@ impl Producer for Stats {
         ));
 
         for peer in ctx.peers.iter() {
-            let if_name = peer.iface.snapshot().if_name;
+            // The interface field carries the address object name, which
+            // identifies sessions everywhere else in ddm.
+            let if_name = peer.config.aobj_name.clone();
+            let (imported_underlay_prefixes, imported_tunnel_endpoints) =
+                peer.imported_counts();
             samples.push(ddm_session_counter!(
                 self.start_time,
                 self.hostname.clone().into(),
@@ -250,7 +253,7 @@ impl Producer for Stats {
                 self.sled_id,
                 if_name.clone().into(),
                 ImportedUnderlayPrefixes,
-                peer.stats.imported_underlay_prefixes
+                imported_underlay_prefixes
             ));
             samples.push(ddm_session_quantity!(
                 self.hostname.clone().into(),
@@ -258,12 +261,18 @@ impl Producer for Stats {
                 self.sled_id,
                 if_name.clone().into(),
                 ImportedTunnelEndpoints,
-                peer.stats.imported_tunnel_endpoints
+                imported_tunnel_endpoints
             ));
         }
 
         Ok(Box::new(samples.into_iter()))
     }
+}
+
+/// A running oximeter producer server, and the producer it serves.
+pub struct StatsServer {
+    pub handle: JoinHandle<()>,
+    pub producer: StatsProducer,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,7 +283,7 @@ pub fn start_server(
     rack_id: Uuid,
     sled_id: Uuid,
     log: Logger,
-) -> anyhow::Result<JoinHandle<()>> {
+) -> anyhow::Result<StatsServer> {
     let addr = local_underlay_address()?;
     let sa = SocketAddr::new(addr, port);
     let log_config = LogConfig::Config(ConfigLogging::StderrTerminal {
@@ -304,7 +313,11 @@ pub fn start_server(
         default_request_body_max_bytes: 1024 * 1024 * 1024,
     };
 
-    Ok(tokio::spawn(async move {
-        run_oximeter(registry, config, log).await
-    }))
+    let producer = StatsProducer {
+        id: registry.producer_id(),
+        address: sa,
+    };
+    let handle =
+        tokio::spawn(async move { run_oximeter(registry, config, log).await });
+    Ok(StatsServer { handle, producer })
 }
