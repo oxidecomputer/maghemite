@@ -11,7 +11,7 @@ use oxide_vpc::api::{
     ClearVirt2BoundaryReq, IpCidr, Ipv4Cidr, Ipv4PrefixLen, Ipv6Cidr,
     Ipv6PrefixLen, NoResp, SetVirt2BoundaryReq, TunnelEndpoint, Vni,
 };
-use oxnet::IpNet;
+use oxnet::{IpNet, Ipv6Net};
 use slog::Logger;
 use slog::{error, info, o};
 use slog_error_chain::{InlineErrorChain, SlogInlineError};
@@ -22,6 +22,9 @@ use std::net::{IpAddr, Ipv6Addr};
 pub enum Error {
     #[error("failed to get ip addresses from illumos")]
     GetIpAddrs(#[source] libnet::Error),
+
+    #[error("failed to get routes from illumos")]
+    GetRoutes(#[source] libnet::Error),
 
     #[error("failed to add route to illumos: {route:?}")]
     AddRoute {
@@ -61,13 +64,19 @@ pub enum Error {
 /// The illumos backend for ddm-lower
 pub struct IllumosBackend {
     log: Logger,
+    routable_interfaces: HashSet<InterfaceName>,
 }
 
 impl IllumosBackend {
     // Create a new [`IllumosBackend`]
-    pub fn new(log: &Logger) -> Self {
+    pub fn new(
+        log: &Logger,
+        // The set of interfaces configured in ddmd that we exchange routes over.
+        routable_interfaces: HashSet<InterfaceName>,
+    ) -> Self {
         Self {
             log: log.new(o!("backend" => "illumos")),
+            routable_interfaces,
         }
     }
 
@@ -287,6 +296,56 @@ impl IllumosBackend {
         } else {
             Err(errors)
         }
+    }
+
+    /// Return all routes owned by DDM
+    ///
+    /// DDM owns all routes that contain the following:
+    ///  1. A nexthop interface that is one of the sled data plane interfaces
+    ///  2. A destination prefix that is IPv6
+    ///  3. A destination prefix that is not link-local
+    ///  4. A gateway that is IPv6
+    pub fn get_owned_routes(&self) -> Result<HashSet<Route>, Error> {
+        // Get the interfaces as strings for use below.
+        // This is so we don't allocate for every route in order to create an
+        // `InterfaceName`, but instead allocate only this small hashset of
+        // references.
+        let routable_interfaces: HashSet<_> = self
+            .routable_interfaces
+            .iter()
+            .map(|s| s.0.as_str())
+            .collect();
+
+        let routes = libnet::get_routes()
+            .map_err(Error::GetRoutes)?
+            .iter()
+            .filter_map(|r| {
+                let Some(nexthop_iface) = &r.ifx else {
+                    return None;
+                };
+                let IpAddr::V6(dest) = r.dest else {
+                    return None;
+                };
+                let IpAddr::V6(gw) = r.gw else {
+                    return None;
+                };
+                if !routable_interfaces.contains(nexthop_iface.as_str()) {
+                    return None;
+                }
+                if dest.is_unicast_link_local() {
+                    return None;
+                }
+
+                Some(Route {
+                    // TODO: Log errors and move on?
+                    dest: Ipv6Net::new(dest, r.mask.try_into().unwrap())
+                        .unwrap(),
+                    gw: gw,
+                    ifname: InterfaceName::new(nexthop_iface),
+                })
+            })
+            .collect();
+        Ok(routes)
     }
 
     /// Read all the IPv6 addresses known to illumos

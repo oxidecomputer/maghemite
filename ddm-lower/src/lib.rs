@@ -28,6 +28,8 @@ pub mod illumos;
     PartialEq,
     Eq,
     Hash,
+    PartialOrd,
+    Ord,
 )]
 pub struct InterfaceName(String);
 
@@ -43,7 +45,16 @@ impl InterfaceName {
 
 // A route that can be installed in the underlying platform
 #[derive(
-    Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash,
+    Debug,
+    Clone,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
 )]
 pub struct Route {
     pub dest: Ipv6Net,

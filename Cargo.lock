@@ -358,7 +358,7 @@ dependencies = [
  "itertools 0.15.0",
  "lazy_static",
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "mg-api-types",
  "mg-api-types-versions",
  "mg-common",
@@ -1453,7 +1453,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ispf",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "mg-common",
  "omicron-common",
  "oximeter",
@@ -1523,7 +1523,7 @@ dependencies = [
  "derive_more 2.1.1",
  "dpd-client",
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
  "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
  "oxnet",
@@ -3847,7 +3847,7 @@ dependencies = [
  "futures",
  "indicatif",
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=main)",
  "oxnet",
  "prettyplease",
  "propolis-client",
@@ -3879,6 +3879,28 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libnet"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes#d1775ac1777d100c10902587585dce8ff9139237"
+dependencies = [
+ "anyhow",
+ "cfg-if",
+ "colored",
+ "dlpi",
+ "libc",
+ "num_enum 0.7.6",
+ "nvpair",
+ "nvpair-sys",
+ "oxnet",
+ "rand 0.10.4",
+ "rusty-doors",
+ "socket2",
+ "thiserror 2.0.21",
+ "tracing",
+ "winnow 1.0.4",
+]
 
 [[package]]
 name = "libnet"
@@ -4167,7 +4189,7 @@ dependencies = [
  "backoff",
  "clap",
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "oximeter",
  "oximeter-producer",
  "oxnet",
@@ -4199,7 +4221,7 @@ dependencies = [
  "ddm-admin-client",
  "ddm-api-types-versions",
  "dpd-client",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "mg-api-types",
  "mg-common",
  "oxnet",
@@ -5068,7 +5090,7 @@ version = "0.1.0"
 source = "git+https://github.com/oxidecomputer/opte?rev=2c6efefe14321dafe7e9e80129d38316adb2d238#2c6efefe14321dafe7e9e80129d38316adb2d238"
 dependencies = [
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=main)",
  "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=2c6efefe14321dafe7e9e80129d38316adb2d238)",
  "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=2c6efefe14321dafe7e9e80129d38316adb2d238)",
  "postcard",
@@ -5082,7 +5104,7 @@ version = "0.1.0"
 source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
 dependencies = [
  "libc",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=main)",
  "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
  "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
  "postcard",
@@ -9150,7 +9172,7 @@ name = "util"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=get-routes)",
  "slog",
  "slog-async",
  "slog-envlogger",
@@ -9850,7 +9872,7 @@ source = "git+https://github.com/oxidecomputer/falcon?branch=main#7844ad97064115
 dependencies = [
  "anyhow",
  "cargo_metadata",
- "libnet",
+ "libnet 0.1.0 (git+https://github.com/oxidecomputer/netadm-sys?branch=main)",
  "oxnet",
  "zone 0.3.1 (git+https://github.com/oxidecomputer/zone)",
 ]

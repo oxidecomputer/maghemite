@@ -9,11 +9,12 @@ use crate::db::{Db, DbData, effective_route_set};
 use crate::reconciler::{
     RECONCILE_INTERVAL, ReconcilerTrigger, desired_underlay,
 };
-use crate::{dbg, inf};
+use crate::{dbg, err, inf};
 use ddm_api_types::net::TunnelOrigin;
-use ddm_lower::illumos::{Error as IllumosError, IllumosBackend};
+use ddm_lower::illumos::IllumosBackend;
 use ddm_lower::{InterfaceName, Route};
 use slog::Logger;
+use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::time::MissedTickBehavior;
@@ -41,15 +42,6 @@ impl Desired {
     }
 }
 
-/// The routes whose removal failed, which must be folded back into the next
-/// pass's state so the removal is retried.
-fn removal_retries(errors: Vec<IllumosError>) -> impl Iterator<Item = Route> {
-    errors.into_iter().filter_map(|e| match e {
-        IllumosError::RemoveRoute { route, .. } => Some(route),
-        _ => None,
-    })
-}
-
 /// A reconciler for server routers that applies the desired underlay routes
 /// from the database to the illumos kernel and the desired tunnel routes to
 /// OPTE.
@@ -61,9 +53,23 @@ pub struct ServerReconciler {
 }
 
 impl ServerReconciler {
-    pub fn new(db: Db, log: Logger) -> Self {
+    pub fn new(db: Db, log: Logger, valid_addrobjs: &[String]) -> Self {
+        let routable_interfaces = valid_addrobjs
+            .iter()
+            .map(|addrobj| {
+                // SAFETY: `expect` is fine, because this is hardcoded smf
+                // config. We expect it's correct or nothing will work, and
+                // so we should fail hard and fast.
+                InterfaceName::new(
+                    addrobj
+                        .split_once('/')
+                        .expect("addrobj formatted correctly")
+                        .0,
+                )
+            })
+            .collect();
         Self {
-            backend: Arc::new(IllumosBackend::new(&log)),
+            backend: Arc::new(IllumosBackend::new(&log, routable_interfaces)),
             db,
             log,
         }
@@ -85,6 +91,8 @@ impl ServerReconciler {
         // the reconciler's previous desired state rather than against the
         // dataplane, to prevent deletion of routes this reconciler did not
         // create (e.g. static kernel routes).
+        //
+        // TODO: Remove this once OPTE is covered
         let mut last = Desired::default();
 
         loop {
@@ -113,62 +121,83 @@ impl ServerReconciler {
     /// Awaiting the pass serializes reconciliation; the watch channel coalesces
     /// any changes that arrive meanwhile.
     ///
-    /// Each pass removes the routes that dropped out of the desired state
-    /// since the last pass, then re-applies the full desired set. The backend
-    /// operations are idempotent (libnet ensures presence), so the re-apply
-    /// heals routes lost behind our back and retries failed adds. Routes
-    /// whose removal fails are folded back into the returned state so the
-    /// next pass retries the removal; without this they would leak into the
-    /// dataplane forever.
     ///
-    /// Note that if the process running the reconciler restarts, the previous
-    /// desired state will be lost. This will leak routes that failed removal
-    /// until the next restart of the machine. While unfortunate, this is a
-    /// tradeoff for the lack of recording in the reconciler, and is better than
-    /// the alternative of removing routes that are not owned by the reconciler,
-    /// if we blindly deleted routes not in the current desired state.
+    /// Each pass compares the current data plane state to the desired state,
+    /// adding new routes that don't exist in the current state, and removing
+    /// routes that no longer exist in the desired state.
+    ///
+    /// TODO: Do this for Tunnel routes as well
     async fn reconcile(
         &self,
         last: Desired,
         desired: Desired,
         trigger: ReconcilerTrigger,
     ) -> Desired {
-        let underlay_remove: Vec<Route> = last
-            .underlay
-            .difference(&desired.underlay)
-            .cloned()
-            .collect();
-        let tunnel_remove: HashSet<TunnelOrigin> =
-            last.tunnel.difference(&desired.tunnel).copied().collect();
-
-        dbg!(
-            self.log,
-            LOG_TAG,
-            "{} pass: {} underlay / {} tunnel desired, removing {} / {}",
-            trigger,
-            desired.underlay.len(),
-            desired.tunnel.len(),
-            underlay_remove.len(),
-            tunnel_remove.len(),
-        );
-
         let backend = self.backend.clone();
+        let log = self.log.clone();
         let result = tokio::task::spawn_blocking(move || {
             let mut next = desired.clone();
 
-            if !underlay_remove.is_empty()
-                && let Err(errors) =
-                    backend.remove_underlay_routes(underlay_remove)
-            {
-                // We log this in the backend. No need to duplicate here,
-                // although we may want to collect stats in the future.
-                next.underlay.extend(removal_retries(errors));
-            }
-            // Add failures automatically get retried from the desired state on
-            // next reconciliation. No need to track.
-            let _ = backend.add_underlay_routes(
-                desired.underlay.iter().cloned().collect(),
+            let tunnel_remove: HashSet<TunnelOrigin> =
+                last.tunnel.difference(&desired.tunnel).copied().collect();
+
+            let current_illumos_routes = match backend.get_owned_routes() {
+                Ok(routes) => routes,
+                Err(err) => {
+                    err!(
+                        log,
+                        LOG_TAG,
+                        "{} pass: Failed to retrieve routes from illumos: {}",
+                        trigger,
+                        InlineErrorChain::new(&err)
+                    );
+
+                    // If we can't retrieve routes, this ensures we'll try to
+                    // add all routes, and won't try to delete any below.
+                    //
+                    // The next time through we'll hopefully succeed and be
+                    // more precise.
+                    //
+                    // We could also choose to exit here and try again in the
+                    // next pass, but it's possible that `get_owned_routes`
+                    // fails, but the add succeeds, thus preventing us from
+                    // having to wait for the next reconciliation to add new
+                    // routes.
+                    HashSet::new()
+                }
+            };
+
+            let underlay_remove: Vec<Route> = current_illumos_routes
+                .difference(&desired.underlay)
+                .cloned()
+                .collect();
+
+            let underlay_add: Vec<Route> = desired
+                .underlay
+                .difference(&current_illumos_routes)
+                .cloned()
+                .collect();
+
+            dbg!(
+                log,
+                LOG_TAG,
+                "{} pass: {} underlay / {} tunnel desired, adding {} underlay, \
+                removing {} / {}",
+                trigger,
+                desired.underlay.len(),
+                desired.tunnel.len(),
+                underlay_add.len(),
+                underlay_remove.len(),
+                tunnel_remove.len(),
             );
+
+            // We log failures in the backend. No need to duplicate here,
+            // although we may want to collect stats in the future.
+            let _ = backend.remove_underlay_routes(underlay_remove);
+
+            // We log failures in the backend. No need to duplicate here,
+            // although we may want to collect stats in the future.
+            let _ = backend.add_underlay_routes(underlay_add);
 
             // Tunnel endpoints for one prefix are added and cleared
             // individually. We add before removing so that we never leave a
@@ -203,42 +232,5 @@ impl ServerReconciler {
         // nothing cancels the blocking task. The join can only fail while the
         // runtime is already shutting down.
         result.expect("reconcile pass failed")
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use pretty_assertions::assert_eq;
-
-    #[test]
-    fn test_removal_retries() {
-        let r = Route {
-            dest: "fd00:1::/64".parse().unwrap(),
-            gw: "fe80::1".parse().unwrap(),
-            ifname: InterfaceName::new("cxgbe0"),
-        };
-        let errors = vec![
-            IllumosError::RemoveRoute {
-                route: r.clone(),
-                err: libnet::route::Error::DoesNotExist,
-            },
-            // An add failure also carries a route, but add failures retry
-            // from the desired state and must not be folded back in.
-            IllumosError::AddRoute {
-                route: Route {
-                    dest: "fd00:2::/64".parse().unwrap(),
-                    gw: "fe80::2".parse().unwrap(),
-                    ifname: InterfaceName::new("cxgbe0"),
-                },
-                err: libnet::route::Error::Exists,
-            },
-        ];
-
-        // Only failed removals are retried; other errors carry no route.
-        let retries: Vec<Route> = removal_retries(errors).collect();
-        assert_eq!(retries, vec![r]);
-
-        assert_eq!(removal_retries(Vec::new()).count(), 0);
     }
 }

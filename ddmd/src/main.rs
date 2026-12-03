@@ -191,7 +191,12 @@ async fn run() {
                     .spawn();
             }
             RouterKind::Server => {
-                ServerReconciler::new(db.clone(), log.clone()).spawn();
+                ServerReconciler::new(
+                    db.clone(),
+                    log.clone(),
+                    arg.addresses.as_slice(),
+                )
+                .spawn();
             }
         }
     }
