@@ -6,7 +6,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "4.0.0"
+    "version": "5.0.0"
   },
   "paths": {
     "/disable-stats": {
@@ -156,6 +156,8 @@
     },
     "/peers": {
       "get": {
+        "summary": "Get the routing session on each address object, keyed by address",
+        "description": "object name, including sessions that have not discovered a peer.",
         "operationId": "get_peers",
         "responses": {
           "200": {
@@ -286,6 +288,31 @@
                     },
                     "uniqueItems": true
                   }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/stats/producer": {
+      "get": {
+        "summary": "Get the oximeter producer serving this router's stats.",
+        "description": "Returns 404 if stats are not enabled.",
+        "operationId": "get_stats_producer",
+        "responses": {
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsProducer"
                 }
               }
             }
@@ -543,8 +570,8 @@
           "path"
         ]
       },
-      "PeerInfo": {
-        "description": "Information about a DDM peer.",
+      "Peer": {
+        "description": "A discovered DDM peer.",
         "type": "object",
         "properties": {
           "addr": {
@@ -557,27 +584,53 @@
           "kind": {
             "$ref": "#/components/schemas/RouterKind"
           },
-          "status": {
-            "$ref": "#/components/schemas/PeerStatus"
+          "version": {
+            "description": "DDM protocol version the peer advertised during discovery.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0
           }
         },
         "required": [
           "addr",
           "host",
           "kind",
+          "version"
+        ]
+      },
+      "PeerInfo": {
+        "description": "The routing session on one address object.",
+        "type": "object",
+        "properties": {
+          "duration": {
+            "description": "How long the session has been in its current state.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Duration"
+              }
+            ]
+          },
+          "external": {
+            "description": "Whether the session was added through the external peers API rather than configured when the router started.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PeerStatus"
+          }
+        },
+        "required": [
+          "duration",
+          "external",
           "status"
         ]
       },
       "PeerStatus": {
-        "description": "Status of a DDM peer, including how long the peer has been in its current state.",
+        "description": "State of a routing session. A session has a peer only while exchanging routes with it.",
         "oneOf": [
           {
             "type": "object",
             "properties": {
-              "duration": {
-                "$ref": "#/components/schemas/Duration"
-              },
-              "type": {
+              "state": {
                 "type": "string",
                 "enum": [
                   "init"
@@ -585,17 +638,13 @@
               }
             },
             "required": [
-              "duration",
-              "type"
+              "state"
             ]
           },
           {
             "type": "object",
             "properties": {
-              "duration": {
-                "$ref": "#/components/schemas/Duration"
-              },
-              "type": {
+              "state": {
                 "type": "string",
                 "enum": [
                   "solicit"
@@ -603,17 +652,16 @@
               }
             },
             "required": [
-              "duration",
-              "type"
+              "state"
             ]
           },
           {
             "type": "object",
             "properties": {
-              "duration": {
-                "$ref": "#/components/schemas/Duration"
+              "peer": {
+                "$ref": "#/components/schemas/Peer"
               },
-              "type": {
+              "state": {
                 "type": "string",
                 "enum": [
                   "exchange"
@@ -621,26 +669,8 @@
               }
             },
             "required": [
-              "duration",
-              "type"
-            ]
-          },
-          {
-            "type": "object",
-            "properties": {
-              "duration": {
-                "$ref": "#/components/schemas/Duration"
-              },
-              "type": {
-                "type": "string",
-                "enum": [
-                  "expired"
-                ]
-              }
-            },
-            "required": [
-              "duration",
-              "type"
+              "peer",
+              "state"
             ]
           }
         ]
@@ -650,6 +680,23 @@
         "enum": [
           0,
           1
+        ]
+      },
+      "StatsProducer": {
+        "description": "The oximeter producer serving this router's stats. Its samples are collected with `GET http://{address}/{id}`.",
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "address",
+          "id"
         ]
       },
       "TunnelOrigin": {

@@ -48,16 +48,45 @@ impl Db {
         lock!(self.data).imported.clone()
     }
 
-    pub fn imported_count(&self) -> usize {
-        lock!(self.data).imported.len()
+    /// Imported routes for which `filter` returns true.
+    fn imported_matching(
+        &self,
+        filter: impl Fn(&Route) -> bool,
+    ) -> HashSet<Route> {
+        lock!(self.data)
+            .imported
+            .iter()
+            .filter(|r| filter(r))
+            .cloned()
+            .collect()
+    }
+
+    /// Imported routes learned from the peer at `nexthop`.
+    pub fn imported_from(&self, nexthop: Ipv6Addr) -> HashSet<Route> {
+        self.imported_matching(|r| r.nexthop == nexthop)
+    }
+
+    /// The number of imported routes learned from the peer at `nexthop`.
+    pub fn imported_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        lock!(self.data)
+            .imported
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn imported_tunnel(&self) -> HashSet<TunnelRoute> {
         lock!(self.data).imported_tunnel.clone()
     }
 
-    pub fn imported_tunnel_count(&self) -> usize {
-        lock!(self.data).imported_tunnel.len()
+    /// The number of imported tunnel routes learned from the peer at
+    /// `nexthop`.
+    pub fn imported_tunnel_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        lock!(self.data)
+            .imported_tunnel
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn import(&self, r: &HashSet<Route>) {
@@ -159,15 +188,8 @@ impl Db {
         &self,
         dst: Ipv6Net,
         nexthop: Ipv6Addr,
-    ) -> Vec<Route> {
-        let data = lock!(self.data);
-        let mut result = Vec::new();
-        for x in &data.imported {
-            if x.destination == dst && x.nexthop == nexthop {
-                result.push(x.clone());
-            }
-        }
-        result
+    ) -> HashSet<Route> {
+        self.imported_matching(|r| r.destination == dst && r.nexthop == nexthop)
     }
 
     pub fn get_external_peers(&self) -> BTreeSet<String> {
