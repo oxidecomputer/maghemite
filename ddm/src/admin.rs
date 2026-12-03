@@ -7,20 +7,25 @@ use crate::defaults::{
     DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL,
 };
+use crate::oxstats::StatsServer;
 use crate::sm::{
-    AdminEvent, Event, InterfaceState, PrefixSet, SessionStats, SmContext,
-    StateMachine,
+    AdminEvent, Event, Interface, InterfaceState, PrefixSet, SessionStats,
+    SmContext, StateMachine,
 };
 use camino::Utf8PathBuf;
 use ddm_api::DdmAdminApi;
 use ddm_api::ddm_admin_api_mod;
-use ddm_api_types::admin::{EnableStatsRequest, ExpirePathParams, PrefixMap};
+use ddm_api_types::admin::{
+    EnableStatsRequest, ExpirePathParams, PrefixMap, StatsProducer,
+};
 use ddm_api_types::db::{PeerInfo, RouterKind, TunnelRoute};
 use ddm_api_types::exchange::PathVector;
 use ddm_api_types::external_peers::ExternalPeers;
 use ddm_api_types::net::TunnelOrigin;
+use ddm_api_types_versions::v4;
 use dropshot::ApiDescription;
 use dropshot::ApiDescriptionBuildErrors;
+use dropshot::ClientErrorStatusCode;
 use dropshot::ConfigDropshot;
 use dropshot::ConfigLogging;
 use dropshot::ConfigLoggingLevel;
@@ -30,19 +35,19 @@ use dropshot::HttpResponseUpdatedNoContent;
 use dropshot::Path;
 use dropshot::RequestContext;
 use dropshot::TypedBody;
+use iddqd::IdOrdMap;
 use mg_common::lock;
 use oxnet::Ipv6Net;
-use slog::{Logger, debug, error, info, o};
+use slog::{Logger, error, info, o, warn};
 use slog_error_chain::InlineErrorChain;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{SendError, Sender, channel};
 use std::time::Duration;
 use tokio::spawn;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub const DDM_STATS_PORT: u16 = 8001;
@@ -56,11 +61,11 @@ pub struct RouterStats {
 }
 
 #[derive(Clone)]
-pub struct HandlerContext {
+pub struct ApiHandlerContext {
     pub db: Db,
     pub stats: Arc<RouterStats>,
-    pub peers: Vec<SmContext>,
-    pub stats_handler: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub peers: IdOrdMap<SmContext>,
+    pub stats_handler: Arc<Mutex<Option<StatsServer>>>,
     pub tunables: Tunables,
     pub router_kind: RouterKind,
     pub rack_id: Option<Uuid>,
@@ -69,9 +74,68 @@ pub struct HandlerContext {
     pub log: Logger,
 }
 
-impl HandlerContext {
+impl ApiHandlerContext {
     pub fn event_channels(&self) -> impl Iterator<Item = &Sender<Event>> {
         self.peers.iter().map(|x| &x.tx)
+    }
+
+    /// Reject the request unless this router is of kind `kind`.
+    fn require_router_kind(&self, kind: RouterKind) -> Result<(), AdminError> {
+        if self.router_kind != kind {
+            return Err(AdminError::UnsupportedRouterKind(kind));
+        }
+        Ok(())
+    }
+}
+
+/// Errors returned by admin API handlers.
+#[derive(Debug, thiserror::Error)]
+enum AdminError {
+    #[error("only supported for {0} routers")]
+    UnsupportedRouterKind(RouterKind),
+
+    #[error("address object {0} is in use by a non-external peer")]
+    AddressObjectInUse(String),
+
+    #[error("stats are not enabled")]
+    StatsDisabled,
+
+    #[error("admin event send: sending on a closed channel")]
+    EventSend,
+
+    #[error("failed to start stats server")]
+    StatsServer(#[source] anyhow::Error),
+}
+
+// `SendError` only carries the unsent event back to the caller; the error
+// itself always means the receiver hung up.
+impl From<SendError<Event>> for AdminError {
+    fn from(_: SendError<Event>) -> Self {
+        Self::EventSend
+    }
+}
+
+impl From<AdminError> for HttpError {
+    fn from(e: AdminError) -> Self {
+        let msg = InlineErrorChain::new(&e).to_string();
+        match e {
+            AdminError::UnsupportedRouterKind(_)
+            | AdminError::AddressObjectInUse(_) => {
+                Self::for_bad_request(None, msg)
+            }
+            AdminError::StatsDisabled => {
+                // Unlike for_not_found, this sends the message to the
+                // client, so it learns why nothing was found.
+                Self::for_client_error(
+                    None,
+                    ClientErrorStatusCode::NOT_FOUND,
+                    msg,
+                )
+            }
+            AdminError::EventSend | AdminError::StatsServer(_) => {
+                Self::for_internal_error(msg)
+            }
+        }
     }
 }
 
@@ -108,7 +172,7 @@ pub fn handler(
     addr: IpAddr,
     port: u16,
     admin_port_file: Option<Utf8PathBuf>,
-    context: Arc<Mutex<HandlerContext>>,
+    context: Arc<Mutex<ApiHandlerContext>>,
     log: Logger,
 ) -> Result<(), String> {
     let sa: SocketAddr = match addr {
@@ -176,27 +240,42 @@ pub fn handler(
 pub enum DdmAdminApiImpl {}
 
 impl DdmAdminApi for DdmAdminApiImpl {
-    type Context = Arc<Mutex<HandlerContext>>;
+    type Context = Arc<Mutex<ApiHandlerContext>>;
 
     async fn get_peers(
         ctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseOk<HashMap<u32, PeerInfo>>, HttpError> {
+    ) -> Result<HttpResponseOk<HashMap<String, PeerInfo>>, HttpError> {
+        let ctx = lock!(ctx.context());
+        Ok(HttpResponseOk(
+            ctx.peers
+                .iter()
+                .map(|sm| {
+                    (
+                        sm.config.aobj_name.clone(),
+                        sm.iface.snapshot().peer_info(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    async fn get_peers_v4(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashMap<u32, v4::db::PeerInfo>>, HttpError> {
         let ctx = lock!(ctx.context());
         let mut result = HashMap::new();
-        for sm in &ctx.peers {
-            // Compute status first so peer_status() never runs while we hold
-            // any of the InterfaceState mutexes below.
-            let status = sm.iface.peer_status();
-            let if_index = *lock!(sm.iface.if_index);
-            let Some(peer) = lock!(sm.iface.peer_identity).clone() else {
+        for sm in ctx.peers.iter() {
+            let iface = sm.iface.snapshot();
+            let Some(peer) = iface.peer() else {
                 continue;
             };
+            let elapsed = iface.last_fsm_state_change.elapsed();
             result.insert(
-                if_index,
-                PeerInfo {
-                    status,
+                iface.if_index,
+                v4::db::PeerInfo {
+                    status: v4::db::PeerStatus::Exchange(elapsed),
                     addr: peer.addr,
-                    host: peer.hostname,
+                    host: peer.hostname.clone(),
                     kind: peer.kind,
                 },
             );
@@ -213,11 +292,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
 
         for e in ctx.event_channels() {
             e.send(Event::Admin(AdminEvent::Expire(addr)))
-                .map_err(|e| {
-                    HttpError::for_internal_error(format!(
-                        "admin event send: {e}"
-                    ))
-                })?;
+                .map_err(AdminError::from)?;
         }
 
         Ok(HttpResponseUpdatedNoContent())
@@ -284,9 +359,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
             e.send(Event::Admin(AdminEvent::Announce(PrefixSet::Underlay(
                 prefixes.clone(),
             ))))
-            .map_err(|e| {
-                HttpError::for_internal_error(format!("admin event send: {e}"))
-            })?;
+            .map_err(AdminError::from)?;
         }
 
         ctx.stats
@@ -301,6 +374,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
         request: TypedBody<HashSet<TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let ctx = lock!(ctx.context());
+        ctx.require_router_kind(RouterKind::Transit)?;
         let endpoints = request.into_inner();
         slog::info!(ctx.log, "advertise tunnel: {:#?}", endpoints);
         ctx.db.originate_tunnel(&endpoints);
@@ -309,9 +383,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
             e.send(Event::Admin(AdminEvent::Announce(PrefixSet::Tunnel(
                 endpoints.clone(),
             ))))
-            .map_err(|e| {
-                HttpError::for_internal_error(format!("admin event send: {e}"))
-            })?;
+            .map_err(AdminError::from)?;
         }
 
         ctx.stats
@@ -332,9 +404,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
             e.send(Event::Admin(AdminEvent::Withdraw(PrefixSet::Underlay(
                 prefixes.clone(),
             ))))
-            .map_err(|e| {
-                HttpError::for_internal_error(format!("admin event send: {e}"))
-            })?;
+            .map_err(AdminError::from)?;
         }
 
         ctx.stats
@@ -349,6 +419,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
         request: TypedBody<HashSet<TunnelOrigin>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let ctx = lock!(ctx.context());
+        ctx.require_router_kind(RouterKind::Transit)?;
         let endpoints = request.into_inner();
         slog::info!(ctx.log, "withdraw tunnel: {:#?}", endpoints);
         ctx.db.withdraw_tunnel(&endpoints);
@@ -357,9 +428,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
             e.send(Event::Admin(AdminEvent::Withdraw(PrefixSet::Tunnel(
                 endpoints.clone(),
             ))))
-            .map_err(|e| {
-                HttpError::for_internal_error(format!("admin event send: {e}"))
-            })?;
+            .map_err(AdminError::from)?;
         }
 
         ctx.stats
@@ -375,9 +444,8 @@ impl DdmAdminApi for DdmAdminApiImpl {
         let ctx = lock!(ctx.context());
 
         for e in ctx.event_channels() {
-            e.send(Event::Admin(AdminEvent::Sync)).map_err(|e| {
-                HttpError::for_internal_error(format!("admin event send: {e}"))
-            })?;
+            e.send(Event::Admin(AdminEvent::Sync))
+                .map_err(AdminError::from)?;
         }
 
         Ok(HttpResponseUpdatedNoContent())
@@ -408,11 +476,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
                     rq.sled_id,
                     log,
                 )
-                .map_err(|e| {
-                    HttpError::for_internal_error(format!(
-                        "failed to start stats server: {e}"
-                    ))
-                })?,
+                .map_err(AdminError::StatsServer)?,
             );
         }
 
@@ -425,11 +489,20 @@ impl DdmAdminApi for DdmAdminApiImpl {
         let ctx = lock!(ctx.context());
         let mut jh = lock!(ctx.stats_handler);
         if let Some(ref h) = *jh {
-            h.abort();
+            h.handle.abort();
         }
         *jh = None;
 
         Ok(HttpResponseUpdatedNoContent())
+    }
+
+    async fn get_stats_producer(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<StatsProducer>, HttpError> {
+        let ctx = lock!(ctx.context());
+        let server = lock!(ctx.stats_handler);
+        let server = server.as_ref().ok_or(AdminError::StatsDisabled)?;
+        Ok(HttpResponseOk(server.producer.clone()))
     }
 
     async fn set_external_peers(
@@ -437,15 +510,21 @@ impl DdmAdminApi for DdmAdminApiImpl {
         request: TypedBody<ExternalPeers>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let mut ctx = lock!(ctx.context());
-
-        if ctx.router_kind != RouterKind::Transit {
-            return Err(HttpError::for_bad_request(
-                None,
-                "external peers only supported for transit routers".into(),
-            ));
-        }
+        ctx.require_router_kind(RouterKind::Transit)?;
 
         let rq = request.into_inner();
+
+        // State machines are identified by address object name, so an
+        // external peer must not reuse one belonging to a static peer.
+        if let Some(aobj) = ctx
+            .peers
+            .iter()
+            .filter(|p| !p.iface.snapshot().external)
+            .map(|p| &p.config.aobj_name)
+            .find(|aobj| rq.address_objects.contains(*aobj))
+        {
+            return Err(AdminError::AddressObjectInUse(aobj.clone()).into());
+        }
 
         let current = ctx.db.get_external_peers();
         let to_create = rq.address_objects.difference(&current);
@@ -460,6 +539,15 @@ impl DdmAdminApi for DdmAdminApiImpl {
         ctx.db.set_external_peers(rq.address_objects.clone());
 
         for addr_obj in to_create.into_iter() {
+            if ctx.peers.get(addr_obj.as_str()).is_some() {
+                // this should not be possible given we still hold the ctx lock
+                error!(
+                    ctx.log,
+                    "BUG: state machine for address object {addr_obj} already exists"
+                );
+                continue;
+            }
+
             let (tx, rx) = channel();
 
             let config = crate::sm::Config {
@@ -489,12 +577,16 @@ impl DdmAdminApi for DdmAdminApiImpl {
             let sm_ctx = SmContext {
                 config,
                 db: ctx.db.clone(),
-                event_channels: ctx.event_channels().cloned().collect(),
+                event_channels: ctx
+                    .peers
+                    .iter()
+                    .map(|p| (p.config.aobj_name.clone(), p.tx.clone()))
+                    .collect(),
                 tx: tx.clone(),
                 log: ctx.log.clone(),
                 router_id: ctx.router_id.clone(),
                 rt: Arc::new(tokio::runtime::Handle::current()),
-                iface: Arc::new(InterfaceState::external()),
+                iface: Interface::new(InterfaceState::external()),
                 stats: Arc::new(SessionStats::default()),
                 discovery_stop: None,
                 first_run: true,
@@ -506,32 +598,24 @@ impl DdmAdminApi for DdmAdminApiImpl {
 
             sm.run().unwrap();
 
-            ctx.peers.push(sm_ctx.clone());
+            ctx.peers.insert_overwrite(sm_ctx);
         }
-
-        // Ensure our indices are unique and ordered.
-        let mut remove_idx = BTreeSet::default();
 
         for aobj in to_remove.into_iter() {
-            for (i, p) in ctx.peers.iter().enumerate() {
-                if p.iface.external {
-                    if &p.config.aobj_name == aobj {
-                        let _ = p.tx.send(Event::Admin(AdminEvent::Shutdown));
-                        remove_idx.insert(i);
-                        info!(
-                            ctx.log,
-                            "removing external peeer for address object {aobj}"
-                        );
-                    } else {
-                        debug!(ctx.log, "{aobj} != {}", p.config.aobj_name);
-                    }
-                }
-            }
-        }
-        // remove peers back to front so we don't shift the order out from under
-        // ourselves for the indexes we just gathered.
-        for i in remove_idx.iter().rev() {
-            ctx.peers.remove(*i);
+            let Some(p) = ctx
+                .peers
+                .get(aobj.as_str())
+                .filter(|p| p.iface.snapshot().external)
+            else {
+                warn!(
+                    ctx.log,
+                    "failed to find external peer {aobj} during removal"
+                );
+                continue;
+            };
+            let _ = p.tx.send(Event::Admin(AdminEvent::Shutdown));
+            info!(ctx.log, "removing external peer for address object {aobj}");
+            ctx.peers.remove(aobj.as_str());
         }
 
         Ok(HttpResponseUpdatedNoContent())
@@ -541,13 +625,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
         ctx: RequestContext<Self::Context>,
     ) -> Result<HttpResponseOk<ExternalPeers>, HttpError> {
         let ctx = lock!(ctx.context());
-
-        if ctx.router_kind != RouterKind::Transit {
-            return Err(HttpError::for_bad_request(
-                None,
-                "external peers only supported for transit routers".into(),
-            ));
-        }
+        ctx.require_router_kind(RouterKind::Transit)?;
 
         Ok(HttpResponseOk(ExternalPeers {
             address_objects: ctx.db.get_external_peers(),
@@ -555,8 +633,9 @@ impl DdmAdminApi for DdmAdminApiImpl {
     }
 }
 
-pub fn api_description()
--> Result<ApiDescription<Arc<Mutex<HandlerContext>>>, ApiDescriptionBuildErrors>
-{
+pub fn api_description() -> Result<
+    ApiDescription<Arc<Mutex<ApiHandlerContext>>>,
+    ApiDescriptionBuildErrors,
+> {
     ddm_admin_api_mod::api_description::<DdmAdminApiImpl>()
 }
