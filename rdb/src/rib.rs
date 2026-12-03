@@ -16,9 +16,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Runtime IPv4+IPv6 routing-information-base shape.
 pub type Rib = BTreeMap<IpNet, BTreeSet<Path>>;
 /// Runtime IPv4-only RIB.
-pub type Rib4 = BTreeMap<Ipv4Net, BTreeSet<Path>>;
+pub(crate) type Rib4 = BTreeMap<RibPrefix<Ipv4Net>, BTreeSet<Path>>;
 /// Runtime IPv6-only RIB.
-pub type Rib6 = BTreeMap<Ipv6Net, BTreeSet<Path>>;
+pub(crate) type Rib6 = BTreeMap<RibPrefix<Ipv6Net>, BTreeSet<Path>>;
+
+mod prefix;
+
+pub(crate) use prefix::{RibNet, RibPrefix, RibPrefixFamily};
 
 /// Extension methods on [`Rib`] that don't fit on the underlying `BTreeMap`.
 ///

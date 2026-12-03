@@ -11,25 +11,26 @@
 //!
 //! ## Selection
 //!
-//! `(*,G)` goes directly into `mrib_loc` because there's no source to resolve.
+//! [`Mrib::add_routes`] inserts `(*,G)` routes into `mrib_loc` without a
+//! source lookup.
 //! The multicast lower half advertises the selected group via DDM for underlay
 //! replication.
 //!
 //! `(S,G)` routes use the longest prefix in the unicast loc-rib that covers
-//! S and has a nonempty path set (default included). A shutdown-only match
-//! still counts because unicast [bestpath] continues to select those paths.
+//! S (default included). A shutdown-only match still counts because unicast
+//! [bestpath] continues to select those paths.
 //!
 //! [bestpath]: crate::bestpath::bestpaths
 //!
 //! ```text
-//! mrib_in: configured (G,VNI) and (S,G,VNI) routes
+//! mrib_in: configured (*,G,VNI) and (S,G,VNI) routes
 //!   |
 //!   +-- (*,G) --> mrib_in -> mrib_loc
 //!   |
 //!   +-- (S,G) --> group keys by source S
 //!   |               for each chunk of up to 64 keys:
 //!   |                 hold the IP family's loc-rib lock
-//!   |                 covering prefix for S with a nonempty path set?
+//!   |                 covering prefix for S in the loc-rib?
 //!   |                   yes: mrib_in -> mrib_loc
 //!   |                   no:  mrib_loc -= keys
 //!   |
@@ -62,8 +63,12 @@
 //! 3. `Mrib::state` (`mrib_in`, `mrib_loc`, and the source index)
 //! 4. `Mrib::watchers`, taken after `Mrib::state` is released
 //!
-//! Unicast paths release every RIB lock before notifying `Db::watchers` or
-//! revalidating the MRIB.
+//! The `unicast` module keeps the RIB guards private. Unicast paths release
+//! these guards before notifying `Db::watchers` or revalidating the MRIB.
+//! For lock preconditions on method calls, see
+//! [Static Lock Capabilities for Deadlock Freedom, §4.4][lock-capabilities].
+//!
+//! [lock-capabilities]: https://homes.cs.washington.edu/~mernst/pubs/lock-capabilities-tr111001.pdf#page=10
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +77,7 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use mg_api_types::rdb::rib::AddressFamily;
 use mg_common::{lock, read_lock, write_lock};
 use oxnet::IpNet;
@@ -95,15 +101,15 @@ pub type MribTable = BTreeMap<MulticastRouteKey, MulticastRoute>;
 ///
 /// - `mrib_in`: All configured multicast routes (currently static only).
 /// - `mrib_loc`: Routes that passed selection.
-///   - A `(*,G)` wildcard route passes selection directly.
+///   - A `(*,G)` route is selected when it is added.
 ///   - An `(S,G)` route is selected when the unicast loc-rib has a prefix
-///     that covers source S and has a nonempty path set. The lookup stops at
-///     the longest prefix like this (default included), even if all its paths
-///     are marked for shutdown.
+///     that covers source S. The lookup stops at the longest prefix like
+///     this (default included), even if all its paths are marked for
+///     shutdown.
 ///
 ///     This is a next-hop reachability rule in the vein of
-///     [RFC 4271 §9.1.2.1][RFC 4271], and not an RPF check. We do not currently
-///     track which neighbor or interface resolved source S.
+///     [RFC 4271 §9.1.2.1][RFC 4271], and not an RPF check. We do not
+///     currently track which neighbor or interface resolved source S.
 ///
 /// Today, both tables hold one route per [`MulticastRouteKey`].
 ///
@@ -125,7 +131,7 @@ pub(crate) struct Mrib {
     /// Each registration has its own inner `Arc`. Cleanup in
     /// [`Self::notify`] uses that identity to keep a newer registration
     /// under the same tag.
-    watchers: Arc<RwLock<Vec<Arc<MribWatcher>>>>,
+    watchers: Arc<RwLock<IdOrdMap<WatcherHandle>>>,
 
     log: Logger,
 }
@@ -151,8 +157,21 @@ struct MribWatcher {
     ///
     /// A later registration with the same tag replaces this one.
     tag: String,
-    /// Channel that receives MRIB change notifications.
+    /// Sends MRIB change notifications to the watcher.
     sender: Sender<MribChangeNotification>,
+}
+
+/// A registered watcher, keyed by its tag in [`Mrib::watchers`].
+struct WatcherHandle(Arc<MribWatcher>);
+
+impl IdOrdItem for WatcherHandle {
+    type Key<'a> = &'a str;
+
+    fn key(&self) -> Self::Key<'_> {
+        &self.0.tag
+    }
+
+    id_upcast!();
 }
 
 /// Remove `key` from the source index.
@@ -197,8 +216,8 @@ impl Mrib {
     pub(crate) fn new(log: Logger) -> Self {
         Self {
             state: Arc::new(Mutex::new(MribState::default())),
-            watchers: Arc::new(RwLock::new(Vec::new())),
-            log,
+            watchers: Arc::new(RwLock::new(IdOrdMap::new())),
+            log: log.new(slog::o!("unit" => UNIT_MRIB)),
         }
     }
 
@@ -212,9 +231,9 @@ impl Mrib {
         tag: String,
         sender: Sender<MribChangeNotification>,
     ) {
-        let mut watchers = write_lock!(self.watchers);
-        watchers.retain(|w| w.tag != tag);
-        watchers.push(Arc::new(MribWatcher { tag, sender }));
+        write_lock!(self.watchers).insert_overwrite(WatcherHandle(Arc::new(
+            MribWatcher { tag, sender },
+        )));
     }
 
     /// Notify all watchers of MRIB changes.
@@ -222,8 +241,8 @@ impl Mrib {
     /// [`Self::add_routes`], [`Self::remove_routes`], and
     /// [`Self::set_source_reachable`] do not trigger notifications.
     ///
-    /// [`crate::Db`] collects the keys a logical operation modifies
-    /// and calls this once with the entire set.
+    /// [`crate::Db`] calls this once per operation, with all keys that the
+    /// operation modified.
     ///
     /// Sends happen under the read lock. A watcher whose channel has closed
     /// is logged and then removed under the write lock, matched by its `Arc`
@@ -231,7 +250,7 @@ impl Mrib {
     /// between the send and the removal holds a new `Arc` and is kept.
     pub(crate) fn notify(&self, n: MribChangeNotification) {
         let mut closed = Vec::new();
-        for watcher in read_lock!(self.watchers).iter() {
+        for WatcherHandle(watcher) in read_lock!(self.watchers).iter() {
             if let Err(e) = watcher.sender.send(n.clone()) {
                 rdb_log!(
                     self,
@@ -239,7 +258,6 @@ impl Mrib {
                     "failed to send MRIB change notification to watcher \
                      {}: {e}",
                     watcher.tag;
-                    "unit" => UNIT_MRIB,
                     "message" => "mrib_change_notification",
                     "message_contents" => format!("{n}"),
                     "error" => format!("{e}")
@@ -248,8 +266,15 @@ impl Mrib {
             }
         }
         if !closed.is_empty() {
-            write_lock!(self.watchers)
-                .retain(|w| !closed.iter().any(|c| Arc::ptr_eq(c, w)));
+            let mut watchers = write_lock!(self.watchers);
+            for closed in &closed {
+                if watchers
+                    .get(closed.tag.as_str())
+                    .is_some_and(|current| Arc::ptr_eq(&current.0, closed))
+                {
+                    watchers.remove(closed.tag.as_str());
+                }
+            }
         }
     }
 
@@ -346,9 +371,8 @@ impl Mrib {
     /// the upsert replaces the existing entry with the new route. If `routes`
     /// has a key more than once, the last entry wins.
     ///
-    /// With no source to resolve, `(*,G)` routes are also selected (directly) into
-    /// `mrib_loc` under the same lock. The caller (`Db`) is responsible for
-    /// selecting `(S,G)` routes.
+    /// The same lock also covers `mrib_loc` updates for `(*,G)` routes.
+    /// The caller (`Db`) selects `(S,G)` routes.
     ///
     /// Returns the keys whose `mrib_in` or `mrib_loc` entry was modified.
     pub(crate) fn add_routes(
@@ -552,7 +576,7 @@ mod tests {
 
         let watchers = read_lock!(mrib.watchers);
         assert_eq!(watchers.len(), 1);
-        assert_eq!(watchers[0].tag, "live");
+        assert!(watchers.get("live").is_some());
     }
 
     #[test]
