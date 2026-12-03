@@ -12,9 +12,40 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv6Addr;
 use tokio::sync::watch;
 
+/// A wrapper around a [`watch::Sender`] that only exposes methods relevant
+/// to [`Db`]
+///
+/// The inner watch channel maintains the data in a RwLock. This means that we
+/// should hold borrows  for as short as possible to not block the sender.
+#[derive(Clone)]
+struct DbDataSender {
+    sender: watch::Sender<DbData>,
+}
+
+impl DbDataSender {
+    pub fn new(sender: watch::Sender<DbData>) -> DbDataSender {
+        Self { sender }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<DbData> {
+        self.sender.subscribe()
+    }
+
+    pub fn borrow(&self) -> watch::Ref<'_, DbData> {
+        self.sender.borrow()
+    }
+
+    pub fn send_modify<F>(&self, modify: F)
+    where
+        F: FnOnce(&mut DbData),
+    {
+        self.sender.send_modify(modify);
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
-    data: watch::Sender<DbData>,
+    data: DbDataSender,
 }
 
 // All state is held in memory only. Sled-agent's DDM reconciler re-advertises
@@ -36,7 +67,7 @@ const _: () = {
 impl Db {
     pub fn new() -> Self {
         Self {
-            data: watch::Sender::new(DbData::default()),
+            data: DbDataSender::new(watch::Sender::new(DbData::default())),
         }
     }
 

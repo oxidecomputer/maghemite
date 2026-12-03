@@ -89,7 +89,7 @@ impl ServerReconciler {
 
         loop {
             let trigger = tokio::select! {
-                _ = ticker.tick() => { ReconcilerTrigger::Timeout}
+                _ = ticker.tick() => { ReconcilerTrigger::Timeout }
                 changed = rx.changed() => {
                     if changed.is_err() {
                         // The Db was dropped; nothing left to reconcile.
