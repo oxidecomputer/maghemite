@@ -13,10 +13,10 @@ use std::net::Ipv6Addr;
 use tokio::sync::watch;
 
 /// A wrapper around a [`watch::Sender`] that only exposes methods relevant
-/// to [`Db`]
+/// to [`Db`].
 ///
-/// The inner watch channel maintains the data in a RwLock. This means that we
-/// should hold borrows  for as short as possible to not block the sender.
+/// The inner watch channel maintains the data in an RwLock. This means that we
+/// should hold borrows for as short a time as possible to not block the sender.
 #[derive(Clone)]
 struct DbDataSender {
     sender: watch::Sender<DbData>,
