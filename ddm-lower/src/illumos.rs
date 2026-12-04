@@ -11,7 +11,7 @@ use oxide_vpc::api::{
     ClearVirt2BoundaryReq, IpCidr, Ipv4Cidr, Ipv4PrefixLen, Ipv6Cidr,
     Ipv6PrefixLen, NoResp, SetVirt2BoundaryReq, TunnelEndpoint, Vni,
 };
-use oxnet::{IpNet, Ipv6Net};
+use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 use slog::Logger;
 use slog::{error, info, o, warn};
 use slog_error_chain::{InlineErrorChain, SlogInlineError};
@@ -59,6 +59,9 @@ pub enum Error {
         #[source]
         err: opte_ioctl::Error,
     },
+
+    #[error("failed to get tunnel routes")]
+    OpteDumpV2B(#[source] opte_ioctl::Error),
 }
 
 /// The illumos backend for ddm-lower
@@ -90,7 +93,14 @@ impl IllumosBackend {
     ) -> Result<(), Vec<Error>> {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let local_addrs = Self::read_local_ipv6_addrs().map_err(|e| vec![e])?;
+        let local_addrs = Self::read_local_ipv6_addrs().map_err(|e| {
+            error!(
+                self.log,
+                "failed to read local ipv6 addresses: {}",
+                InlineErrorChain::new(&e)
+            );
+            vec![e]
+        })?;
         routes.retain(|r| !Self::route_is_local(r, &local_addrs));
 
         let mut errors = vec![];
@@ -200,24 +210,96 @@ impl IllumosBackend {
         }
     }
 
+    /// Get all existing tunnel routes from OPTE
+    ///
+    /// We only return an error if we can't access OPTE. Tunnel routes that
+    /// cannot be parsed due to invalid prefixes are logged internally.
+    pub fn get_tunnel_routes(&self) -> Result<HashSet<TunnelOrigin>, Error> {
+        // We can't move forward if either of these hdl calls fails.
+        let hdl = OpteHdl::open().map_err(|e| {
+            error!(self.log, "failed to open OpteHdl: {e}");
+            Error::OpteOpenHdl(e)
+        })?;
+        let mappings = hdl
+            .dump_v2b()
+            .map_err(|e| {
+                error!(self.log, "failed to dump opte v2b mappings: {e}");
+                Error::OpteDumpV2B(e)
+            })?
+            .mappings;
+        let mut origins = HashSet::new();
+        for (vip, teps) in mappings.ip4 {
+            let overlay_prefix =
+                match Ipv4Net::new(vip.ip().into(), vip.prefix_len()) {
+                    Ok(prefix) => IpNet::V4(prefix),
+                    Err(e) => {
+                        warn!(
+                            self.log,
+                            "Failed to construct v4 prefix for {vip:?}: {e}"
+                        );
+                        continue;
+                    }
+                };
+            for tep in teps {
+                let origin = TunnelOrigin {
+                    overlay_prefix,
+                    boundary_addr: tep.ip.into(),
+                    vni: tep.vni.as_u32(),
+                    // No way to retrieve this
+                    metric: 0,
+                };
+                origins.insert(origin);
+            }
+        }
+
+        for (vip, teps) in mappings.ip6 {
+            let overlay_prefix =
+                match Ipv6Net::new(vip.ip().into(), vip.prefix_len()) {
+                    Ok(prefix) => IpNet::V6(prefix),
+                    Err(e) => {
+                        warn!(
+                            self.log,
+                            "Failed to construct v6 prefix for {vip:?}: {e}"
+                        );
+                        continue;
+                    }
+                };
+
+            for tep in teps {
+                let origin = TunnelOrigin {
+                    overlay_prefix,
+                    boundary_addr: tep.ip.into(),
+                    vni: tep.vni.as_u32(),
+                    // No way to retrieve this
+                    metric: 0,
+                };
+                origins.insert(origin);
+            }
+        }
+
+        Ok(origins)
+    }
+
     /// Add tunnel routes to OPTE
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
     pub fn add_tunnel_routes(
         &self,
-        ifname: InterfaceName,
         origins: &HashSet<TunnelOrigin>,
     ) -> Result<(), Vec<Error>> {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let hdl = OpteHdl::open().map_err(|e| vec![Error::OpteOpenHdl(e)])?;
+        let hdl = OpteHdl::open().map_err(|e| {
+            error!(self.log, "failed to open OpteHdl: {e}");
+            vec![Error::OpteOpenHdl(e)]
+        })?;
         let (tunnel_routes, mut errors) = create_tunnel_routes(origins);
 
         for (vip, tep) in tunnel_routes {
             info!(
                 self.log,
-                "[{}] adding tunnel routes", ifname;
+                "adding tunnel routes";
                 "prefix" => %vip,
                 "tunnel_endpoints" => ?tep
             );
@@ -226,14 +308,14 @@ impl IllumosBackend {
                 Ok(NoResp { .. }) => {
                     info!(
                         self.log,
-                        "[{}] successfully added tunnel routes", ifname;
+                        "successfully added tunnel routes";
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep
                     );
                 }
                 Err(err) => {
                     error!(self.log,
-                        "[{}] failed to add tunnel routes", ifname;
+                        "failed to add tunnel routes";
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep,
                         "error" => InlineErrorChain::new(&err));
@@ -255,18 +337,20 @@ impl IllumosBackend {
     /// be used by the reconciler for statistics and external reporting.
     pub fn remove_tunnel_routes(
         &self,
-        ifname: InterfaceName,
         origins: &HashSet<TunnelOrigin>,
     ) -> Result<(), Vec<Error>> {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let hdl = OpteHdl::open().map_err(|e| vec![Error::OpteOpenHdl(e)])?;
+        let hdl = OpteHdl::open().map_err(|e| {
+            error!(self.log, "failed to open OpteHdl: {e}");
+            vec![Error::OpteOpenHdl(e)]
+        })?;
         let (tunnel_routes, mut errors) = create_tunnel_routes(origins);
 
         for (vip, tep) in tunnel_routes {
             info!(
                 self.log,
-                "[{}] removing tunnel routes", ifname;
+                "removing tunnel routes";
                 "prefix" => %vip,
                 "tunnel_endpoints" => ?tep
             );
@@ -275,14 +359,14 @@ impl IllumosBackend {
                 Ok(NoResp { .. }) => {
                     info!(
                         self.log,
-                        "[{}] successfully removed tunnel routes", ifname;
+                        "successfully removed tunnel routes";
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep
                     );
                 }
                 Err(err) => {
                     error!(self.log,
-                        "[{}] failed to remove tunnel routes", ifname;
+                        "failed to remove tunnel routes";
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep,
                         "error" => InlineErrorChain::new(&err));
@@ -305,6 +389,9 @@ impl IllumosBackend {
     ///  2. A destination prefix that is IPv6
     ///  3. A destination prefix that is not link-local
     ///  4. A gateway that is IPv6
+    ///
+    /// We only return an error if we fail to retrieve any routes. Errors
+    /// parsing routes are logged internally.
     pub fn get_owned_routes(&self) -> Result<HashSet<Route>, Error> {
         // Get the interfaces as strings for use below.
         // This is so we don't allocate for every route in order to create an
@@ -416,10 +503,12 @@ fn create_tunnel_routes(
     }
     let tunnel_routes = prefix_map.into_iter().map(|(pfx, endpoints)| {
         let vip = match pfx {
+            // SAFETY: Prefixes are already verified by IpNet
             IpNet::V4(p) => IpCidr::Ip4(Ipv4Cidr::new(
                 p.addr().into(),
                 Ipv4PrefixLen::new(p.width()).unwrap(),
             )),
+            // SAFETY: Prefixes are already verified by IpNet
             IpNet::V6(p) => IpCidr::Ip6(Ipv6Cidr::new(
                 p.addr().into(),
                 Ipv6PrefixLen::new(p.width()).unwrap(),

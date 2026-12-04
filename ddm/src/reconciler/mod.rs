@@ -51,7 +51,7 @@ pub(crate) fn desired_underlay(data: &DbData) -> HashSet<Route> {
 
 // Did the database change trigger a watch notification or did we reach a
 // periodic timeout.
-#[derive(Debug, Clone, Display)]
+#[derive(Debug, Clone, Copy, Display)]
 enum ReconcilerTrigger {
     WatchNotification,
     Timeout,

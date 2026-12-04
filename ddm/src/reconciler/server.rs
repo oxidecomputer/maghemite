@@ -13,7 +13,7 @@ use crate::{dbg, err, inf};
 use ddm_api_types::net::TunnelOrigin;
 use ddm_lower::illumos::IllumosBackend;
 use ddm_lower::{InterfaceName, Route};
-use slog::Logger;
+use slog::{Logger, o};
 use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -84,17 +84,6 @@ impl ServerReconciler {
         let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-        // The previous pass's desired state.
-        //
-        // The dataplane has shared ownership, and routes are not only created
-        // or removed by this reconciler. Removals are computed against
-        // the reconciler's previous desired state rather than against the
-        // dataplane, to prevent deletion of routes this reconciler did not
-        // create (e.g. static kernel routes).
-        //
-        // TODO: Remove this once OPTE is covered
-        let mut last = Desired::default();
-
         loop {
             let trigger = tokio::select! {
                 _ = ticker.tick() => { ReconcilerTrigger::Timeout }
@@ -112,7 +101,7 @@ impl ServerReconciler {
                 }
             };
             let desired = Desired::new(&rx.borrow_and_update());
-            last = self.reconcile(last, desired, trigger).await;
+            self.reconcile(desired, trigger).await;
         }
     }
 
@@ -121,109 +110,16 @@ impl ServerReconciler {
     /// Awaiting the pass serializes reconciliation; the watch channel coalesces
     /// any changes that arrive meanwhile.
     ///
-    ///
     /// Each pass compares the current data plane state to the desired state,
     /// adding new routes that don't exist in the current state, and removing
     /// routes that no longer exist in the desired state.
-    ///
-    /// TODO: Do this for Tunnel routes as well
-    async fn reconcile(
-        &self,
-        last: Desired,
-        desired: Desired,
-        trigger: ReconcilerTrigger,
-    ) -> Desired {
+    async fn reconcile(&self, desired: Desired, trigger: ReconcilerTrigger) {
         let backend = self.backend.clone();
         let log = self.log.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let mut next = desired.clone();
-
-            let tunnel_remove: HashSet<TunnelOrigin> =
-                last.tunnel.difference(&desired.tunnel).copied().collect();
-
-            let current_illumos_routes = match backend.get_owned_routes() {
-                Ok(routes) => routes,
-                Err(err) => {
-                    err!(
-                        log,
-                        LOG_TAG,
-                        "{} pass: Failed to retrieve routes from illumos: {}",
-                        trigger,
-                        InlineErrorChain::new(&err)
-                    );
-
-                    // If we can't retrieve routes, this ensures we'll try to
-                    // add all routes, and won't try to delete any below.
-                    //
-                    // The next time through we'll hopefully succeed and be
-                    // more precise.
-                    //
-                    // We could also choose to exit here and try again in the
-                    // next pass, but it's possible that `get_owned_routes`
-                    // fails, but the add succeeds, thus preventing us from
-                    // having to wait for the next reconciliation to add new
-                    // routes.
-                    HashSet::new()
-                }
-            };
-
-            let underlay_remove: Vec<Route> = current_illumos_routes
-                .difference(&desired.underlay)
-                .cloned()
-                .collect();
-
-            let underlay_add: Vec<Route> = desired
-                .underlay
-                .difference(&current_illumos_routes)
-                .cloned()
-                .collect();
-
-            dbg!(
-                log,
-                LOG_TAG,
-                "{} pass: {} underlay / {} tunnel desired, adding {} underlay, \
-                removing {} / {}",
-                trigger,
-                desired.underlay.len(),
-                desired.tunnel.len(),
-                underlay_add.len(),
-                underlay_remove.len(),
-                tunnel_remove.len(),
-            );
-
-            // We log failures in the backend. No need to duplicate here,
-            // although we may want to collect stats in the future.
-            let _ = backend.remove_underlay_routes(underlay_remove);
-
-            // We log failures in the backend. No need to duplicate here,
-            // although we may want to collect stats in the future.
-            let _ = backend.add_underlay_routes(underlay_add);
-
-            // Tunnel endpoints for one prefix are added and cleared
-            // individually. We add before removing so that we never leave a
-            // prefix without a TEP unnecessarily.
-            if !desired.tunnel.is_empty() {
-                // Add failures automatically get retried from the desired state
-                // on next reconciliation. No need to track.
-                let _ = backend.add_tunnel_routes(
-                    InterfaceName::new(LOG_TAG),
-                    &desired.tunnel,
-                );
-            }
-            if !tunnel_remove.is_empty()
-                && backend
-                    .remove_tunnel_routes(
-                        InterfaceName::new(LOG_TAG),
-                        &tunnel_remove,
-                    )
-                    .is_err()
-            {
-                // OPTE clear errors do not identify which origins failed,
-                // so retry the whole batch.
-                next.tunnel.extend(tunnel_remove);
-            }
-
-            next
+            let Desired { underlay, tunnel } = desired;
+            Self::reconcile_underlay_routes(underlay, trigger, &backend, &log);
+            Self::reconcile_tunnel_routes(tunnel, trigger, &backend, &log);
         })
         .await;
 
@@ -231,6 +127,105 @@ impl ServerReconciler {
         // the whole process rather than surfacing here as a JoinError, and
         // nothing cancels the blocking task. The join can only fail while the
         // runtime is already shutting down.
-        result.expect("reconcile pass failed")
+        result.expect("reconcile pass failed");
+    }
+
+    fn reconcile_underlay_routes(
+        desired: HashSet<Route>,
+        trigger: ReconcilerTrigger,
+        backend: &IllumosBackend,
+        log: &Logger,
+    ) {
+        let log = log.new(o!("routes" => "underlay"));
+        let current = match backend.get_owned_routes() {
+            Ok(routes) => routes,
+            Err(err) => {
+                err!(
+                    log,
+                    LOG_TAG,
+                    "{} pass: Failed to retrieve routes from illumos: {}",
+                    trigger,
+                    InlineErrorChain::new(&err)
+                );
+
+                // If we can't retrieve routes, this ensures we'll try to
+                // add all routes, and won't try to delete any below.
+                //
+                // The next time through we'll hopefully succeed and be
+                // more precise.
+                //
+                // We could also choose to exit here and try again in the
+                // next pass, but it's possible that `get_owned_routes`
+                // fails, but the add succeeds, thus preventing us from
+                // having to wait for the next reconciliation to add new
+                // routes.
+                HashSet::new()
+            }
+        };
+
+        let underlay_remove: Vec<Route> =
+            current.difference(&desired).cloned().collect();
+
+        let underlay_add: Vec<Route> =
+            desired.difference(&current).cloned().collect();
+
+        dbg!(
+            log,
+            LOG_TAG,
+            "{} pass for underlay: {} desired, adding {}, removing {}",
+            trigger,
+            desired.len(),
+            underlay_add.len(),
+            underlay_remove.len(),
+        );
+
+        // We log failures in the backend. No need to duplicate here,
+        // although we may want to collect stats in the future.
+        let _ = backend.remove_underlay_routes(underlay_remove);
+
+        // We log failures in the backend. No need to duplicate here,
+        // although we may want to collect stats in the future.
+        let _ = backend.add_underlay_routes(underlay_add);
+    }
+
+    fn reconcile_tunnel_routes(
+        desired: HashSet<TunnelOrigin>,
+        trigger: ReconcilerTrigger,
+        backend: &IllumosBackend,
+        log: &Logger,
+    ) {
+        let log = log.new(o!("routes" => "tunnel"));
+        let Ok(current) = backend.get_tunnel_routes() else {
+            // We already log errors in the backend
+            return;
+        };
+
+        let tunnel_remove: HashSet<TunnelOrigin> =
+            current.difference(&desired).copied().collect();
+
+        let tunnel_add: HashSet<TunnelOrigin> =
+            desired.difference(&current).copied().collect();
+
+        dbg!(
+            log,
+            LOG_TAG,
+            "{} pass for tunnel: {} desired, adding {}, removing {}",
+            trigger,
+            desired.len(),
+            tunnel_add.len(),
+            tunnel_remove.len(),
+        );
+
+        // Tunnel endpoints for one prefix are added and cleared
+        // individually. We add before removing so that we never leave a
+        // prefix without a TEP unnecessarily.
+        if !tunnel_add.is_empty() {
+            // We already log errors in the backend
+            let _ = backend.add_tunnel_routes(&tunnel_add);
+        }
+        if !tunnel_remove.is_empty() {
+            // We already log errors in the backend
+            let _ = backend.remove_tunnel_routes(&tunnel_remove);
+        }
     }
 }
