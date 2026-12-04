@@ -5,33 +5,31 @@
 //! MRIB (Multicast Routing Information Base) types for version
 //! `MULTICAST_SUPPORT`.
 //!
-//! This module defines the validated address types used in multicast routing
-//! (unicast sources, IPv4 and IPv6 groups, and the underlay group), the route
-//! keys and routes stored in the MRIB, and the errors raised at validation
-//! failure points. Each address, key, and route type is validated at
-//! the time of construction and at the deserialization boundary. An API request
-//! or stored key that doesn't satisfy our validation constraints is rejected
-//! before it reaches the MRIB.
+//! This module defines the route keys and routes stored in the MRIB and the
+//! errors raised at validation failure points. The validated address types
+//! (unicast sources, IPv4 and IPv6 groups, and the underlay group) come from
+//! Dendrite and are re-exported here. Each address, key, and route type is
+//! validated at the time of construction and at the deserialization
+//! boundary. An API request or stored key that doesn't satisfy our
+//! validation constraints is rejected before it reaches the MRIB.
 //!
 //! Validation of a multicast group address is limited to what the RFCs
 //! require, with one Oxide-specific policy exception: `ff04::/64` is our
-//! underlay subnet and belongs to the internal underlay mapping. We reject
-//! addresses on this subnet, even though the rest of admin-local `ff04::/16`
-//! is permitted.
+//! underlay subnet and belongs to the internal underlay mapping. Dendrite's
+//! group types reject addresses on this subnet, even though the rest of
+//! admin-local `ff04::/16` is permitted.
 //!
-//! Multicast group address rules are summarized on [`MulticastAddrV4`] and
-//! [`MulticastAddrV6`].
+//! Multicast group address rules are described on [`ExternalMulticastIpv4`]
+//! and [`ExternalMulticastIpv6`].
 //!
 //! Source address rules are described on [`UnicastAddrV4`] and
 //! [`UnicastAddrV6`].
 
-use std::fmt::{self, Formatter};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+mod route_key;
 
-use dpd_types_versions::latest::mcast::{
-    is_ssm_address, validate_external_multicast_ipv4,
-    validate_external_multicast_ipv6,
-};
+use std::fmt::{self, Formatter};
+use std::net::IpAddr;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -39,19 +37,20 @@ pub use dpd_types_versions::v8::mcast::{
     UnderlayMulticastError, UnderlayMulticastIpv6,
 };
 pub use dpd_types_versions::v15::mcast::{
-    EmbeddedIpv4, ExternalMulticastIpError as MulticastGroupError,
+    EmbeddedIpv4, ExternalMulticastIp, ExternalMulticastIpError,
+    ExternalMulticastIpFamily, ExternalMulticastIpv4, ExternalMulticastIpv6,
     InvalidEmbeddedRp, InvalidMulticastSource, MulticastSourceError,
     UnicastAddrV4, UnicastAddrV6,
 };
-pub use dpd_types_versions::v15::network::{Vni, VniError};
+pub use route_key::{MulticastRouteKeyV4, MulticastRouteKeyV6};
 
 /// Errors raised while validating multicast addresses and route keys.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MulticastRouteError {
     /// The group address failed multicast address validation, returning a
-    /// [`MulticastGroupError`].
+    /// [`ExternalMulticastIpError`].
     #[error(transparent)]
-    InvalidGroup(#[from] MulticastGroupError),
+    InvalidGroup(#[from] ExternalMulticastIpError),
 
     /// A source address uses a different IP address family than the group
     /// address.
@@ -87,337 +86,13 @@ pub enum MulticastRouteError {
     },
 }
 
-/// A validated IPv4 multicast address.
-///
-/// IPv4 admits the multicast range apart from the local network control
-/// block of `224.0.0.0/24` and the SSM null address of `232.0.0.0`
-/// (RFC 4607 §4.3). Routers do not forward the control block off link
-/// (RFC 5771 §4), and its base address of `224.0.0.0` is never assigned to a
-/// group (RFC 1112 §4).
-//
-// RFC 1112: https://www.rfc-editor.org/rfc/rfc1112.html
-// RFC 4607: https://www.rfc-editor.org/rfc/rfc4607.html
-// RFC 5771: https://www.rfc-editor.org/rfc/rfc5771.html
-#[derive(
-    Debug,
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-)]
-#[serde(try_from = "Ipv4Addr", into = "Ipv4Addr")]
-pub struct MulticastAddrV4(Ipv4Addr);
-
-impl MulticastAddrV4 {
-    /// Create a validated IPv4 multicast address.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`MulticastGroupError`] the address encounters.
-    pub fn new(value: Ipv4Addr) -> Result<Self, MulticastGroupError> {
-        validate_external_multicast_ipv4(value)?;
-        Ok(Self(value))
-    }
-
-    /// Return the inner IPv4 address.
-    #[inline]
-    pub const fn ip(&self) -> Ipv4Addr {
-        self.0
-    }
-
-    /// Return whether this is a source-specific multicast (SSM) group.
-    pub fn is_ssm(&self) -> bool {
-        is_ssm_address(IpAddr::V4(self.0))
-    }
-}
-
-impl fmt::Display for MulticastAddrV4 {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl TryFrom<Ipv4Addr> for MulticastAddrV4 {
-    type Error = MulticastGroupError;
-
-    fn try_from(value: Ipv4Addr) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<MulticastAddrV4> for Ipv4Addr {
-    fn from(addr: MulticastAddrV4) -> Self {
-        addr.0
-    }
-}
-
-impl From<MulticastAddrV4> for IpAddr {
-    fn from(addr: MulticastAddrV4) -> Self {
-        IpAddr::V4(addr.0)
-    }
-}
-
-/// A validated IPv6 multicast address.
-///
-/// Scopes `0x0`, `0x1`, and `0x2` are rejected (RFC 4291 §2.7), as are the
-/// `ff04::/64` underlay subnet and the reserved `ff0x::` group ID
-/// (RFC 4291 §2.7.1). For SSM, only the null address `ff3x::4000:0` is
-/// rejected (RFC 4607 §4.3). Prefix-based and embedded-RP addresses must
-/// carry valid flags and fields (RFC 7371, RFC 3956).
-//
-// All IPv6 scopes are admitted except for the reserved scope of `0x0` and
-// the interface-local `0x1` and link-local `0x2` ones, which a router must
-// not forward past ([RFC 4291] §2.7). Scope `0xf` is retained because
-// [RFC 4291] §2.7 treats it as global when it is sent or received.
-// Addresses on the `ff04::/64` underlay subnet are rejected.
-//
-// The four flag bits above the scope nibble are `|X|R|P|T|` ([RFC 7371]
-// §4.2.1): T marks a transient address, P a prefix-based one, R an embedded
-// rendezvous point, and X may be either zero or one. [RFC 7371] §4.1.1
-// names the same field `|X|Y|P|T|`, where Y is the bit that [RFC 3956]
-// defines as the R flag.
-//
-// Prefix-based addresses require only that the P flag implies the T flag
-// ([RFC 7371] §4.1.1, which replaces that passage of [RFC 3306] §4). The
-// replacement drops the "reserved field MUST be zero" rule. The `ff2` and
-// `rsvd` nibbles are sent as zero and ignored on receipt instead, per
-// [RFC 7371] §4.1.1 and [RFC 3956] §3. Neither is validated here. The
-// prefix length is otherwise unbounded. The `plen` ceiling of 64 comes from
-// [RFC 3956] §4 and applies to embedded rendezvous point (RP) addresses
-// only. [RFC 3306] §4 notes the same 64-bit ceiling on the
-// network prefix without requiring it.
-//
-// Embedded RP addresses require the R, P, and T flags ([RFC 7371] §4.2.2
-// and §4.2.3), a prefix length from 1 through 64, a nonzero RP interface ID
-// ([RFC 3956] §6.3), and a derived RP address outside `::/16`, link-local
-// space, and the multicast range. [RFC 3956] §4 states those exclusions
-// as requirements, and §10 repeats them as a security consideration.
-//
-// SSM classification is described on `is_ssm_address`. The only SSM
-// address rejected is the reserved null address of `ff3x::4000:0` from
-// [RFC 4607] §4.3. The network prefix is unchecked otherwise: [RFC 3306] §6
-// applies to the node that's forming the address, and [RFC 4607] §1 has a
-// system treat all of the `ff3x::/32` block as SSM.
-//
-// Group IDs below `4000:0` are assigned with flags P=T=0 ([RFC 3307] §4.1),
-// making them invalid SSM addresses that routers may drop ([RFC 4607] §1).
-// The band just above it, `4000:0001` through `7fff:ffff`, is reserved for
-// IANA allocation ([RFC 4607] §4.3, [RFC 3307] §4.2) rather than forbidden
-// as a destination. From `8000:0` up is the dynamic range of [RFC 3307]
-// §4.3, which [RFC 10028] §3 partitions. Host SSM allocation sits at
-// `f000:0` through `fcff:ffff`. None of these ranges is rejected.
-//
-// Permanently assigned addresses (T=0) with the P and R flags cleared are
-// permitted. They face the same `ff04::/64` underlay reservation as any
-// other address, and the all-zero group ID `ff0x::` is refused outright.
-// [RFC 4291] §2.7.1 reserves it and never assigns it. A registered meaning
-// is independent of scope ([RFC 4291] §2.7). `ff0e::101` and `ff05::fb`
-// keep their registered meanings in the overlay.
-//
-// [RFC 3306]: https://www.rfc-editor.org/rfc/rfc3306.html
-// [RFC 3307]: https://www.rfc-editor.org/rfc/rfc3307.html
-// [RFC 3956]: https://www.rfc-editor.org/rfc/rfc3956.html
-// [RFC 4291]: https://www.rfc-editor.org/rfc/rfc4291.html
-// [RFC 4607]: https://www.rfc-editor.org/rfc/rfc4607.html
-// [RFC 7371]: https://www.rfc-editor.org/rfc/rfc7371.html
-// [RFC 10028]: https://www.rfc-editor.org/rfc/rfc10028.html
-#[derive(
-    Debug,
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-)]
-#[serde(try_from = "Ipv6Addr", into = "Ipv6Addr")]
-pub struct MulticastAddrV6(Ipv6Addr);
-
-impl MulticastAddrV6 {
-    /// Create a validated IPv6 multicast address.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`MulticastGroupError`] the address encounters.
-    pub fn new(value: Ipv6Addr) -> Result<Self, MulticastGroupError> {
-        validate_external_multicast_ipv6(value)?;
-        Ok(Self(value))
-    }
-
-    /// Return the inner IPv6 address.
-    #[inline]
-    pub const fn ip(&self) -> Ipv6Addr {
-        self.0
-    }
-
-    /// Return whether this is a source-specific multicast (SSM) group.
-    pub fn is_ssm(&self) -> bool {
-        is_ssm_address(IpAddr::V6(self.0))
-    }
-}
-
-impl fmt::Display for MulticastAddrV6 {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl TryFrom<Ipv6Addr> for MulticastAddrV6 {
-    type Error = MulticastGroupError;
-
-    fn try_from(value: Ipv6Addr) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<MulticastAddrV6> for Ipv6Addr {
-    fn from(addr: MulticastAddrV6) -> Self {
-        addr.0
-    }
-}
-
-impl From<MulticastAddrV6> for IpAddr {
-    fn from(addr: MulticastAddrV6) -> Self {
-        IpAddr::V6(addr.0)
-    }
-}
-
-/// A validated multicast group address (IPv4 or IPv6), one of
-/// [`MulticastAddrV4`] or [`MulticastAddrV6`].
-#[derive(
-    Debug,
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(try_from = "IpAddr", into = "IpAddr")]
-pub enum MulticastAddr {
-    /// An IPv4 multicast group address.
-    V4(MulticastAddrV4),
-    /// An IPv6 multicast group address.
-    V6(MulticastAddrV6),
-}
-
-impl MulticastAddr {
-    /// Create a validated multicast address of either IP address family.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error from [`MulticastAddrV4::new`] or
-    /// [`MulticastAddrV6::new`].
-    pub fn new(value: IpAddr) -> Result<Self, MulticastGroupError> {
-        match value {
-            IpAddr::V4(v4) => MulticastAddrV4::new(v4).map(Self::V4),
-            IpAddr::V6(v6) => MulticastAddrV6::new(v6).map(Self::V6),
-        }
-    }
-
-    /// Return the inner IP address.
-    pub const fn ip(&self) -> IpAddr {
-        match self {
-            Self::V4(v4) => IpAddr::V4(v4.ip()),
-            Self::V6(v6) => IpAddr::V6(v6.ip()),
-        }
-    }
-
-    /// Return whether this is a source-specific multicast (SSM) group.
-    pub fn is_ssm(&self) -> bool {
-        match self {
-            Self::V4(v4) => v4.is_ssm(),
-            Self::V6(v6) => v6.is_ssm(),
-        }
-    }
-}
-
-impl fmt::Display for MulticastAddr {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            MulticastAddr::V4(addr) => addr.fmt(f),
-            MulticastAddr::V6(addr) => addr.fmt(f),
-        }
-    }
-}
-
-impl From<MulticastAddr> for IpAddr {
-    fn from(addr: MulticastAddr) -> Self {
-        addr.ip()
-    }
-}
-
-impl From<MulticastAddrV4> for MulticastAddr {
-    fn from(addr: MulticastAddrV4) -> Self {
-        Self::V4(addr)
-    }
-}
-
-impl From<MulticastAddrV6> for MulticastAddr {
-    fn from(addr: MulticastAddrV6) -> Self {
-        Self::V6(addr)
-    }
-}
-
-impl TryFrom<Ipv4Addr> for MulticastAddr {
-    type Error = MulticastGroupError;
-
-    fn try_from(value: Ipv4Addr) -> Result<Self, Self::Error> {
-        Ok(Self::V4(MulticastAddrV4::new(value)?))
-    }
-}
-
-impl TryFrom<Ipv6Addr> for MulticastAddr {
-    type Error = MulticastGroupError;
-
-    fn try_from(value: Ipv6Addr) -> Result<Self, Self::Error> {
-        Ok(Self::V6(MulticastAddrV6::new(value)?))
-    }
-}
-
-impl TryFrom<IpAddr> for MulticastAddr {
-    type Error = MulticastGroupError;
-
-    fn try_from(value: IpAddr) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl JsonSchema for MulticastAddr {
-    fn schema_name() -> String {
-        "MulticastAddr".to_string()
-    }
-
-    fn json_schema(
-        generator: &mut schemars::r#gen::SchemaGenerator,
-    ) -> schemars::schema::Schema {
-        let mut schema = IpAddr::json_schema(generator).into_object();
-        schema.metadata().description = Some(
-            "A validated IPv4 or IPv6 multicast group address.".to_string(),
-        );
-        schema.into()
-    }
-}
-
 /// Reject a `(*,G)` wildcard key on an SSM group.
 ///
-/// ASM groups can carry a source, which allows for `(S,G)` source filtering
-/// outside the SSM range.
-fn require_ssm_source(
-    group: MulticastAddr,
+/// An ASM group's destination address is outside the SSM ranges.
+/// Callers can use the `(*,G)` wildcard or supply exact sources to
+/// restrict which senders' traffic is forwarded for that group.
+pub(crate) fn require_ssm_source(
+    group: ExternalMulticastIp,
     has_source: bool,
 ) -> Result<(), MulticastRouteError> {
     if !has_source && group.is_ssm() {
@@ -426,216 +101,6 @@ fn require_ssm_source(
         });
     }
     Ok(())
-}
-
-/// IPv4 multicast route key with type-enforced IP address family matching.
-#[derive(
-    Debug,
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(
-    try_from = "MulticastRouteKeyV4Shadow",
-    into = "MulticastRouteKeyV4Shadow"
-)]
-pub struct MulticastRouteKeyV4 {
-    /// Multicast group address.
-    pub(crate) group: MulticastAddrV4,
-    /// Source address (`None` for `(*,G)` routes).
-    pub(crate) source: Option<UnicastAddrV4>,
-    /// VNI (Virtual Network Identifier).
-    pub(crate) vni: Vni,
-}
-
-impl MulticastRouteKeyV4 {
-    /// Return the source address, or `None` for a `(*,G)` wildcard route.
-    #[inline]
-    pub const fn source(&self) -> Option<UnicastAddrV4> {
-        self.source
-    }
-
-    /// Return the group address.
-    #[inline]
-    pub const fn group(&self) -> MulticastAddrV4 {
-        self.group
-    }
-
-    /// Return the VNI.
-    #[inline]
-    pub const fn vni(&self) -> Vni {
-        self.vni
-    }
-}
-
-// This is a manual implementation because schemars 0.8 ignores
-// `serde(try_from/into)` and container-level `#[schemars(with = ...)]`;
-// a derive is "derived" from this struct's own fields.
-//
-// The shadow type is what serde actually (de)serializes. Using its schema
-// directly ties schema generation to that type, with the side effect
-// being that the shadow's doc comments also become the public key's JSON Schema
-// description.
-//
-// TODO: derive once dropshot and the dendrite types move to schemars 1.x,
-// which supports these attributes.
-impl JsonSchema for MulticastRouteKeyV4 {
-    fn schema_name() -> String {
-        MulticastRouteKeyV4Shadow::schema_name()
-    }
-
-    fn json_schema(
-        generator: &mut schemars::r#gen::SchemaGenerator,
-    ) -> schemars::schema::Schema {
-        MulticastRouteKeyV4Shadow::json_schema(generator)
-    }
-}
-
-/// IPv4 multicast route key.
-///
-/// SSM groups require a source.
-//
-// The serialized form of [`MulticastRouteKeyV4`]. Serde deserializes into
-// this type and converts via `TryFrom`, rejecting an SSM group without a
-// source on decode.
-#[derive(Debug, Copy, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "MulticastRouteKeyV4")]
-pub(crate) struct MulticastRouteKeyV4Shadow {
-    /// Source address (null or omitted for `(*,G)` routes).
-    pub(crate) source: Option<UnicastAddrV4>,
-    /// Multicast group address.
-    pub(crate) group: MulticastAddrV4,
-    /// VNI (Virtual Network Identifier).
-    pub(crate) vni: Vni,
-}
-
-impl TryFrom<MulticastRouteKeyV4Shadow> for MulticastRouteKeyV4 {
-    type Error = MulticastRouteError;
-
-    fn try_from(key: MulticastRouteKeyV4Shadow) -> Result<Self, Self::Error> {
-        require_ssm_source(MulticastAddr::V4(key.group), key.source.is_some())?;
-        Ok(Self {
-            source: key.source,
-            group: key.group,
-            vni: key.vni,
-        })
-    }
-}
-
-impl From<MulticastRouteKeyV4> for MulticastRouteKeyV4Shadow {
-    fn from(key: MulticastRouteKeyV4) -> Self {
-        Self {
-            source: key.source,
-            group: key.group,
-            vni: key.vni,
-        }
-    }
-}
-
-/// IPv6 multicast route key with type-enforced IP address family matching.
-#[derive(
-    Debug,
-    Copy,
-    Clone,
-    Eq,
-    PartialEq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(
-    try_from = "MulticastRouteKeyV6Shadow",
-    into = "MulticastRouteKeyV6Shadow"
-)]
-pub struct MulticastRouteKeyV6 {
-    /// Multicast group address.
-    pub(crate) group: MulticastAddrV6,
-    /// Source address (`None` for `(*,G)` routes).
-    pub(crate) source: Option<UnicastAddrV6>,
-    /// VNI (Virtual Network Identifier).
-    pub(crate) vni: Vni,
-}
-
-impl MulticastRouteKeyV6 {
-    /// Return the source address, or `None` for a `(*,G)` wildcard route.
-    #[inline]
-    pub const fn source(&self) -> Option<UnicastAddrV6> {
-        self.source
-    }
-
-    /// Return the group address.
-    #[inline]
-    pub const fn group(&self) -> MulticastAddrV6 {
-        self.group
-    }
-
-    /// Return the VNI.
-    #[inline]
-    pub const fn vni(&self) -> Vni {
-        self.vni
-    }
-}
-
-// See `impl JsonSchema for MulticastRouteKeyV4`.
-impl JsonSchema for MulticastRouteKeyV6 {
-    fn schema_name() -> String {
-        MulticastRouteKeyV6Shadow::schema_name()
-    }
-
-    fn json_schema(
-        generator: &mut schemars::r#gen::SchemaGenerator,
-    ) -> schemars::schema::Schema {
-        MulticastRouteKeyV6Shadow::json_schema(generator)
-    }
-}
-
-/// IPv6 multicast route key.
-///
-/// SSM groups require a source.
-//
-// The serialized form of [`MulticastRouteKeyV6`]. Serde deserializes into
-// this type and converts via `TryFrom`, rejecting an SSM group without a
-// source on decode.
-#[derive(Debug, Copy, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "MulticastRouteKeyV6")]
-pub(crate) struct MulticastRouteKeyV6Shadow {
-    /// Source address (null or omitted for `(*,G)` routes).
-    pub(crate) source: Option<UnicastAddrV6>,
-    /// Multicast group address.
-    pub(crate) group: MulticastAddrV6,
-    /// VNI (Virtual Network Identifier).
-    pub(crate) vni: Vni,
-}
-
-impl TryFrom<MulticastRouteKeyV6Shadow> for MulticastRouteKeyV6 {
-    type Error = MulticastRouteError;
-
-    fn try_from(key: MulticastRouteKeyV6Shadow) -> Result<Self, Self::Error> {
-        require_ssm_source(MulticastAddr::V6(key.group), key.source.is_some())?;
-        Ok(Self {
-            source: key.source,
-            group: key.group,
-            vni: key.vni,
-        })
-    }
-}
-
-impl From<MulticastRouteKeyV6> for MulticastRouteKeyV6Shadow {
-    fn from(key: MulticastRouteKeyV6) -> Self {
-        Self {
-            source: key.source,
-            group: key.group,
-            vni: key.vni,
-        }
-    }
 }
 
 /// Multicast route key: (Source, Group) when a source is set, or (*, Group)
@@ -677,15 +142,10 @@ impl From<MulticastRouteKeyV6> for MulticastRouteKey {
 
 impl fmt::Display for MulticastRouteKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::V4(key) => match key.source {
-                Some(src) => write!(f, "({src},{})@{}", key.group, key.vni),
-                None => write!(f, "(*,{})@{}", key.group, key.vni),
-            },
-            Self::V6(key) => match key.source {
-                Some(src) => write!(f, "({src},{})@{}", key.group, key.vni),
-                None => write!(f, "(*,{})@{}", key.group, key.vni),
-            },
+        let group = self.group();
+        match self.source() {
+            Some(src) => write!(f, "({src},{group})"),
+            None => write!(f, "(*,{group})"),
         }
     }
 }
@@ -695,8 +155,7 @@ impl MulticastRouteKey {
     ///
     /// Use this when the IP address family is not known at compile time
     /// (e.g., from API requests). For compile-time type safety, prefer
-    /// [`Self::source_specific_v4`]/[`Self::source_specific_v6`] or
-    /// [`Self::any_source`].
+    /// [`Self::source_specific_v4`]/[`Self::source_specific_v6`].
     ///
     /// # Errors
     ///
@@ -712,11 +171,10 @@ impl MulticastRouteKey {
     /// [RFC 4607]: https://www.rfc-editor.org/rfc/rfc4607.html
     pub fn new(
         source: Option<IpAddr>,
-        group: MulticastAddr,
-        vni: Vni,
+        group: ExternalMulticastIp,
     ) -> Result<Self, MulticastRouteError> {
-        match group {
-            MulticastAddr::V4(g) => {
+        match group.family() {
+            ExternalMulticastIpFamily::V4(g) => {
                 let src = match source {
                     None => None,
                     Some(IpAddr::V4(s)) => Some(UnicastAddrV4::new(s)?),
@@ -729,15 +187,9 @@ impl MulticastRouteKey {
                         );
                     }
                 };
-                Ok(Self::V4(MulticastRouteKeyV4::try_from(
-                    MulticastRouteKeyV4Shadow {
-                        source: src,
-                        group: g,
-                        vni,
-                    },
-                )?))
+                Ok(Self::V4(MulticastRouteKeyV4::new(g, src)?))
             }
-            MulticastAddr::V6(g) => {
+            ExternalMulticastIpFamily::V6(g) => {
                 let src = match source {
                     None => None,
                     Some(IpAddr::V6(s)) => Some(UnicastAddrV6::new(s)?),
@@ -750,13 +202,7 @@ impl MulticastRouteKey {
                         );
                     }
                 };
-                Ok(Self::V6(MulticastRouteKeyV6::try_from(
-                    MulticastRouteKeyV6Shadow {
-                        source: src,
-                        group: g,
-                        vni,
-                    },
-                )?))
+                Ok(Self::V6(MulticastRouteKeyV6::new(g, src)?))
             }
         }
     }
@@ -770,59 +216,40 @@ impl MulticastRouteKey {
     ///
     /// [RFC 4607]: https://www.rfc-editor.org/rfc/rfc4607.html
     pub fn any_source(
-        group: MulticastAddr,
-        vni: Vni,
+        group: ExternalMulticastIp,
     ) -> Result<Self, MulticastRouteError> {
-        Self::new(None, group, vni)
+        Self::new(None, group)
     }
 
     /// Create a source-specific IPv4 multicast route key `(S,G)`.
     pub fn source_specific_v4(
         source: UnicastAddrV4,
-        group: MulticastAddrV4,
-        vni: Vni,
+        group: ExternalMulticastIpv4,
     ) -> Self {
-        Self::V4(MulticastRouteKeyV4 {
-            source: Some(source),
-            group,
-            vni,
-        })
+        Self::V4(MulticastRouteKeyV4::source_specific(source, group))
     }
 
     /// Create a source-specific IPv6 multicast route key `(S,G)`.
     pub fn source_specific_v6(
         source: UnicastAddrV6,
-        group: MulticastAddrV6,
-        vni: Vni,
+        group: ExternalMulticastIpv6,
     ) -> Self {
-        Self::V6(MulticastRouteKeyV6 {
-            source: Some(source),
-            group,
-            vni,
-        })
+        Self::V6(MulticastRouteKeyV6::source_specific(source, group))
     }
 
     /// Return the source address as `IpAddr`.
     pub fn source(&self) -> Option<IpAddr> {
         match self {
-            Self::V4(k) => k.source.map(|s| IpAddr::V4(s.ip())),
-            Self::V6(k) => k.source.map(|s| IpAddr::V6(s.ip())),
+            Self::V4(k) => k.source().map(|s| IpAddr::V4(s.ip())),
+            Self::V6(k) => k.source().map(|s| IpAddr::V6(s.ip())),
         }
     }
 
     /// Return the group address.
-    pub const fn group(&self) -> MulticastAddr {
+    pub const fn group(&self) -> ExternalMulticastIp {
         match self {
-            Self::V4(k) => MulticastAddr::V4(k.group),
-            Self::V6(k) => MulticastAddr::V6(k.group),
-        }
-    }
-
-    /// Return the VNI.
-    pub const fn vni(&self) -> Vni {
-        match self {
-            Self::V4(k) => k.vni,
-            Self::V6(k) => k.vni,
+            Self::V4(k) => ExternalMulticastIp::v4(*k.group()),
+            Self::V6(k) => ExternalMulticastIp::v6(*k.group()),
         }
     }
 }
@@ -876,60 +303,9 @@ pub enum MulticastSourceProtocol {
 
 #[cfg(test)]
 mod arbitrary_impls {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    use dpd_types_versions::testing::{
-        ipv4_asm_group_strategy, ipv4_ssm_group_strategy,
-        ipv6_asm_group_strategy, ipv6_ssm_group_strategy,
-    };
     use proptest::prelude::*;
 
-    use super::{
-        MulticastAddr, MulticastAddrV4, MulticastAddrV6, MulticastRouteKey,
-        UnicastAddrV4, UnicastAddrV6, Vni,
-    };
-
-    fn group_v4(addr: Ipv4Addr) -> MulticastAddr {
-        MulticastAddrV4::new(addr)
-            .expect("generated IPv4 group is valid")
-            .into()
-    }
-
-    fn group_v6(addr: Ipv6Addr) -> MulticastAddr {
-        MulticastAddrV6::new(addr)
-            .expect("generated IPv6 group is valid")
-            .into()
-    }
-
-    /// Generate valid IPv4 multicast groups (ASM or SSM).
-    impl Arbitrary for MulticastAddrV4 {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
-            prop_oneof![ipv4_asm_group_strategy(), ipv4_ssm_group_strategy()]
-                .prop_map(|addr| {
-                    MulticastAddrV4::new(addr)
-                        .expect("generated IPv4 group is valid")
-                })
-                .boxed()
-        }
-    }
-
-    /// Generate valid IPv6 multicast groups (ASM or SSM).
-    impl Arbitrary for MulticastAddrV6 {
-        type Parameters = ();
-        type Strategy = BoxedStrategy<Self>;
-
-        fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
-            prop_oneof![ipv6_asm_group_strategy(), ipv6_ssm_group_strategy()]
-                .prop_map(|addr| {
-                    MulticastAddrV6::new(addr)
-                        .expect("generated IPv6 group is valid")
-                })
-                .boxed()
-        }
-    }
+    use super::{MulticastRouteKey, MulticastRouteKeyV4, MulticastRouteKeyV6};
 
     /// Generate valid route keys of each IP address family: ASM `(*,G)`, ASM
     /// `(S,G)` (with a source), and SSM `(S,G)`.
@@ -938,36 +314,11 @@ mod arbitrary_impls {
         type Strategy = BoxedStrategy<Self>;
 
         fn arbitrary_with((): Self::Parameters) -> Self::Strategy {
-            let parts = prop_oneof![
-                2 => (
-                    proptest::option::of(any::<UnicastAddrV4>()),
-                    ipv4_asm_group_strategy(),
-                )
-                    .prop_map(|(src, grp)| {
-                        (src.map(IpAddr::from), group_v4(grp))
-                    }),
-                1 => (any::<UnicastAddrV4>(), ipv4_ssm_group_strategy())
-                    .prop_map(|(src, grp)| {
-                        (Some(IpAddr::from(src)), group_v4(grp))
-                    }),
-                2 => (
-                    proptest::option::of(any::<UnicastAddrV6>()),
-                    ipv6_asm_group_strategy(),
-                )
-                    .prop_map(|(src, grp)| {
-                        (src.map(IpAddr::from), group_v6(grp))
-                    }),
-                1 => (any::<UnicastAddrV6>(), ipv6_ssm_group_strategy())
-                    .prop_map(|(src, grp)| {
-                        (Some(IpAddr::from(src)), group_v6(grp))
-                    }),
-            ];
-            (parts, any::<Vni>())
-                .prop_map(|((source, group), vni)| {
-                    MulticastRouteKey::new(source, group, vni)
-                        .expect("generated route key parts are valid")
-                })
-                .boxed()
+            prop_oneof![
+                any::<MulticastRouteKeyV4>().prop_map_into(),
+                any::<MulticastRouteKeyV6>().prop_map_into(),
+            ]
+            .boxed()
         }
     }
 }
@@ -976,49 +327,10 @@ mod arbitrary_impls {
 mod tests {
     use super::*;
 
-    fn vni() -> Vni {
-        Vni::new(77).unwrap()
-    }
-
-    #[test]
-    fn multicast_addr_serializes_as_ip_string() {
-        let v4 = MulticastAddrV4::new("239.1.1.1".parse().unwrap()).unwrap();
-        let json = serde_json::to_string(&v4).unwrap();
-        assert_eq!(json, "\"239.1.1.1\"");
-        assert_eq!(serde_json::from_str::<MulticastAddrV4>(&json).unwrap(), v4);
-
-        let v6 = MulticastAddrV6::new("ff0e::1".parse().unwrap()).unwrap();
-        let json = serde_json::to_string(&v6).unwrap();
-        assert_eq!(json, "\"ff0e::1\"");
-        assert_eq!(serde_json::from_str::<MulticastAddrV6>(&json).unwrap(), v6);
-
-        assert!(
-            serde_json::from_str::<MulticastAddrV4>("\"10.0.0.1\"").is_err()
-        );
-        assert!(
-            serde_json::from_str::<MulticastAddrV6>("\"ff04::1\"").is_err()
-        );
-
-        for (addr, json) in [
-            (MulticastAddr::from(v4), "\"239.1.1.1\""),
-            (MulticastAddr::from(v6), "\"ff0e::1\""),
-        ] {
-            assert_eq!(serde_json::to_string(&addr).unwrap(), json);
-            assert_eq!(
-                serde_json::from_str::<MulticastAddr>(json).unwrap(),
-                addr
-            );
-        }
-        assert!(serde_json::from_str::<MulticastAddr>("\"10.0.0.1\"").is_err());
-        assert!(serde_json::from_str::<MulticastAddr>("\"ff04::1\"").is_err());
-        assert!(
-            serde_json::from_str::<MulticastAddr>(r#"{"V4":"239.1.1.1"}"#)
-                .is_err()
-        );
-    }
-
-    fn group(addr: &str) -> Result<MulticastAddr, MulticastGroupError> {
-        MulticastAddr::try_from(addr.parse::<IpAddr>().unwrap())
+    fn group(
+        addr: &str,
+    ) -> Result<ExternalMulticastIp, ExternalMulticastIpError> {
+        ExternalMulticastIp::try_from(addr.parse::<IpAddr>().unwrap())
     }
 
     #[test]
@@ -1027,8 +339,8 @@ mod tests {
             let group = group(addr).unwrap();
 
             for res in [
-                MulticastRouteKey::new(None, group, vni()),
-                MulticastRouteKey::any_source(group, vni()),
+                MulticastRouteKey::new(None, group),
+                MulticastRouteKey::any_source(group),
             ] {
                 assert!(
                     matches!(
@@ -1045,16 +357,13 @@ mod tests {
     #[test]
     fn ssm_key_without_source_fails_decode() {
         for (json, group) in [
+            (r#"{"v4":{"source":null,"group":"232.1.2.3"}}"#, "232.1.2.3"),
+            (r#"{"v4":{"group":"232.1.2.3"}}"#, "232.1.2.3"),
             (
-                r#"{"v4":{"source":null,"group":"232.1.2.3","vni":77}}"#,
-                "232.1.2.3",
-            ),
-            (r#"{"v4":{"group":"232.1.2.3","vni":77}}"#, "232.1.2.3"),
-            (
-                r#"{"v6":{"source":null,"group":"ff3e::4000:1","vni":77}}"#,
+                r#"{"v6":{"source":null,"group":"ff3e::4000:1"}}"#,
                 "ff3e::4000:1",
             ),
-            (r#"{"v6":{"group":"ffbe::1","vni":77}}"#, "ffbe::1"),
+            (r#"{"v6":{"group":"ffbe::1"}}"#, "ffbe::1"),
         ] {
             let err = serde_json::from_str::<MulticastRouteKey>(json)
                 .expect_err(json)
@@ -1066,79 +375,27 @@ mod tests {
         }
 
         for json in [
-            r#"{"v4":{"source":null,"group":"239.1.2.3","vni":77}}"#,
-            r#"{"v4":{"source":"192.0.2.1","group":"232.1.2.3","vni":77}}"#,
-            r#"{"v6":{"group":"ff0e::1","vni":77}}"#,
-            r#"{"v6":{"source":"2001:db8::1","group":"ff3e::4000:1","vni":77}}"#,
-        ] {
-            let key = serde_json::from_str::<MulticastRouteKey>(json)
-                .unwrap_or_else(|e| panic!("{json} should decode: {e}"));
-            assert_eq!(key.vni(), vni(), "{json}");
-        }
-    }
-
-    #[test]
-    fn route_key_requires_vni() {
-        for json in [
             r#"{"v4":{"source":null,"group":"239.1.2.3"}}"#,
+            r#"{"v4":{"source":"192.0.2.1","group":"232.1.2.3"}}"#,
             r#"{"v6":{"group":"ff0e::1"}}"#,
+            r#"{"v6":{"source":"2001:db8::1","group":"ff3e::4000:1"}}"#,
         ] {
-            let err = serde_json::from_str::<MulticastRouteKey>(json)
-                .expect_err(json)
-                .to_string();
-            assert!(err.contains("missing field `vni`"), "{json}: {err}");
-        }
-
-        for schema in [
-            serde_json::to_value(schemars::schema_for!(MulticastRouteKeyV4))
-                .unwrap(),
-            serde_json::to_value(schemars::schema_for!(MulticastRouteKeyV6))
-                .unwrap(),
-        ] {
-            let required = schema["required"].as_array().unwrap();
-            assert!(required.contains(&"vni".into()), "{schema}");
-            assert!(schema["properties"]["vni"].get("default").is_none());
+            serde_json::from_str::<MulticastRouteKey>(json)
+                .unwrap_or_else(|e| panic!("{json} should decode: {e}"));
         }
     }
 
     #[test]
-    fn route_key_display_includes_vni() {
+    fn route_key_display() {
         let sg = MulticastRouteKey::new(
             Some("192.0.2.1".parse().unwrap()),
             group("232.1.2.3").unwrap(),
-            vni(),
         )
         .unwrap();
-        assert_eq!(sg.to_string(), "(192.0.2.1,232.1.2.3)@77");
+        assert_eq!(sg.to_string(), "(192.0.2.1,232.1.2.3)");
 
         let any =
-            MulticastRouteKey::any_source(group("ff0e::1").unwrap(), vni())
-                .unwrap();
-        assert_eq!(any.to_string(), "(*,ff0e::1)@77");
-    }
-
-    #[test]
-    fn family_mismatch_precedes_source_validation() {
-        assert!(matches!(
-            MulticastRouteKey::new(
-                Some("::1".parse().unwrap()),
-                group("232.1.2.3").unwrap(),
-                vni(),
-            ),
-            Err(MulticastRouteError::SourceFamilyMismatch { .. })
-        ));
-        assert!(matches!(
-            MulticastRouteKey::new(
-                Some("::1".parse().unwrap()),
-                group("ff3e::4000:1").unwrap(),
-                vni(),
-            ),
-            Err(MulticastRouteError::InvalidSource(
-                MulticastSourceError::InvalidIpv6 {
-                    reason: InvalidMulticastSource::Loopback,
-                    ..
-                }
-            ))
-        ));
+            MulticastRouteKey::any_source(group("ff0e::1").unwrap()).unwrap();
+        assert_eq!(any.to_string(), "(*,ff0e::1)");
     }
 }

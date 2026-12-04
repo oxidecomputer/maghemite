@@ -31,6 +31,7 @@
 
 mod impls;
 pub mod latest;
+mod validated;
 
 #[path = "initial/mod.rs"]
 pub mod v1;
