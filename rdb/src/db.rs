@@ -9,9 +9,9 @@
 //! in a sled key-value store that is persisted to disk via flush operations.
 //! Volatile information is stored in in-memory data structures such as hash
 //! sets.
-use crate::bestpath::bestpaths;
 use crate::error::Error;
 use crate::log::rdb_log;
+use crate::mrib::{Mrib, MribTable};
 use crate::types::*;
 use chrono::Utc;
 use mg_api_types::bfd::BfdPeerConfig;
@@ -25,7 +25,6 @@ use mg_common::{lock, read_lock, write_lock};
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 use sled::Tree;
 use slog::{Logger, error};
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU8;
@@ -34,8 +33,14 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{sleep, spawn};
 
-const UNIT_PERSISTENT: &str = "persistent";
+use unicast::{LocRib, PathRemoval, RibTable};
+
+/// Log unit for persistence operations.
+pub(crate) const UNIT_PERSISTENT: &str = "persistent";
 const UNIT_RIB: &str = "rib";
+
+/// Maximum number of `(S,G)` keys processed while a loc-rib lock is held.
+const MRIB_SOURCE_CHUNK: usize = 64;
 
 /// The handle used to open a persistent key-value tree for BGP IPv4 origin
 /// information.
@@ -77,10 +82,11 @@ const BFD_NEIGHBOR: &str = "bfd_neighbor";
 /// Key used in settings tree for bestpath fanout setting
 const BESTPATH_FANOUT: &str = "bestpath_fanout";
 
-/// Default bestpath fanout value. Maximum number of ECMP paths in RIB.
-const DEFAULT_BESTPATH_FANOUT: u8 = 1;
+/// Default bestpath fanout value, i.e., the maximum number of ECMP paths
+/// in the RIB.
+const DEFAULT_BESTPATH_FANOUT: NonZeroU8 = NonZeroU8::MIN;
 
-use crate::rib::{Rib, Rib4, Rib6};
+use crate::rib::{Rib, Rib4, Rib6, RibPrefix, RibPrefixFamily};
 
 /// The central routing information base. Both persistent an volatile route
 /// information is managed through this structure.
@@ -91,19 +97,22 @@ pub struct Db {
 
     /// IPv4 Unicast routes learned from BGP update messages or administratively
     /// added static routes. These are volatile.
-    rib4_in: Arc<Mutex<Rib4>>,
+    rib4_in: Arc<RibTable<Ipv4Net>>,
 
     /// IPv4 Unicast routes selected from rib_in according to local policy and
     /// added to the lower half forwarding plane.
-    rib4_loc: Arc<Mutex<Rib4>>,
+    rib4_loc: Arc<LocRib<Ipv4Net>>,
 
     /// IPv6 Unicast routes learned from BGP update messages or administratively
     /// added static routes. These are volatile.
-    rib6_in: Arc<Mutex<Rib6>>,
+    rib6_in: Arc<RibTable<Ipv6Net>>,
 
     /// IPv6 Unicast routes selected from rib_in according to local policy and
     /// added to the lower half forwarding plane.
-    rib6_loc: Arc<Mutex<Rib6>>,
+    rib6_loc: Arc<LocRib<Ipv6Net>>,
+
+    /// Multicast routing information base (MRIB).
+    mrib: Mrib,
 
     /// A generation number for the overall data store.
     generation: Arc<AtomicU64>,
@@ -159,23 +168,40 @@ struct Watcher {
     sender: Sender<PrefixChangeNotification>,
 }
 
-//TODO we need bulk operations with atomic semantics here.
+// TODO we need bulk operations with atomic semantics here.
 impl Db {
     /// Create a new routing database that stores persistent data at `path`.
     pub fn new(path: &str, log: Logger) -> Result<Self, Error> {
         let rib_loc = Arc::new(Mutex::new(Rib::new()));
-        Ok(Self {
+        let db = Self {
             persistent: sled::open(path)?,
-            rib4_in: Arc::new(Mutex::new(BTreeMap::new())),
-            rib4_loc: Arc::new(Mutex::new(BTreeMap::new())),
-            rib6_in: Arc::new(Mutex::new(BTreeMap::new())),
-            rib6_loc: Arc::new(Mutex::new(BTreeMap::new())),
+            rib4_in: Arc::new(RibTable::new()),
+            rib4_loc: Arc::new(LocRib::new()),
+            rib6_in: Arc::new(RibTable::new()),
+            rib6_loc: Arc::new(LocRib::new()),
+            mrib: Mrib::new(log.clone()),
             generation: Arc::new(AtomicU64::new(0)),
             watchers: Arc::new(RwLock::new(Vec::new())),
             reaper: Reaper::new(rib_loc),
             slot: Arc::new(RwLock::new(None)),
             log,
-        })
+        };
+
+        db.normalize_static_routes()?;
+        db.reaper.run();
+
+        Ok(db)
+    }
+
+    fn log_fanout_err(&self, err: Option<Error>) {
+        if let Some(e) = err {
+            rdb_log!(
+                self,
+                error,
+                "failed to get bestpath fanout: {e}";
+                "unit" => UNIT_PERSISTENT
+            );
+        }
     }
 
     pub fn set_reaper_interval(&self, interval: std::time::Duration) {
@@ -205,14 +231,22 @@ impl Db {
                 );
             }
         }
+
+        // Deliver unicast notifications before MRIB work to avoid delaying
+        // unicast consumers.
+        //
+        // MRIB selection may still be pending when they wake. Multicast
+        // consumers should watch MRIB notifications rather than infer MRIB
+        // state from unicast notifications.
+        self.validate_mrib(Some(&n.changed));
     }
 
     fn loc_rib4(&self) -> Rib4 {
-        lock!(self.rib4_loc).clone()
+        self.rib4_loc.snapshot()
     }
 
     fn loc_rib6(&self) -> Rib6 {
-        lock!(self.rib6_loc).clone()
+        self.rib6_loc.snapshot()
     }
 
     pub fn loc_rib(&self, af: Option<AddressFamily>) -> Rib {
@@ -246,11 +280,11 @@ impl Db {
     }
 
     fn full_rib4(&self) -> Rib4 {
-        lock!(self.rib4_in).clone()
+        self.rib4_in.snapshot()
     }
 
     fn full_rib6(&self) -> Rib6 {
-        lock!(self.rib6_in).clone()
+        self.rib6_in.snapshot()
     }
 
     pub fn full_rib(&self, af: Option<AddressFamily>) -> Rib {
@@ -665,243 +699,45 @@ impl Db {
 
     pub fn get_prefix_paths(&self, prefix: &IpNet) -> Vec<Path> {
         match prefix {
-            IpNet::V4(p4) => {
-                let rib = lock!(self.rib4_in);
-                match rib.get(p4) {
-                    None => Vec::new(),
-                    Some(p) => p.iter().cloned().collect(),
-                }
-            }
-            IpNet::V6(p6) => {
-                let rib = lock!(self.rib6_in);
-                match rib.get(p6) {
-                    None => Vec::new(),
-                    Some(p) => p.iter().cloned().collect(),
-                }
-            }
+            IpNet::V4(p4) => self.rib4_in.paths(RibPrefix::normalize(*p4)),
+            IpNet::V6(p6) => self.rib6_in.paths(RibPrefix::normalize(*p6)),
         }
     }
 
     pub fn get_selected_prefix_paths(&self, prefix: &IpNet) -> Vec<Path> {
         match prefix {
-            IpNet::V4(p4) => {
-                let rib = lock!(self.rib4_loc);
-                match rib.get(p4) {
-                    None => Vec::new(),
-                    Some(p) => p.iter().cloned().collect(),
-                }
-            }
-            IpNet::V6(p6) => {
-                let rib = lock!(self.rib6_loc);
-                match rib.get(p6) {
-                    None => Vec::new(),
-                    Some(p) => p.iter().cloned().collect(),
-                }
-            }
+            IpNet::V4(p4) => self.rib4_loc.paths(RibPrefix::normalize(*p4)),
+            IpNet::V6(p6) => self.rib6_loc.paths(RibPrefix::normalize(*p6)),
         }
     }
 
-    pub fn update_rib4_loc(
-        &self,
-        rib_in: &Rib4,
-        rib_loc: &mut Rib4,
-        prefix: &Ipv4Net,
-    ) {
-        let fanout = self.get_bestpath_fanout().unwrap_or_else(|e| {
-            rdb_log!(
-                self,
-                error,
-                "failed to get bestpath fanout: {e}";
-                "unit" => UNIT_PERSISTENT
-            );
-            NonZeroU8::new(DEFAULT_BESTPATH_FANOUT).unwrap()
-        });
-
-        match rib_in.get(prefix) {
-            // rib-in has paths worth evaluating for loc-rib
-            Some(paths) => {
-                match bestpaths(paths, fanout.get().into()) {
-                    // bestpath found at least 1 path for loc-rib
-                    Some(bp) => {
-                        rib_loc.insert(*prefix, bp.clone());
-                    }
-                    // bestpath found no suitable paths
-                    None => {
-                        rib_loc.remove(prefix);
-                    }
-                }
-            }
-            // rib-in has no worthy paths
-            None => {
-                rib_loc.remove(prefix);
-            }
-        }
-    }
-
-    pub fn update_rib6_loc(
-        &self,
-        rib_in: &Rib6,
-        rib_loc: &mut Rib6,
-        prefix: &Ipv6Net,
-    ) {
-        let fanout = self.get_bestpath_fanout().unwrap_or_else(|e| {
-            rdb_log!(
-                self,
-                error,
-                "failed to get bestpath fanout: {e}";
-                "unit" => UNIT_PERSISTENT
-            );
-            NonZeroU8::new(DEFAULT_BESTPATH_FANOUT).unwrap()
-        });
-
-        match rib_in.get(prefix) {
-            // rib-in has paths worth evaluating for loc-rib
-            Some(paths) => {
-                match bestpaths(paths, fanout.get().into()) {
-                    // bestpath found at least 1 path for loc-rib
-                    Some(bp) => {
-                        rib_loc.insert(*prefix, bp.clone());
-                    }
-                    // bestpath found no suitable paths
-                    None => {
-                        rib_loc.remove(prefix);
-                    }
-                }
-            }
-            // rib-in has no worthy paths
-            None => {
-                rib_loc.remove(prefix);
-            }
-        }
-    }
-
-    // generic helper function to kick off a bestpath run for some
-    // subset of prefixes in rib_in. the caller chooses which prefixes
-    // bestpath is run against via the bestpath_needed closure
-    pub fn trigger_bestpath_when<F>(&self, bestpath_needed: F)
-    where
-        F: Fn(&IpNet, &BTreeSet<Path>) -> bool,
-    {
-        // Fetch fanout once before the loops to avoid repeated sled access
-        let fanout = self.get_bestpath_fanout().unwrap_or_else(|e| {
-            rdb_log!(
-                self,
-                error,
-                "failed to get bestpath fanout: {e}";
-                "unit" => UNIT_RIB
-            );
-            NonZeroU8::new(DEFAULT_BESTPATH_FANOUT).unwrap()
-        });
-
-        {
-            // only grab the lock once, release it once the loop ends
-            let rib4_in = lock!(self.rib4_in);
-            let mut rib4_loc = lock!(self.rib4_loc);
-            for (prefix, paths) in rib4_in.iter() {
-                if bestpath_needed(&IpNet::from(*prefix), paths) {
-                    Self::update_rib_loc(
-                        prefix,
-                        paths,
-                        &mut rib4_loc,
-                        fanout.get().into(),
-                    );
-                }
-            }
-        }
-
-        {
-            // only grab the lock once, release it once the loop ends
-            let rib6_in = lock!(self.rib6_in);
-            let mut rib6_loc = lock!(self.rib6_loc);
-            for (prefix, paths) in rib6_in.iter() {
-                if bestpath_needed(&IpNet::from(*prefix), paths) {
-                    Self::update_rib_loc(
-                        prefix,
-                        paths,
-                        &mut rib6_loc,
-                        fanout.get().into(),
-                    );
-                }
-            }
-        }
-    }
-
-    fn update_rib_loc<P: Ord + Copy>(
-        prefix: &P,
-        paths: &BTreeSet<Path>,
-        rib_loc: &mut BTreeMap<P, BTreeSet<Path>>,
-        fanout: usize,
-    ) {
-        match bestpaths(paths, fanout) {
-            Some(bp) => {
-                rib_loc.insert(*prefix, bp);
-            }
-            None => {
-                rib_loc.remove(prefix);
-            }
-        }
-    }
-
-    fn add_prefix4_path(
-        &self,
-        p4: &Ipv4Net,
-        path: &Path,
-        rib_in: &mut Rib4,
-        rib_loc: &mut Rib4,
-    ) {
-        match rib_in.get_mut(p4) {
-            Some(paths) => {
-                paths.replace(path.clone());
-            }
-            None => {
-                rib_in.insert(*p4, BTreeSet::from([path.clone()]));
-            }
-        }
-        self.update_rib4_loc(rib_in, rib_loc, p4);
-    }
-
-    fn add_prefix6_path(
-        &self,
-        p6: &Ipv6Net,
-        path: &Path,
-        rib_in: &mut Rib6,
-        rib_loc: &mut Rib6,
-    ) {
-        match rib_in.get_mut(p6) {
-            Some(paths) => {
-                paths.replace(path.clone());
-            }
-            None => {
-                rib_in.insert(*p6, BTreeSet::from([path.clone()]));
-            }
-        }
-        self.update_rib6_loc(rib_in, rib_loc, p6);
-    }
-
-    pub fn add_prefix_path(&self, prefix: &IpNet, path: &Path) {
-        match prefix {
-            IpNet::V4(p4) => {
-                let mut rib_in = lock!(self.rib4_in);
-                let mut rib_loc = lock!(self.rib4_loc);
-                self.add_prefix4_path(p4, path, &mut rib_in, &mut rib_loc);
-            }
-            IpNet::V6(p6) => {
-                let mut rib_in = lock!(self.rib6_in);
-                let mut rib_loc = lock!(self.rib6_loc);
-                self.add_prefix6_path(p6, path, &mut rib_in, &mut rib_loc);
-            }
+    fn add_prefix_path(&self, prefix: RibPrefixFamily, path: &Path) {
+        let err = match prefix {
+            RibPrefixFamily::V4(prefix) => self.rib4_loc.add_path(
+                &self.rib4_in,
+                prefix,
+                path,
+                &self.persistent,
+            ),
+            RibPrefixFamily::V6(prefix) => self.rib6_loc.add_path(
+                &self.rib6_in,
+                prefix,
+                path,
+                &self.persistent,
+            ),
         };
+        self.log_fanout_err(err);
     }
 
     fn add_static_routes_to_tree(
         &self,
         tree: Tree,
-        routes: &[StaticRouteKey],
+        routes: &[(RibPrefixFamily, StaticRouteKey)],
         pcn: &mut PrefixChangeNotification,
     ) -> Result<(), Error> {
         let mut route_keys = Vec::new();
 
-        for route in routes {
+        for (_, route) in routes {
             let key = serde_json::to_string(&route)?;
             route_keys.push(key);
         }
@@ -914,14 +750,21 @@ impl Db {
         })?;
         tree.flush()?;
 
-        for route in routes {
-            self.add_prefix_path(&route.prefix, &Path::from(*route));
-            pcn.changed.insert(route.prefix);
+        for (prefix, route) in routes {
+            self.add_prefix_path(*prefix, &Path::from(*route));
+            pcn.changed.insert((*prefix).into());
         }
 
         Ok(())
     }
 
+    /// Persist static unicast routes to sled and add them to the loc_rib.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a sled tree failure. IPv4 routes are written before
+    /// IPv6 ones, and an IPv6 failure preserves the IPv4 routes already in
+    /// place (that still are notified).
     pub fn add_static_routes(
         &self,
         routes: &[StaticRouteKey],
@@ -930,33 +773,44 @@ impl Db {
         let (routes4, routes6) = routes.iter().cloned().fold(
             (Vec::new(), Vec::new()),
             |(mut v4, mut v6), srk| {
+                let prefix = RibPrefixFamily::normalize(srk.prefix);
+                let route = (
+                    prefix,
+                    StaticRouteKey {
+                        prefix: prefix.into(),
+                        ..srk
+                    },
+                );
                 match srk.prefix {
-                    IpNet::V4(_) => v4.push(srk),
-                    IpNet::V6(_) => v6.push(srk),
+                    IpNet::V4(_) => v4.push(route),
+                    IpNet::V6(_) => v6.push(route),
                 }
                 (v4, v6)
             },
         );
 
-        {
-            let tree = self.persistent.open_tree(STATIC4_ROUTES)?;
-            self.add_static_routes_to_tree(tree, &routes4, &mut pcn)?;
-        }
+        let res = (|| {
+            for (tree, routes) in
+                [(STATIC4_ROUTES, routes4), (STATIC6_ROUTES, routes6)]
+            {
+                let tree = self.persistent.open_tree(tree)?;
+                self.add_static_routes_to_tree(tree, &routes, &mut pcn)?;
+            }
+            Ok(())
+        })();
 
-        {
-            let tree = self.persistent.open_tree(STATIC6_ROUTES)?;
-            self.add_static_routes_to_tree(tree, &routes6, &mut pcn)?;
+        if !pcn.changed.is_empty() {
+            self.notify(pcn);
         }
-
-        self.notify(pcn);
-        Ok(())
+        res
     }
 
     pub fn add_bgp_prefixes(&self, prefixes: &[IpNet], path: Path) {
+        let prefixes = prefixes.iter().copied().map(RibPrefixFamily::normalize);
         let mut pcn = PrefixChangeNotification::default();
         for prefix in prefixes {
             self.add_prefix_path(prefix, &path);
-            pcn.changed.insert(*prefix);
+            pcn.changed.insert(prefix.into());
         }
         self.notify(pcn);
     }
@@ -965,8 +819,18 @@ impl Db {
         &self,
         tree: Tree,
     ) -> Result<Vec<StaticRouteKey>, Error> {
-        Ok(tree
-            .scan_prefix(vec![])
+        Ok(self
+            .get_static_entries_from_tree(tree)
+            .into_iter()
+            .map(|(_, rkey)| rkey)
+            .collect())
+    }
+
+    fn get_static_entries_from_tree(
+        &self,
+        tree: Tree,
+    ) -> Vec<(sled::IVec, StaticRouteKey)> {
+        tree.scan_prefix(vec![])
             .filter_map(|item| {
                 let (key, _) = match item {
                     Ok(item) => item,
@@ -981,24 +845,23 @@ impl Db {
                     }
                 };
 
-                let key = String::from_utf8_lossy(&key);
-                // XXX: figure out how to handle removal of old static routes
-                //      where the host bits aren't zeroed out
-                let rkey: StaticRouteKey = match serde_json::from_str(&key) {
+                let key_str = String::from_utf8_lossy(&key);
+                let rkey: StaticRouteKey = match serde_json::from_str(&key_str)
+                {
                     Ok(item) => item,
                     Err(e) => {
                         rdb_log!(
                             self,
                             error,
-                            "error parsing static route entry {key:?}: {e}";
+                            "error parsing static route entry {key_str:?}: {e}";
                             "unit" => UNIT_PERSISTENT
                         );
                         return None;
                     }
                 };
-                Some(rkey)
+                Some((key, rkey))
             })
-            .collect())
+            .collect()
     }
 
     pub fn get_static(
@@ -1053,175 +916,49 @@ impl Db {
     }
 
     pub fn set_nexthop_shutdown(&self, nexthop: IpAddr, shutdown: bool) {
-        // Fetch fanout once before modifying paths
-        let fanout = self.get_bestpath_fanout().unwrap_or_else(|e| {
-            rdb_log!(
-                self,
-                error,
-                "failed to get bestpath fanout: {e}";
-                "unit" => UNIT_RIB
-            );
-            NonZeroU8::new(DEFAULT_BESTPATH_FANOUT).unwrap()
-        });
+        let (changed4, err4) = self.rib4_loc.set_nexthop_shutdown(
+            &self.rib4_in,
+            nexthop,
+            shutdown,
+            &self.persistent,
+        );
+        let (changed6, err6) = self.rib6_loc.set_nexthop_shutdown(
+            &self.rib6_in,
+            nexthop,
+            shutdown,
+            &self.persistent,
+        );
+        self.log_fanout_err(err4.or(err6));
 
         let mut pcn = PrefixChangeNotification::default();
-        let mut pcn6 = PrefixChangeNotification::default();
-        {
-            let mut rib4_in = lock!(self.rib4_in);
-            let mut rib4_loc = lock!(self.rib4_loc);
-            for (prefix, paths) in rib4_in.iter_mut() {
-                for p in paths.clone().into_iter() {
-                    if p.nexthop == nexthop && p.shutdown != shutdown {
-                        let mut replacement = p.clone();
-                        replacement.shutdown = shutdown;
-                        paths.replace(replacement);
-                        pcn.changed.insert(IpNet::from(*prefix));
-                    }
-                }
-            }
-            for prefix in pcn.changed.iter() {
-                if let IpNet::V4(p4) = prefix
-                    && let Some(paths) = rib4_in.get(p4)
-                {
-                    Self::update_rib_loc(
-                        p4,
-                        paths,
-                        &mut rib4_loc,
-                        fanout.get().into(),
-                    );
-                }
-            }
-        }
-
-        {
-            let mut rib6_in = lock!(self.rib6_in);
-            let mut rib6_loc = lock!(self.rib6_loc);
-            for (prefix, paths) in rib6_in.iter_mut() {
-                for p in paths.clone().into_iter() {
-                    if p.nexthop == nexthop && p.shutdown != shutdown {
-                        let mut replacement = p.clone();
-                        replacement.shutdown = shutdown;
-                        paths.replace(replacement);
-                        pcn6.changed.insert(IpNet::from(*prefix));
-                    }
-                }
-            }
-            for prefix in pcn6.changed.iter() {
-                if let IpNet::V6(p6) = prefix
-                    && let Some(paths) = rib6_in.get(p6)
-                {
-                    Self::update_rib_loc(
-                        p6,
-                        paths,
-                        &mut rib6_loc,
-                        fanout.get().into(),
-                    );
-                }
-            }
-        }
-
-        pcn.changed.extend(pcn6.changed);
+        pcn.changed.extend(changed4.into_iter().map(IpNet::from));
+        pcn.changed.extend(changed6.into_iter().map(IpNet::from));
         self.notify(pcn);
     }
 
-    fn remove_prefix4_path<F>(
+    fn remove_prefix_path(&self, prefix: RibPrefixFamily, path: &Path) {
+        let err = match prefix {
+            RibPrefixFamily::V4(prefix) => self.rib4_loc.remove_paths(
+                &self.rib4_in,
+                &[prefix],
+                PathRemoval::Exact(path),
+                &self.persistent,
+            ),
+            RibPrefixFamily::V6(prefix) => self.rib6_loc.remove_paths(
+                &self.rib6_in,
+                &[prefix],
+                PathRemoval::Exact(path),
+                &self.persistent,
+            ),
+        };
+        self.log_fanout_err(err);
+    }
+
+    fn remove_path_for_prefixes(
         &self,
-        prefix: &Ipv4Net,
-        prefix_cmp: F,
-        rib_in: &mut Rib4,
-        rib_loc: &mut Rib4,
-    ) where
-        F: Fn(&Path) -> bool,
-    {
-        if let Some(paths) = rib_in.get_mut(prefix) {
-            paths.retain(|p| !prefix_cmp(p));
-            if paths.is_empty() {
-                rib_in.remove(prefix);
-            }
-        }
-
-        self.update_rib4_loc(rib_in, rib_loc, prefix);
-    }
-
-    fn remove_prefix6_path<F>(
-        &self,
-        prefix: &Ipv6Net,
-        prefix_cmp: F,
-        rib_in: &mut Rib6,
-        rib_loc: &mut Rib6,
-    ) where
-        F: Fn(&Path) -> bool,
-    {
-        if let Some(paths) = rib_in.get_mut(prefix) {
-            paths.retain(|p| !prefix_cmp(p));
-            if paths.is_empty() {
-                rib_in.remove(prefix);
-            }
-        }
-
-        self.update_rib6_loc(rib_in, rib_loc, prefix);
-    }
-
-    fn remove_prefix_path<F>(&self, prefix: &IpNet, prefix_cmp: F)
-    where
-        F: Fn(&Path) -> bool,
-    {
-        match prefix {
-            IpNet::V4(p4) => {
-                let mut rib_in = lock!(self.rib4_in);
-                let mut rib_loc = lock!(self.rib4_loc);
-                self.remove_prefix4_path(
-                    p4,
-                    prefix_cmp,
-                    &mut rib_in,
-                    &mut rib_loc,
-                );
-            }
-            IpNet::V6(p6) => {
-                let mut rib_in = lock!(self.rib6_in);
-                let mut rib_loc = lock!(self.rib6_loc);
-                self.remove_prefix6_path(
-                    p6,
-                    prefix_cmp,
-                    &mut rib_in,
-                    &mut rib_loc,
-                );
-            }
-        }
-    }
-
-    fn remove_path_for_prefixes4<F>(
-        &self,
-        prefixes: &[Ipv4Net],
-        prefix_cmp: F,
-        rib_in: &mut Rib4,
-        rib_loc: &mut Rib4,
-    ) where
-        F: Fn(&Path) -> bool,
-    {
-        for prefix in prefixes.iter() {
-            self.remove_prefix4_path(prefix, &prefix_cmp, rib_in, rib_loc);
-        }
-    }
-
-    fn remove_path_for_prefixes6<F>(
-        &self,
-        prefixes: &[Ipv6Net],
-        prefix_cmp: F,
-        rib_in: &mut Rib6,
-        rib_loc: &mut Rib6,
-    ) where
-        F: Fn(&Path) -> bool,
-    {
-        for prefix in prefixes.iter() {
-            self.remove_prefix6_path(prefix, &prefix_cmp, rib_in, rib_loc);
-        }
-    }
-
-    pub fn remove_path_for_prefixes<F>(&self, prefixes: &[IpNet], prefix_cmp: F)
-    where
-        F: Fn(&Path) -> bool,
-    {
+        prefixes: &[RibPrefixFamily],
+        peer: &PeerId,
+    ) {
         // split prefixes into v4 and v6 groups. this allows us to lock the v4
         // and v6 RIBs independently, preventing operations for one protocol
         // from inhibiting the other.
@@ -1229,48 +966,54 @@ impl Db {
             (Vec::new(), Vec::new()),
             |(mut v4, mut v6), prefix| {
                 match prefix {
-                    IpNet::V4(p4) => v4.push(p4),
-                    IpNet::V6(p6) => v6.push(p6),
+                    RibPrefixFamily::V4(p4) => v4.push(p4),
+                    RibPrefixFamily::V6(p6) => v6.push(p6),
                 }
                 (v4, v6)
             },
         );
 
-        {
-            let mut rib_in = lock!(self.rib4_in);
-            let mut rib_loc = lock!(self.rib4_loc);
-            self.remove_path_for_prefixes4(
-                &prefixes4,
-                &prefix_cmp,
-                &mut rib_in,
-                &mut rib_loc,
-            );
-        }
-
-        {
-            let mut rib_in = lock!(self.rib6_in);
-            let mut rib_loc = lock!(self.rib6_loc);
-            self.remove_path_for_prefixes6(
-                &prefixes6,
-                &prefix_cmp,
-                &mut rib_in,
-                &mut rib_loc,
-            );
-        }
+        let err4 = self.rib4_loc.remove_paths(
+            &self.rib4_in,
+            &prefixes4,
+            PathRemoval::Bgp(peer),
+            &self.persistent,
+        );
+        let err6 = self.rib6_loc.remove_paths(
+            &self.rib6_in,
+            &prefixes6,
+            PathRemoval::Bgp(peer),
+            &self.persistent,
+        );
+        self.log_fanout_err(err4.or(err6));
     }
 
+    // TODO: Move `rib_priority` out of the sled key and into the value itself.
+    // The key should use the normalized prefix along with the nexthop and
+    // VLAN ID (static routes in the sled have no interface).
+    //
+    // Adding the same route at a new `rib_priority` replaces the RIB path,
+    // and sled keeps both rows intact. Deleting at a different priority can
+    // remove the RIB path, leaving the sled row behind. Replaying on restart
+    // can restore an old priority or bring back a deleted route.
     fn remove_static_routes_from_tree(
         &self,
         tree: Tree,
-        routes: &[StaticRouteKey],
+        routes: &[(RibPrefixFamily, StaticRouteKey)],
     ) -> Result<(), Error> {
         let mut pcn = PrefixChangeNotification::default();
 
         let mut route_keys = Vec::new();
-        for route in routes {
-            let key = serde_json::to_string(route)?;
-            route_keys.push(key);
-            pcn.changed.insert(route.prefix);
+        for (prefix, route) in routes {
+            let normalized = StaticRouteKey {
+                prefix: (*prefix).into(),
+                ..*route
+            };
+            route_keys.push(serde_json::to_string(&normalized)?);
+            if normalized != *route {
+                route_keys.push(serde_json::to_string(route)?);
+            }
+            pcn.changed.insert((*prefix).into());
         }
 
         tree.transaction(|tx_db| {
@@ -1281,10 +1024,8 @@ impl Db {
         })?;
         tree.flush()?;
 
-        for route in routes {
-            self.remove_prefix_path(&route.prefix, |rib_path: &Path| {
-                rib_path.cmp(&Path::from(*route)) == CmpOrdering::Equal
-            });
+        for (prefix, route) in routes {
+            self.remove_prefix_path(*prefix, &Path::from(*route));
         }
 
         self.notify(pcn);
@@ -1298,9 +1039,10 @@ impl Db {
         let (routes4, routes6) = routes.iter().fold(
             (Vec::new(), Vec::new()),
             |(mut r4, mut r6), srk| {
+                let route = (RibPrefixFamily::normalize(srk.prefix), *srk);
                 match srk.prefix {
-                    IpNet::V4(_) => r4.push(*srk),
-                    IpNet::V6(_) => r6.push(*srk),
+                    IpNet::V4(_) => r4.push(route),
+                    IpNet::V6(_) => r6.push(route),
                 }
                 (r4, r6)
             },
@@ -1318,17 +1060,81 @@ impl Db {
         Ok(())
     }
 
+    fn normalize_static_routes(&self) -> Result<(), Error> {
+        let mut pcn = PrefixChangeNotification::default();
+        let mut original_count = 0;
+        let mut normalized_count = 0;
+
+        let res = (|| {
+            for tree in [STATIC4_ROUTES, STATIC6_ROUTES] {
+                let tree = self.persistent.open_tree(tree)?;
+                let entries = self.get_static_entries_from_tree(tree.clone());
+                original_count += entries.len();
+
+                let mut rewrites = Vec::new();
+                let mut routes = BTreeSet::new();
+                for (key, route) in entries {
+                    let prefix = RibPrefixFamily::normalize(route.prefix);
+                    let normalized = StaticRouteKey {
+                        prefix: prefix.into(),
+                        ..route
+                    };
+                    if normalized != route {
+                        rewrites
+                            .push((key, serde_json::to_string(&normalized)?));
+                    }
+                    routes.insert((prefix, normalized));
+                }
+                normalized_count += routes.len();
+
+                if !rewrites.is_empty() {
+                    tree.transaction(|tx_db| {
+                        for (old_key, new_key) in &rewrites {
+                            tx_db.remove(old_key.clone())?;
+                            tx_db.insert(new_key.as_str(), "")?;
+                        }
+                        Ok(())
+                    })?;
+                    tree.flush()?;
+                }
+
+                for (prefix, route) in routes {
+                    self.add_prefix_path(prefix, &Path::from(route));
+                    pcn.changed.insert(prefix.into());
+                }
+            }
+            Ok::<(), Error>(())
+        })();
+
+        if !pcn.changed.is_empty() {
+            self.notify(pcn);
+        }
+
+        if res.is_ok() && original_count != normalized_count {
+            rdb_log!(
+                self,
+                info,
+                "normalized static routes on startup";
+                "unit" => UNIT_PERSISTENT,
+                "original_count" => original_count,
+                "normalized_count" => normalized_count,
+                "deduplicated" => original_count - normalized_count
+            );
+        }
+
+        res
+    }
+
     // for each route in @prefixes, remove all bgp paths learned from @peer
     pub fn remove_bgp_prefixes(&self, prefixes: &[IpNet], peer: &PeerId) {
+        let prefixes: Vec<_> = prefixes
+            .iter()
+            .copied()
+            .map(RibPrefixFamily::normalize)
+            .collect();
         let mut pcn = PrefixChangeNotification::default();
-        self.remove_path_for_prefixes(
-            prefixes,
-            |rib_path: &Path| match rib_path.bgp {
-                Some(ref bgp) => bgp.peer == *peer,
-                None => false,
-            },
-        );
-        pcn.changed.extend(prefixes);
+        self.remove_path_for_prefixes(&prefixes, peer);
+        pcn.changed.extend(prefixes.into_iter().map(IpNet::from));
         self.notify(pcn);
     }
 
@@ -1381,75 +1187,38 @@ impl Db {
     }
 
     pub fn get_bestpath_fanout(&self) -> Result<NonZeroU8, Error> {
-        let tree = self.persistent.open_tree(SETTINGS)?;
-        let fan = match tree.get(BESTPATH_FANOUT)? {
-            // fanout was not in db
-            None => DEFAULT_BESTPATH_FANOUT,
-            Some(value) => {
-                let value: [u8; 1] = (*value).try_into().map_err(|_| {
-                    Error::DbKey("invalid bestpath_fanout value in db".into())
-                })?;
-                value[0]
-            }
-        };
-
-        Ok(match NonZeroU8::new(fan) {
-            // fanout was in db but was 0 (unexpected)
-            None => NonZeroU8::new(DEFAULT_BESTPATH_FANOUT).unwrap(),
-            Some(fanout) => fanout,
-        })
+        read_bestpath_fanout(&self.persistent)
     }
 
+    /// Persist `fanout` and rerun bestpath for both IP address families.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sled insert or flush fails. If the persisted
+    /// value can't be read back, the error is logged and bestpath reruns with
+    /// `fanout` (the value just written).
     pub fn set_bestpath_fanout(&self, fanout: NonZeroU8) -> Result<(), Error> {
         let tree = self.persistent.open_tree(SETTINGS)?;
         tree.insert(BESTPATH_FANOUT, &[fanout.get()])?;
-        tree.flush()?;
-        self.trigger_bestpath_when(|_pfx, _paths| true);
+        let flushed = tree.flush();
+        let err4 =
+            self.rib4_loc
+                .recompute(&self.rib4_in, &self.persistent, fanout);
+        let err6 =
+            self.rib6_loc
+                .recompute(&self.rib6_in, &self.persistent, fanout);
+        self.log_fanout_err(err4.or(err6));
+        self.validate_mrib(None);
+        flushed?;
         Ok(())
     }
 
     pub fn mark_bgp_peer_stale4(&self, peer: PeerId) {
-        let mut rib = lock!(self.rib4_loc);
-        rib.iter_mut().for_each(|(_prefix, path)| {
-            let targets: Vec<Path> = path
-                .iter()
-                .filter_map(|p| {
-                    if let Some(bgp) = p.bgp.as_ref()
-                        && bgp.peer == peer
-                    {
-                        let mut marked = p.clone();
-                        marked.bgp = Some(bgp.as_stale());
-                        return Some(marked);
-                    }
-                    None
-                })
-                .collect();
-            for t in targets.into_iter() {
-                path.replace(t);
-            }
-        });
+        self.rib4_loc.mark_bgp_peer_stale(peer);
     }
 
     pub fn mark_bgp_peer_stale6(&self, peer: PeerId) {
-        let mut rib = lock!(self.rib6_loc);
-        rib.iter_mut().for_each(|(_prefix, path)| {
-            let targets: Vec<Path> = path
-                .iter()
-                .filter_map(|p| {
-                    if let Some(bgp) = p.bgp.as_ref()
-                        && bgp.peer == peer
-                    {
-                        let mut marked = p.clone();
-                        marked.bgp = Some(bgp.as_stale());
-                        return Some(marked);
-                    }
-                    None
-                })
-                .collect();
-            for t in targets.into_iter() {
-                path.replace(t);
-            }
-        });
+        self.rib6_loc.mark_bgp_peer_stale(peer);
     }
 
     pub fn slot(&self) -> Option<u16> {
@@ -1465,6 +1234,163 @@ impl Db {
     pub fn set_slot(&mut self, slot: Option<u16>) {
         let mut value = self.slot.write().unwrap();
         *value = slot;
+    }
+
+    /// Select or withdraw the `(S,G)` routes in `keys` by the reachability of
+    /// their shared `source` in the unicast loc-rib.
+    ///
+    /// A source is considered reachable when some covering prefix is in the
+    /// loc-rib. A default route qualifies, as does a match with only shutdown
+    /// paths.
+    ///
+    /// Keys are processed in chunks of [`MRIB_SOURCE_CHUNK`]. Each chunk is
+    /// checked and applied while the IP family's loc-rib lock is held.
+    /// Updates to the same key follow the order of their reachability checks.
+    /// Reachability is rechecked on each chunk, as the loc-rib may change
+    /// between chunks.
+    ///
+    /// NOTE: Selection of a source is not atomic. Between chunks, readers of
+    /// `mrib_loc` can see some of the source's keys updated and others still
+    /// pending. The caller notifies after processing all chunks. A watcher
+    /// handling an earlier notification can still observe a partial update.
+    ///
+    /// Returns the keys whose `mrib_loc` entry was modified.
+    fn update_source_reachability(
+        &self,
+        source: IpAddr,
+        keys: &[MulticastRouteKey],
+    ) -> BTreeSet<MulticastRouteKey> {
+        let mut changed = BTreeSet::new();
+        for chunk in keys.chunks(MRIB_SOURCE_CHUNK) {
+            let selected = match source {
+                IpAddr::V4(addr) => self
+                    .rib4_loc
+                    .update_source_reachability(addr, &self.mrib, chunk),
+                IpAddr::V6(addr) => self
+                    .rib6_loc
+                    .update_source_reachability(addr, &self.mrib, chunk),
+            };
+            changed.extend(selected);
+        }
+        changed
+    }
+
+    fn notify_mrib(&self, changed: BTreeSet<MulticastRouteKey>) {
+        if !changed.is_empty() {
+            self.mrib.notify(MribChangeNotification { changed });
+        }
+    }
+
+    /// Re-run `(S,G)` selection via [`Self::update_source_reachability`]
+    /// after the unicast loc-rib changes.
+    ///
+    /// With `Some(changed)`, only sources covered by changed prefixes of the
+    /// same IP family are revisited. Changes outside those ranges cannot alter
+    /// a source's longest-prefix match. An empty set does no work.
+    ///
+    /// Affected routes are discovered via a range query over the MRIB's source
+    /// index. Routes sharing a source use one reachability check per chunk of
+    /// [`MRIB_SOURCE_CHUNK`] keys.
+    ///
+    /// A `changed` value of `None` revisits every `(S,G)` route after a
+    /// bestpath rerun.
+    fn validate_mrib(&self, changed: Option<&BTreeSet<IpNet>>) {
+        if changed.is_some_and(BTreeSet::is_empty) {
+            return;
+        }
+
+        let mut updated = BTreeSet::new();
+        for (source, keys) in self.mrib.source_specific_keys(changed) {
+            updated.extend(self.update_source_reachability(source, &keys));
+        }
+
+        self.notify_mrib(updated);
+    }
+
+    /// Apply static multicast routes to the MRIB.
+    ///
+    /// The last occurrence of a key in `routes` supplies its configuration.
+    /// Selection reruns for every key in the batch.
+    pub fn add_static_mcast_routes(
+        &self,
+        routes: impl IntoIterator<Item = MulticastRoute>,
+    ) {
+        let routes: BTreeMap<_, _> = routes
+            .into_iter()
+            .map(|route| {
+                // TODO: Handle dynamically learned origins (IGMP, MLD) when
+                // they are added to `MulticastSourceProtocol`.
+                let MulticastSourceProtocol::Static = route.source;
+                (route.key, route)
+            })
+            .collect();
+        let keys: Vec<_> = routes.keys().copied().collect();
+
+        let mut changed = self.mrib.add_routes(routes.into_values());
+        let mut by_source: BTreeMap<IpAddr, Vec<MulticastRouteKey>> =
+            BTreeMap::new();
+        for key in keys {
+            if let Some(source) = key.source() {
+                by_source.entry(source).or_default().push(key);
+            }
+        }
+        for (source, keys) in by_source {
+            changed.extend(self.update_source_reachability(source, &keys));
+        }
+        self.notify_mrib(changed);
+    }
+
+    /// Remove static multicast routes from both `mrib_in` and `mrib_loc`.
+    pub fn remove_static_mcast_routes(&self, keys: &[MulticastRouteKey]) {
+        self.notify_mrib(self.mrib.remove_routes(keys));
+    }
+
+    /// Get all static multicast routes from `mrib_in`.
+    pub fn get_static_mcast_routes(&self) -> Vec<MulticastRoute> {
+        self.mrib
+            .full_mrib(None)
+            .into_values()
+            .filter(|route| route.source == MulticastSourceProtocol::Static)
+            .collect()
+    }
+
+    /// Get a multicast route from `mrib_in`.
+    pub fn get_mcast_route(
+        &self,
+        key: &MulticastRouteKey,
+    ) -> Option<MulticastRoute> {
+        self.mrib.get_route(key)
+    }
+
+    /// Get the MRIB input table, optionally filtered by address family.
+    ///
+    /// `None` includes both address families.
+    pub fn full_mrib(&self, af: Option<AddressFamily>) -> MribTable {
+        self.mrib.full_mrib(af)
+    }
+
+    /// Get the selected MRIB table, optionally filtered by address family.
+    ///
+    /// `None` includes both address families.
+    pub fn loc_mrib(&self, af: Option<AddressFamily>) -> MribTable {
+        self.mrib.loc_mrib(af)
+    }
+
+    /// Get a specific multicast route from `mrib_loc` (selected routes).
+    pub fn get_selected_mcast_route(
+        &self,
+        key: &MulticastRouteKey,
+    ) -> Option<MulticastRoute> {
+        self.mrib.get_selected_route(key)
+    }
+
+    /// Register a watcher for MRIB changes.
+    pub fn watch_mrib(
+        &self,
+        tag: String,
+        sender: Sender<MribChangeNotification>,
+    ) {
+        self.mrib.watch(tag, sender);
     }
 
     pub fn mark_bgp_peer_stale(&self, peer: PeerId, af: AddressFamily) {
@@ -1483,13 +1409,11 @@ struct Reaper {
 
 impl Reaper {
     fn new(rib: Arc<Mutex<Rib>>) -> Arc<Self> {
-        let reaper = Arc::new(Self {
+        Arc::new(Self {
             interval: Mutex::new(std::time::Duration::from_millis(100)),
             stale_max: Mutex::new(chrono::Duration::new(1, 0).unwrap()),
             rib,
-        });
-        reaper.run();
-        reaper
+        })
     }
 
     fn run(self: &Arc<Self>) {
@@ -1525,11 +1449,290 @@ impl Reaper {
     }
 }
 
+mod unicast {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::IpAddr;
+    use std::num::NonZeroU8;
+    use std::sync::Mutex;
+
+    use mg_api_types::bgp::peer::PeerId;
+    use mg_api_types::rdb::path::Path;
+    use mg_common::lock;
+
+    use crate::bestpath::bestpaths;
+    use crate::error::Error;
+    use crate::mrib::Mrib;
+    use crate::rib::{RibNet, RibPrefix};
+    use crate::types::MulticastRouteKey;
+
+    use super::{DEFAULT_BESTPATH_FANOUT, read_bestpath_fanout};
+
+    type Table<N> = BTreeMap<RibPrefix<N>, BTreeSet<Path>>;
+
+    pub(super) struct RibTable<N> {
+        paths: Mutex<Table<N>>,
+    }
+
+    impl<N: RibNet + Ord> RibTable<N> {
+        pub(super) fn new() -> Self {
+            Self {
+                paths: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        pub(super) fn snapshot(&self) -> Table<N> {
+            lock!(self.paths).clone()
+        }
+
+        pub(super) fn paths(&self, prefix: RibPrefix<N>) -> Vec<Path> {
+            lock!(self.paths)
+                .get(&prefix)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    }
+
+    pub(super) enum PathRemoval<'a> {
+        Exact(&'a Path),
+        Bgp(&'a PeerId),
+    }
+
+    impl PathRemoval<'_> {
+        fn matches(&self, path: &Path) -> bool {
+            match self {
+                Self::Exact(target) => path.cmp(target).is_eq(),
+                Self::Bgp(peer) => {
+                    path.bgp.as_ref().is_some_and(|bgp| &bgp.peer == *peer)
+                }
+            }
+        }
+    }
+
+    /// Selected unicast paths per IP address family.
+    ///
+    /// The loc-rib guards are isolated in this module and drop before
+    /// `Db` revalidates the MRIB. Methods updating both tables first take
+    /// the input RIB lock.
+    pub(super) struct LocRib<N> {
+        table: RibTable<N>,
+    }
+
+    /// Read the fanout under the caller's loc-rib lock.
+    fn fanout(persistent: &sled::Db) -> (NonZeroU8, Option<Error>) {
+        match read_bestpath_fanout(persistent) {
+            Ok(fanout) => (fanout, None),
+            Err(e) => (DEFAULT_BESTPATH_FANOUT, Some(e)),
+        }
+    }
+
+    impl<N: RibNet + Ord> LocRib<N> {
+        pub(super) fn new() -> Self {
+            Self {
+                table: RibTable::new(),
+            }
+        }
+
+        pub(super) fn snapshot(&self) -> Table<N> {
+            self.table.snapshot()
+        }
+
+        pub(super) fn paths(&self, prefix: RibPrefix<N>) -> Vec<Path> {
+            self.table.paths(prefix)
+        }
+
+        pub(super) fn add_path(
+            &self,
+            rib_in: &RibTable<N>,
+            prefix: RibPrefix<N>,
+            path: &Path,
+            persistent: &sled::Db,
+        ) -> Option<Error> {
+            let mut rib_in = lock!(rib_in.paths);
+            let mut rib_loc = lock!(self.table.paths);
+            let (fanout, err) = fanout(persistent);
+            let paths = rib_in.entry(prefix).or_default();
+            paths.replace(path.clone());
+
+            Self::update_prefix(&prefix, Some(paths), &mut rib_loc, fanout);
+            err
+        }
+
+        pub(super) fn remove_paths(
+            &self,
+            rib_in: &RibTable<N>,
+            prefixes: &[RibPrefix<N>],
+            removal: PathRemoval<'_>,
+            persistent: &sled::Db,
+        ) -> Option<Error> {
+            let mut rib_in = lock!(rib_in.paths);
+            let mut rib_loc = lock!(self.table.paths);
+            let (fanout, err) = fanout(persistent);
+
+            for prefix in prefixes {
+                if let Some(paths) = rib_in.get_mut(prefix) {
+                    paths.retain(|path| !removal.matches(path));
+                    if paths.is_empty() {
+                        rib_in.remove(prefix);
+                    }
+                }
+
+                Self::update_prefix(
+                    prefix,
+                    rib_in.get(prefix),
+                    &mut rib_loc,
+                    fanout,
+                );
+            }
+            err
+        }
+
+        fn update_prefix(
+            prefix: &RibPrefix<N>,
+            paths: Option<&BTreeSet<Path>>,
+            rib_loc: &mut Table<N>,
+            fanout: NonZeroU8,
+        ) {
+            match paths
+                .and_then(|paths| bestpaths(paths, fanout.get().into()))
+                .filter(|paths| !paths.is_empty())
+            {
+                Some(paths) => {
+                    rib_loc.insert(*prefix, paths);
+                }
+                None => {
+                    rib_loc.remove(prefix);
+                }
+            }
+        }
+
+        /// Rerun bestpath for every prefix with the persisted fanout.
+        ///
+        /// The fanout is read under this IP address family's set of locks:
+        /// concurrent setters converge on the last value written. If that
+        /// read fails, `requested` is used instead and the error is returned
+        /// to the caller for logging.
+        pub(super) fn recompute(
+            &self,
+            rib_in: &RibTable<N>,
+            persistent: &sled::Db,
+            requested: NonZeroU8,
+        ) -> Option<Error> {
+            let rib_in = lock!(rib_in.paths);
+            let mut rib_loc = lock!(self.table.paths);
+            let (fanout, err) = match read_bestpath_fanout(persistent) {
+                Ok(fanout) => (fanout, None),
+                Err(e) => (requested, Some(e)),
+            };
+            for (prefix, paths) in rib_in.iter() {
+                Self::update_prefix(prefix, Some(paths), &mut rib_loc, fanout);
+            }
+            err
+        }
+
+        /// Set shutdown on paths through `nexthop` and return the changed
+        /// prefixes.
+        pub(super) fn set_nexthop_shutdown(
+            &self,
+            rib_in: &RibTable<N>,
+            nexthop: IpAddr,
+            shutdown: bool,
+            persistent: &sled::Db,
+        ) -> (Vec<RibPrefix<N>>, Option<Error>) {
+            let mut rib_in = lock!(rib_in.paths);
+            let mut rib_loc = lock!(self.table.paths);
+            let (fanout, err) = fanout(persistent);
+            let mut changed = Vec::new();
+
+            for (prefix, paths) in rib_in.iter_mut() {
+                let mut updated = false;
+                for mut path in paths.clone() {
+                    if path.nexthop == nexthop && path.shutdown != shutdown {
+                        path.shutdown = shutdown;
+                        paths.replace(path);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    Self::update_prefix(
+                        prefix,
+                        Some(paths),
+                        &mut rib_loc,
+                        fanout,
+                    );
+                    changed.push(*prefix);
+                }
+            }
+
+            (changed, err)
+        }
+
+        /// Mark the peer's selected BGP paths stale.
+        pub(super) fn mark_bgp_peer_stale(&self, peer: PeerId) {
+            let mut rib = lock!(self.table.paths);
+            for paths in rib.values_mut() {
+                let targets: Vec<Path> = paths
+                    .iter()
+                    .filter_map(|p| {
+                        if let Some(bgp) = p.bgp.as_ref()
+                            && bgp.peer == peer
+                        {
+                            let mut marked = p.clone();
+                            marked.bgp = Some(bgp.as_stale());
+                            return Some(marked);
+                        }
+                        None
+                    })
+                    .collect();
+                for target in targets {
+                    paths.replace(target);
+                }
+            }
+        }
+
+        /// Select or withdraw a chunk of `(S,G)` routes for source `addr`.
+        ///
+        /// Keep the loc-rib lock through the MRIB update so checks and updates
+        /// for the same source run in order.
+        pub(super) fn update_source_reachability(
+            &self,
+            addr: N::Addr,
+            mrib: &Mrib,
+            keys: &[MulticastRouteKey],
+        ) -> BTreeSet<MulticastRouteKey> {
+            let rib = lock!(self.table.paths);
+            let reachable = RibPrefix::<N>::covering(addr)
+                .any(|prefix| rib.contains_key(&prefix));
+            mrib.set_source_reachable(keys, reachable)
+        }
+    }
+}
+
+fn read_bestpath_fanout(persistent: &sled::Db) -> Result<NonZeroU8, Error> {
+    let tree = persistent.open_tree(SETTINGS)?;
+    let Some(value) = tree.get(BESTPATH_FANOUT)? else {
+        return Ok(DEFAULT_BESTPATH_FANOUT);
+    };
+    let value: [u8; 1] = (*value).try_into().map_err(|_| {
+        Error::DbKey("invalid bestpath_fanout value in db".into())
+    })?;
+    Ok(NonZeroU8::new(value[0]).unwrap_or(DEFAULT_BESTPATH_FANOUT))
+}
+
 #[cfg(test)]
 mod test {
     use crate::{
-        StaticRouteKey, db::Db, test::TestDb, types::Asn, types::PrefixDbKey,
-        types::test_helpers::path_vecs_equal,
+        StaticRouteKey,
+        db::{Db, MRIB_SOURCE_CHUNK, STATIC4_ROUTES, STATIC6_ROUTES},
+        rib::{RibPrefix, RibPrefixFamily},
+        test::{TestDb, underlay_group, vni},
+        types::{
+            Asn, MulticastAddr, MulticastAddrV4, MulticastAddrV6,
+            MulticastRoute, MulticastRouteKey, MulticastSourceProtocol,
+            PrefixDbKey, UnderlayMulticastIpv6, UnicastAddrV4, UnicastAddrV6,
+            test_helpers::path_vecs_equal,
+        },
     };
     use client_common::eprintln_nopipe;
     use mg_api_types::rdb::DEFAULT_RIB_PRIORITY_STATIC;
@@ -1537,8 +1740,10 @@ mod test {
     use mg_api_types::rdb::rib::AddressFamily;
     use mg_common::log::*;
     use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+    use std::collections::BTreeSet;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::str::FromStr;
+    use std::sync::{Barrier, mpsc};
 
     fn get_test_db() -> TestDb {
         let log = init_file_logger("rib.log");
@@ -1862,6 +2067,684 @@ mod test {
     }
 
     #[test]
+    fn test_mrib_revalidation_on_rib_change() {
+        // Exercise selection and withdrawal for both address families.
+        fn test_address_family<P: Into<IpNet> + Copy>(
+            db: &Db,
+            source: IpAddr,
+            prefix: P,
+            nexthop: IpAddr,
+            group: MulticastAddr,
+        ) {
+            let static_route = StaticRouteKey {
+                prefix: prefix.into(),
+                nexthop,
+                vlan_id: None,
+                rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+            };
+            db.add_static_routes(&[static_route]).unwrap();
+
+            let key = MulticastRouteKey::new(Some(source), group, vni())
+                .expect("valid unicast source in the group's address family");
+            let route = MulticastRoute::new(
+                key,
+                underlay_group(),
+                MulticastSourceProtocol::Static,
+            );
+            db.add_static_mcast_routes([route]);
+
+            assert!(
+                db.get_selected_mcast_route(&key).is_some(),
+                "(S,G) was not selected initially"
+            );
+
+            db.remove_static_routes(&[static_route]).unwrap();
+
+            assert!(
+                db.get_selected_mcast_route(&key).is_none(),
+                "(S,G) remained selected after unicast route removed"
+            );
+
+            db.add_static_routes(&[static_route]).unwrap();
+
+            assert!(
+                db.get_selected_mcast_route(&key).is_some(),
+                "(S,G) not re-selected after unicast route restored"
+            );
+
+            db.remove_static_routes(&[static_route]).unwrap();
+            db.remove_static_mcast_routes(&[key]);
+        }
+
+        let log = init_file_logger("mrib_reval.log");
+        let db =
+            crate::test::get_test_db("mrib_reval", log).expect("create db");
+
+        // IPv4
+        test_address_family(
+            &db,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            "192.0.2.0/24".parse::<Ipv4Net>().unwrap(),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            MulticastAddr::new("225.1.1.1".parse().unwrap())
+                .expect("valid mcast"),
+        );
+
+        // IPv6
+        test_address_family(
+            &db,
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 10)),
+            "2001:db8::/32".parse::<Ipv6Net>().unwrap(),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            MulticastAddr::new("ff0e::1".parse().unwrap())
+                .expect("valid mcast"),
+        );
+    }
+
+    #[test]
+    fn test_mrib_default_route_and_shutdown_path() {
+        let log = init_file_logger("mrib_default.log");
+        let db =
+            crate::test::get_test_db("mrib_default", log).expect("create db");
+
+        let source = UnicastAddrV4::new(Ipv4Addr::new(203, 0, 113, 9))
+            .expect("valid unicast");
+        let group = MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, 9))
+            .expect("valid mcast");
+        let key = MulticastRouteKey::source_specific_v4(source, group, vni());
+        let route = MulticastRoute::new(
+            key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+        db.add_static_mcast_routes([route]);
+        assert!(db.get_selected_mcast_route(&key).is_none());
+
+        let nexthop = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let default = StaticRouteKey {
+            prefix: "0.0.0.0/0".parse::<Ipv4Net>().unwrap().into(),
+            nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[default]).unwrap();
+        assert!(
+            db.get_selected_mcast_route(&key).is_some(),
+            "default route should resolve the source"
+        );
+
+        db.set_nexthop_shutdown(nexthop, true);
+        assert!(
+            db.get_selected_mcast_route(&key).is_some(),
+            "shutdown-only default route should still resolve the source"
+        );
+
+        db.set_nexthop_shutdown(nexthop, false);
+        assert!(db.get_selected_mcast_route(&key).is_some());
+
+        let specific_nexthop = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let specific = StaticRouteKey {
+            prefix: "203.0.113.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: specific_nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[specific]).unwrap();
+        assert!(db.get_selected_mcast_route(&key).is_some());
+
+        db.set_nexthop_shutdown(specific_nexthop, true);
+        assert!(
+            db.get_selected_mcast_route(&key).is_some(),
+            "shutdown-only longest match should still resolve the source"
+        );
+
+        db.set_nexthop_shutdown(specific_nexthop, false);
+        db.remove_static_routes(&[default, specific]).unwrap();
+        assert!(
+            db.get_selected_mcast_route(&key).is_none(),
+            "no match for the source should withdraw the route"
+        );
+
+        let host: Ipv4Net = "203.0.113.9/32".parse().unwrap();
+        let host_path = Path::from(StaticRouteKey {
+            prefix: host.into(),
+            nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        });
+        db.add_prefix_path(
+            RibPrefixFamily::V4(RibPrefix::normalize(host)),
+            &host_path,
+        );
+
+        let unrelated = StaticRouteKey {
+            prefix: "192.0.2.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[unrelated]).unwrap();
+        assert!(
+            db.get_selected_mcast_route(&key).is_none(),
+            "change to a prefix not covering the source leaves selection alone"
+        );
+
+        let covering = StaticRouteKey {
+            prefix: "203.0.113.0/26".parse::<Ipv4Net>().unwrap().into(),
+            nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[covering]).unwrap();
+        assert!(
+            db.get_selected_mcast_route(&key).is_some(),
+            "change to a prefix covering the source revalidates it"
+        );
+
+        db.remove_prefix_path(
+            RibPrefixFamily::V4(RibPrefix::normalize(host)),
+            &host_path,
+        );
+        db.remove_static_routes(&[unrelated, covering]).unwrap();
+        assert!(db.get_selected_mcast_route(&key).is_none());
+
+        db.add_static_routes(&[default]).unwrap();
+        assert!(db.get_selected_mcast_route(&key).is_some());
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+        db.remove_static_mcast_routes(&[key]);
+        let n = rx.try_recv().expect("removing a selected route notifies");
+        assert!(n.changed.contains(&key));
+        assert!(db.get_mcast_route(&key).is_none());
+        assert!(db.get_selected_mcast_route(&key).is_none());
+        assert!(db.full_mrib(None).is_empty());
+        assert!(db.loc_mrib(None).is_empty());
+
+        db.remove_static_routes(&[default]).unwrap();
+    }
+
+    /// Replaying an unchanged static route leaves `mrib_in` as is, without
+    /// notifying watchers.
+    #[test]
+    fn test_mrib_static_replay_is_unchanged() {
+        let log = init_file_logger("mrib_replay.log");
+        let db =
+            crate::test::get_test_db("mrib_replay", log).expect("create db");
+
+        let nexthop = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let static_route = StaticRouteKey {
+            prefix: "192.0.2.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop,
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[static_route]).unwrap();
+
+        let key = MulticastRouteKey::new(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            MulticastAddr::new("225.1.1.2".parse().unwrap())
+                .expect("valid mcast"),
+            vni(),
+        )
+        .expect("valid unicast source in the group's address family");
+
+        let route = MulticastRoute::new(
+            key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+        db.add_static_mcast_routes([route]);
+
+        assert!(
+            db.get_selected_mcast_route(&key).is_some(),
+            "(S,G) was not selected"
+        );
+
+        let before = db.get_mcast_route(&key).expect("route in mrib_in");
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+
+        let replay = MulticastRoute::new(
+            key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+        db.add_static_mcast_routes([replay.clone()]);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged replay notified a watcher"
+        );
+
+        let replacement = MulticastRoute {
+            underlay_group: UnderlayMulticastIpv6::new(
+                "ff04::2".parse().unwrap(),
+            )
+            .unwrap(),
+            ..replay.clone()
+        };
+        db.add_static_mcast_routes([replacement, replay]);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged replay with a duplicate key notified a watcher"
+        );
+
+        let after = db.get_mcast_route(&key).expect("route in mrib_in");
+        assert_eq!(after, before, "unchanged replay changed mrib_in");
+
+        db.remove_static_routes(&[static_route]).unwrap();
+        db.remove_static_mcast_routes(&[key]);
+    }
+
+    #[test]
+    fn test_mrib_static_update_refreshes_route() {
+        let log = init_file_logger("mrib_update.log");
+        let db =
+            crate::test::get_test_db("mrib_update", log).expect("create db");
+
+        let static_route = StaticRouteKey {
+            prefix: "192.0.2.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[static_route]).unwrap();
+
+        let key = MulticastRouteKey::new(
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            MulticastAddr::new("225.1.1.2".parse().unwrap())
+                .expect("valid mcast"),
+            vni(),
+        )
+        .expect("valid unicast source in the group address family");
+        let route = MulticastRoute::new(
+            key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+        db.add_static_mcast_routes([route.clone()]);
+        assert_eq!(db.get_selected_mcast_route(&key), Some(route.clone()));
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+
+        let replacement = MulticastRoute {
+            underlay_group: UnderlayMulticastIpv6::new(Ipv6Addr::new(
+                0xff04, 0, 0, 0, 0, 0, 0, 2,
+            ))
+            .expect("valid underlay group"),
+            ..route.clone()
+        };
+        db.add_static_mcast_routes([replacement.clone()]);
+
+        let after = db.get_mcast_route(&key).expect("route in mrib_in");
+        assert_eq!(after, replacement);
+        assert_eq!(db.get_selected_mcast_route(&key), Some(after.clone()));
+        assert_eq!(db.get_static_mcast_routes(), vec![after]);
+
+        let n = rx.try_recv().expect("update notifies");
+        assert_eq!(n.changed, [key].into_iter().collect());
+        assert!(rx.try_recv().is_err(), "one notification per update");
+
+        db.remove_static_mcast_routes(&[key]);
+        db.remove_static_routes(&[static_route]).unwrap();
+    }
+
+    /// Test `(*,G)` vs `(S,G)` selection behavior.
+    ///
+    /// - `(*,G)` routes are always selected
+    /// - `(S,G)` routes require a unicast route to the source
+    #[test]
+    fn test_mrib_any_source_vs_source_specific() {
+        let log = init_file_logger("mrib_asm_ssm.log");
+        let db =
+            crate::test::get_test_db("mrib_asm_ssm", log).expect("create db");
+
+        let asm_group = MulticastAddr::new("225.5.5.5".parse().unwrap())
+            .expect("valid mcast");
+        let star_g_key =
+            MulticastRouteKey::any_source(asm_group, vni()).expect("ASM group");
+        let star_g_route = MulticastRoute::new(
+            star_g_key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+
+        db.add_static_mcast_routes([star_g_route]);
+
+        assert!(
+            db.get_selected_mcast_route(&star_g_key).is_some(),
+            "(*,G) should be in mrib_loc immediately"
+        );
+        assert!(
+            db.get_mcast_route(&star_g_key).is_some(),
+            "(*,G) should also be in mrib_in"
+        );
+
+        let ssm_group = MulticastAddrV4::new(Ipv4Addr::new(232, 1, 1, 1))
+            .expect("valid mcast");
+        let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 100))
+            .expect("valid unicast");
+        let sg_key =
+            MulticastRouteKey::source_specific_v4(source, ssm_group, vni());
+        let sg_route = MulticastRoute::new(
+            sg_key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+
+        db.add_static_mcast_routes([sg_route]);
+
+        assert!(
+            db.get_mcast_route(&sg_key).is_some(),
+            "(S,G) should be in mrib_in"
+        );
+        assert!(
+            db.get_selected_mcast_route(&sg_key).is_none(),
+            "(S,G) should NOT be in mrib_loc without unicast route"
+        );
+
+        let v6_group = MulticastAddr::new("ff0e::5555".parse().unwrap())
+            .expect("valid mcast");
+        let v6_star_g_key =
+            MulticastRouteKey::any_source(v6_group, vni()).expect("ASM group");
+        let v6_star_g_route = MulticastRoute::new(
+            v6_star_g_key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+
+        db.add_static_mcast_routes([v6_star_g_route]);
+
+        assert!(
+            db.get_selected_mcast_route(&v6_star_g_key).is_some(),
+            "IPv6 (*,G) should be selected immediately"
+        );
+
+        let v6_ssm_group = MulticastAddrV6::new(Ipv6Addr::new(
+            0xff3e, 0, 0, 0, 0, 0, 0x8000, 0x1234,
+        ))
+        .expect("valid mcast");
+        let v6_source = UnicastAddrV6::new(Ipv6Addr::new(
+            0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x100,
+        ))
+        .expect("valid unicast");
+        let v6_sg_key = MulticastRouteKey::source_specific_v6(
+            v6_source,
+            v6_ssm_group,
+            vni(),
+        );
+        let v6_sg_route = MulticastRoute::new(
+            v6_sg_key,
+            underlay_group(),
+            MulticastSourceProtocol::Static,
+        );
+
+        db.add_static_mcast_routes([v6_sg_route]);
+
+        assert!(
+            db.get_mcast_route(&v6_sg_key).is_some(),
+            "IPv6 (S,G) should be in mrib_in"
+        );
+        assert!(
+            db.get_selected_mcast_route(&v6_sg_key).is_none(),
+            "IPv6 (S,G) should NOT be in mrib_loc without unicast route"
+        );
+
+        db.remove_static_mcast_routes(&[
+            star_g_key,
+            sg_key,
+            v6_star_g_key,
+            v6_sg_key,
+        ]);
+    }
+
+    #[test]
+    fn test_mrib_concurrent_add_remove_batches() {
+        let log = init_file_logger("mrib_add_remove_race.log");
+        let db = crate::test::get_test_db("mrib_add_remove_race", log)
+            .expect("create db");
+
+        let static_route = StaticRouteKey {
+            prefix: "10.9.0.0/16".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[static_route]).unwrap();
+
+        let star_g = MulticastRouteKey::any_source(
+            MulticastAddr::new("225.9.9.9".parse().unwrap())
+                .expect("valid mcast"),
+            vni(),
+        )
+        .expect("ASM group");
+        let sg = MulticastRouteKey::source_specific_v4(
+            UnicastAddrV4::new(Ipv4Addr::new(10, 9, 9, 9))
+                .expect("valid unicast"),
+            MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, 10))
+                .expect("valid mcast"),
+            vni(),
+        );
+        let keys = [star_g, sg];
+        let routes = keys.map(|key| {
+            MulticastRoute::new(
+                key,
+                underlay_group(),
+                MulticastSourceProtocol::Static,
+            )
+        });
+
+        for _ in 0..1000 {
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    db.add_static_mcast_routes(routes.clone());
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    db.remove_static_mcast_routes(&keys);
+                });
+            });
+
+            let configured: Vec<bool> = keys
+                .iter()
+                .map(|key| db.get_mcast_route(key).is_some())
+                .collect();
+            assert!(
+                configured.iter().all(|&c| c) || configured.iter().all(|&c| !c),
+                "batches interleaved in mrib_in: {configured:?}"
+            );
+            for key in &keys {
+                assert_eq!(
+                    db.get_selected_mcast_route(key).is_some(),
+                    db.get_mcast_route(key).is_some(),
+                    "mrib_loc disagrees with mrib_in for {key}"
+                );
+            }
+
+            db.remove_static_mcast_routes(&keys);
+        }
+
+        db.remove_static_routes(&[static_route]).unwrap();
+    }
+
+    #[test]
+    fn test_mrib_revalidation_batches_notification() {
+        let log = init_file_logger("mrib_reval_batch.log");
+        let db = crate::test::get_test_db("mrib_reval_batch", log)
+            .expect("create db");
+
+        let group = MulticastAddrV4::new(Ipv4Addr::new(232, 8, 8, 8))
+            .expect("valid mcast");
+        let keys: Vec<MulticastRouteKey> = [1u8, 2]
+            .into_iter()
+            .map(|host| {
+                let source = UnicastAddrV4::new(Ipv4Addr::new(10, 8, 8, host))
+                    .expect("valid unicast");
+                MulticastRouteKey::source_specific_v4(source, group, vni())
+            })
+            .collect();
+        let routes: Vec<MulticastRoute> = keys
+            .iter()
+            .map(|key| {
+                MulticastRoute::new(
+                    *key,
+                    underlay_group(),
+                    MulticastSourceProtocol::Static,
+                )
+            })
+            .collect();
+        db.add_static_mcast_routes(routes.clone());
+        assert!(
+            keys.iter()
+                .all(|key| db.get_selected_mcast_route(key).is_none())
+        );
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+
+        let static_route = StaticRouteKey {
+            prefix: "10.8.8.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[static_route]).unwrap();
+
+        let n = rx.try_recv().expect("revalidation notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification per revalidation");
+        assert!(
+            keys.iter()
+                .all(|key| db.get_selected_mcast_route(key).is_some())
+        );
+
+        db.remove_static_routes(&[static_route]).unwrap();
+        let n = rx.try_recv().expect("deselection notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification per revalidation");
+        assert!(
+            keys.iter()
+                .all(|key| db.get_selected_mcast_route(key).is_none())
+        );
+
+        db.remove_static_mcast_routes(&keys);
+    }
+
+    #[test]
+    fn test_mrib_revalidation_spans_source_chunks() {
+        let log = init_file_logger("mrib_reval_chunks.log");
+        let db = crate::test::get_test_db("mrib_reval_chunks", log)
+            .expect("create db");
+
+        let source = UnicastAddrV4::new(Ipv4Addr::new(10, 9, 9, 9))
+            .expect("valid unicast");
+        let count = u8::try_from(MRIB_SOURCE_CHUNK * 2 + 1).unwrap();
+        let keys: Vec<MulticastRouteKey> = (1..=count)
+            .map(|octet| {
+                let group =
+                    MulticastAddrV4::new(Ipv4Addr::new(232, 9, 0, octet))
+                        .expect("valid mcast");
+                MulticastRouteKey::source_specific_v4(source, group, vni())
+            })
+            .collect();
+        let routes: Vec<MulticastRoute> = keys
+            .iter()
+            .map(|key| {
+                MulticastRoute::new(
+                    *key,
+                    underlay_group(),
+                    MulticastSourceProtocol::Static,
+                )
+            })
+            .collect();
+        db.add_static_mcast_routes(routes.clone());
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+
+        let static_route = StaticRouteKey {
+            prefix: "10.9.9.0/24".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[static_route]).unwrap();
+
+        let n = rx.try_recv().expect("revalidation notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification across chunks");
+        assert_eq!(db.loc_mrib(None).len(), keys.len());
+
+        db.remove_static_routes(&[static_route]).unwrap();
+        let n = rx.try_recv().expect("deselection notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification across chunks");
+        assert!(db.loc_mrib(None).is_empty());
+
+        db.remove_static_mcast_routes(&keys);
+    }
+
+    #[test]
+    fn test_mrib_static_batch_notifies_once() {
+        let log = init_file_logger("mrib_batch_notify.log");
+        let db = crate::test::get_test_db("mrib_batch_notify", log)
+            .expect("create db");
+
+        db.add_static_routes(&[StaticRouteKey {
+            prefix: "10.9.0.0/16".parse::<Ipv4Net>().unwrap().into(),
+            nexthop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        }])
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+
+        let any_source = MulticastRouteKey::any_source(
+            MulticastAddr::new("225.9.9.9".parse().unwrap())
+                .expect("valid mcast"),
+            vni(),
+        )
+        .expect("ASM group");
+        let source_specific = [(1u8, 1u8), (1, 2), (2, 3)].map(|(host, g)| {
+            let source = UnicastAddrV4::new(Ipv4Addr::new(10, 9, 0, host))
+                .expect("valid unicast");
+            let group = MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, g))
+                .expect("valid mcast");
+            MulticastRouteKey::source_specific_v4(source, group, vni())
+        });
+        let keys: Vec<MulticastRouteKey> =
+            std::iter::once(any_source).chain(source_specific).collect();
+
+        let routes: Vec<MulticastRoute> = keys
+            .iter()
+            .map(|key| {
+                MulticastRoute::new(
+                    *key,
+                    underlay_group(),
+                    MulticastSourceProtocol::Static,
+                )
+            })
+            .collect();
+
+        db.add_static_mcast_routes(routes.clone());
+        let n = rx.try_recv().expect("add notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification per add");
+        assert_eq!(db.loc_mrib(None).len(), keys.len());
+
+        db.remove_static_mcast_routes(&keys);
+        let n = rx.try_recv().expect("remove notifies");
+        assert_eq!(n.changed, keys.iter().copied().collect());
+        assert!(rx.try_recv().is_err(), "one notification per remove");
+    }
+
+    #[test]
     fn test_static_routing_ipv4_basic() {
         let db = get_test_db();
         let nexthop = IpAddr::V4(Ipv4Addr::from_str("10.0.0.1").unwrap());
@@ -2128,51 +3011,6 @@ mod test {
         // Clean up
         db.remove_static_routes(&[route_no_vlan, route_with_vlan])
             .unwrap();
-    }
-
-    #[test]
-    fn test_prefix_host_bit_normalization() {
-        let db = get_test_db();
-
-        // Ipv4Net::new_unchecked does NOT zero host bits, so use a proper network address.
-        let prefix4 = Ipv4Net::new_unchecked(
-            Ipv4Addr::from_str("192.168.1.0").unwrap(),
-            24,
-        );
-        assert_eq!(prefix4.addr(), Ipv4Addr::from_str("192.168.1.0").unwrap());
-        assert_eq!(prefix4.width(), 24);
-
-        // Ipv6Net::new_unchecked does NOT zero host bits, so use a proper network address.
-        let prefix6 = Ipv6Net::new_unchecked(
-            Ipv6Addr::from_str("2001:db8::").unwrap(),
-            64,
-        );
-        assert_eq!(prefix6.addr(), Ipv6Addr::from_str("2001:db8::").unwrap());
-        assert_eq!(prefix6.width(), 64);
-
-        // Test with static route to ensure the prefix works through the full stack
-        let route = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
-            nexthop: IpAddr::V4(Ipv4Addr::from_str("10.0.0.1").unwrap()),
-            vlan_id: None,
-            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
-        };
-
-        db.add_static_routes(&[route]).unwrap();
-        let routes = db.get_static(Some(AddressFamily::Ipv4)).unwrap();
-        assert_eq!(routes.len(), 1);
-
-        // Verify the stored route has the correct prefix
-        if let IpNet::V4(stored_prefix) = routes[0].prefix {
-            assert_eq!(
-                stored_prefix.addr(),
-                Ipv4Addr::from_str("192.168.1.0").unwrap()
-            );
-        } else {
-            panic!("Expected IPv4 prefix");
-        }
-
-        db.remove_static_routes(&[route]).unwrap();
     }
 
     #[test]
@@ -2529,5 +3367,126 @@ mod test {
             SessionMode::MultiHop => {}
             SessionMode::SingleHop => panic!("expected MultiHop, got {mode:?}"),
         }
+    }
+
+    fn static_key(prefix: &str, nexthop: &str) -> StaticRouteKey {
+        StaticRouteKey {
+            prefix: prefix.parse().unwrap(),
+            nexthop: nexthop.parse().unwrap(),
+            vlan_id: None,
+            rib_priority: 0,
+        }
+    }
+
+    fn seed_raw_static_routes(
+        persistent: &sled::Db,
+        routes: &[StaticRouteKey],
+    ) {
+        for route in routes {
+            let tree = match route.prefix {
+                IpNet::V4(_) => STATIC4_ROUTES,
+                IpNet::V6(_) => STATIC6_ROUTES,
+            };
+            persistent
+                .open_tree(tree)
+                .unwrap()
+                .insert(serde_json::to_string(route).unwrap(), "")
+                .unwrap();
+        }
+    }
+
+    fn nexthops(paths: Vec<Path>) -> BTreeSet<IpAddr> {
+        paths.into_iter().map(|path| path.nexthop).collect()
+    }
+
+    #[test]
+    fn test_normalize_static_routes_legacy_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().to_str().unwrap();
+        {
+            let persistent = sled::open(path).unwrap();
+            seed_raw_static_routes(
+                &persistent,
+                &[
+                    static_key("10.0.0.1/24", "192.168.1.1"),
+                    static_key("10.0.0.5/24", "192.168.1.1"),
+                    static_key("10.0.0.9/24", "192.168.1.2"),
+                    static_key("2001:db8::1/64", "fe80::1"),
+                    static_key("172.16.0.0/16", "192.168.1.1"),
+                ],
+            );
+            persistent.flush().unwrap();
+        }
+
+        let db = Db::new(path, init_file_logger("rib.log")).unwrap();
+
+        let persisted: BTreeSet<_> =
+            db.get_static(None).unwrap().into_iter().collect();
+        assert_eq!(
+            persisted,
+            BTreeSet::from([
+                static_key("10.0.0.0/24", "192.168.1.1"),
+                static_key("10.0.0.0/24", "192.168.1.2"),
+                static_key("2001:db8::/64", "fe80::1"),
+                static_key("172.16.0.0/16", "192.168.1.1"),
+            ])
+        );
+
+        let rib_in = db.full_rib(None);
+        assert_eq!(
+            rib_in.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "10.0.0.0/24".parse().unwrap(),
+                "2001:db8::/64".parse().unwrap(),
+                "172.16.0.0/16".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            nexthops(db.get_prefix_paths(&"10.0.0.0/24".parse().unwrap())),
+            BTreeSet::from([
+                "192.168.1.1".parse().unwrap(),
+                "192.168.1.2".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            nexthops(db.get_prefix_paths(&"2001:db8::/64".parse().unwrap())),
+            BTreeSet::from(["fe80::1".parse().unwrap()])
+        );
+        assert_eq!(
+            nexthops(db.get_prefix_paths(&"172.16.0.0/16".parse().unwrap())),
+            BTreeSet::from(["192.168.1.1".parse().unwrap()])
+        );
+    }
+
+    #[test]
+    fn test_remove_static_routes_with_host_bits() {
+        let db = get_test_db();
+        let route = static_key("192.0.2.17/24", "198.51.100.1");
+        let prefix = "192.0.2.0/24".parse().unwrap();
+
+        db.add_static_routes(&[route]).unwrap();
+        assert_eq!(
+            db.get_static(None).unwrap(),
+            vec![static_key("192.0.2.0/24", "198.51.100.1")]
+        );
+        assert_eq!(
+            nexthops(db.get_selected_prefix_paths(&prefix)),
+            BTreeSet::from(["198.51.100.1".parse().unwrap()])
+        );
+
+        db.remove_static_routes(&[route]).unwrap();
+        assert!(db.get_static(None).unwrap().is_empty());
+        assert!(db.get_selected_prefix_paths(&prefix).is_empty());
+    }
+
+    #[test]
+    fn test_remove_static_routes_legacy_key() {
+        let db = get_test_db();
+        let route = static_key("192.0.2.17/24", "198.51.100.1");
+        seed_raw_static_routes(&db.persistent, &[route]);
+
+        db.remove_static_routes(&[route]).unwrap();
+
+        assert!(db.get_static(None).unwrap().is_empty());
     }
 }
