@@ -28,14 +28,13 @@
 use std::fmt::{self, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use dpd_types_versions::v15::mcast::{
+use dpd_types_versions::latest::mcast::{
     is_ssm_address, validate_external_multicast_ipv4,
     validate_external_multicast_ipv6,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use dpd_types_versions::v1::network::VniError;
 pub use dpd_types_versions::v8::mcast::{
     UnderlayMulticastError, UnderlayMulticastIpv6,
 };
@@ -44,7 +43,7 @@ pub use dpd_types_versions::v15::mcast::{
     InvalidEmbeddedRp, InvalidMulticastSource, MulticastSourceError,
     UnicastAddrV4, UnicastAddrV6,
 };
-pub use dpd_types_versions::v15::network::Vni;
+pub use dpd_types_versions::v15::network::{Vni, VniError};
 
 /// Errors raised while validating multicast addresses and route keys.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

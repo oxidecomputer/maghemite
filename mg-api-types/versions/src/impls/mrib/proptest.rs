@@ -10,7 +10,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use dpd_types_versions::testing;
-use dpd_types_versions::v15::mcast::is_ssm_address;
+use dpd_types_versions::latest::mcast::is_ssm_address;
 use proptest::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
