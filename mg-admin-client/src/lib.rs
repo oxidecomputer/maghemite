@@ -8,7 +8,7 @@ progenitor::generate_api!(
     hooks = Expected,
     derives = [schemars::JsonSchema],
     crates = {
-        "oxnet" = "0.1.6",
+        "oxnet" = "0.1.8",
         "std" = "1.0.0",
     },
     replace = {

@@ -39,7 +39,10 @@ use mg_api_types::rdb::rib::AddressFamily;
 use mg_api_types_versions::{v1, v4, v11};
 use mg_common::{IpNetExt, lock, read_lock, write_lock};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use oxnet::{IPV4_NET_WIDTH_MAX, IPV6_NET_WIDTH_MAX, IpNet, Ipv4Net, Ipv6Net};
+use oxnet::{
+    IPV4_NET_WIDTH_MAX, IPV6_NET_WIDTH_MAX, IpNet, Ipv4Net, Ipv6Net,
+    Md5AuthString, Md5AuthStringError,
+};
 pub use rdb::DEFAULT_ROUTE_PRIORITY;
 use rdb::{Asn, Db};
 use schemars::JsonSchema;
@@ -905,7 +908,7 @@ pub struct SessionInfo {
     /// Minimum acceptable TTL value for incomming BGP packets.
     pub min_ttl: Option<u8>,
     /// Md5 peer authentication key
-    pub md5_auth_key: Option<String>,
+    pub md5_auth_key: Option<Md5AuthString>,
     /// Multi-exit discriminator. This an optional attribute that is intended to
     /// be used on external eBGP sessions to discriminate among multiple exit or
     /// entry points to the same neighboring AS. The value of this attribute is
@@ -1049,8 +1052,12 @@ impl From<&BgpPeerParameters> for SessionInfo {
     }
 }
 
-impl From<&v1::bgp::config::BgpPeerParameters> for SessionInfo {
-    fn from(value: &v1::bgp::config::BgpPeerParameters) -> Self {
+impl TryFrom<&v1::bgp::config::BgpPeerParameters> for SessionInfo {
+    type Error = Md5AuthStringError;
+
+    fn try_from(
+        value: &v1::bgp::config::BgpPeerParameters,
+    ) -> Result<Self, Self::Error> {
         // v1 is schema-stabilized; new schema fields cannot land here.
         // If this destructure stops compiling, either the addition is
         // a runtime-only field (#[serde(skip)] / #[schemars(skip)] —
@@ -1076,11 +1083,11 @@ impl From<&v1::bgp::config::BgpPeerParameters> for SessionInfo {
             vlan_id,
         } = value.clone();
 
-        SessionInfo {
+        Ok(SessionInfo {
             passive_tcp_establishment: passive,
             remote_asn,
             min_ttl,
-            md5_auth_key,
+            md5_auth_key: md5_auth_key.map(Md5AuthString::new).transpose()?,
             multi_exit_discriminator,
             communities: communities.into_iter().collect(),
             local_pref,
@@ -1118,7 +1125,7 @@ impl From<&v1::bgp::config::BgpPeerParameters> for SessionInfo {
                 ),
             }),
             ipv6_unicast: None,
-        }
+        })
     }
 }
 
