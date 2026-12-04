@@ -13,7 +13,7 @@ use oxide_vpc::api::{
 };
 use oxnet::{IpNet, Ipv6Net};
 use slog::Logger;
-use slog::{error, info, o};
+use slog::{error, info, o, warn};
 use slog_error_chain::{InlineErrorChain, SlogInlineError};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
@@ -336,11 +336,31 @@ impl IllumosBackend {
                     return None;
                 }
 
+                let mask: u8 = match r.mask.try_into() {
+                    Ok(mask) => mask,
+                    Err(_) => {
+                        warn!(
+                            self.log,
+                            "Mask doesn't fit in u8 for route {r:?}"
+                        );
+                        return None;
+                    }
+                };
+
+                let dest = match Ipv6Net::new(dest, mask) {
+                    Ok(dest) => dest,
+                    Err(e) => {
+                        warn!(
+                            self.log,
+                            "Failed to create Ipv6Net for route {r:?}: {e}"
+                        );
+                        return None;
+                    }
+                };
+
                 Some(Route {
-                    // TODO: Log errors and move on?
-                    dest: Ipv6Net::new(dest, r.mask.try_into().unwrap())
-                        .unwrap(),
-                    gw: gw,
+                    dest,
+                    gw,
                     ifname: InterfaceName::new(nexthop_iface),
                 })
             })
