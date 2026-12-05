@@ -80,16 +80,48 @@ impl Db {
         self.data.borrow().imported.clone()
     }
 
-    pub fn imported_count(&self) -> usize {
-        self.data.borrow().imported.len()
+    /// Imported routes for which `filter` returns true.
+    fn imported_matching(
+        &self,
+        filter: impl Fn(&Route) -> bool,
+    ) -> HashSet<Route> {
+        self.data
+            .borrow()
+            .imported
+            .iter()
+            .filter(|r| filter(r))
+            .cloned()
+            .collect()
+    }
+
+    /// Imported routes learned from the peer at `nexthop`.
+    pub fn imported_from(&self, nexthop: Ipv6Addr) -> HashSet<Route> {
+        self.imported_matching(|r| r.nexthop == nexthop)
+    }
+
+    /// The number of imported routes learned from the peer at `nexthop`.
+    pub fn imported_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        self.data
+            .borrow()
+            .imported
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn imported_tunnel(&self) -> HashSet<TunnelRoute> {
         self.data.borrow().imported_tunnel.clone()
     }
 
-    pub fn imported_tunnel_count(&self) -> usize {
-        self.data.borrow().imported_tunnel.len()
+    /// The number of imported tunnel routes learned from the peer at
+    /// `nexthop`.
+    pub fn imported_tunnel_count_from(&self, nexthop: Ipv6Addr) -> usize {
+        self.data
+            .borrow()
+            .imported_tunnel
+            .iter()
+            .filter(|r| r.nexthop == nexthop)
+            .count()
     }
 
     pub fn import(&self, r: &HashSet<Route>) {

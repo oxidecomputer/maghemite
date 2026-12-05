@@ -1081,9 +1081,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",
@@ -1443,6 +1443,7 @@ dependencies = [
  "chrono",
  "ddm-api",
  "ddm-api-types",
+ "ddm-api-types-versions",
  "ddm-lower",
  "ddm-protocol",
  "derive_more 2.1.1",
@@ -1452,9 +1453,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "iddqd 0.5.0",
  "ispf",
  "libnet",
  "mg-common",
+ "num_enum 0.7.6",
  "omicron-common",
  "oximeter",
  "oximeter-producer",
@@ -1560,12 +1563,15 @@ dependencies = [
  "ddm-api-types-versions",
  "mg-common",
  "oxide-tokio-rt",
+ "oximeter",
  "oxnet",
+ "reqwest 0.13.5",
  "slog",
  "slog-async",
  "slog-envlogger",
  "slog-term",
  "tabwriter",
+ "uuid",
 ]
 
 [[package]]

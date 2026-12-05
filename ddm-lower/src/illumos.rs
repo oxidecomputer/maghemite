@@ -434,7 +434,7 @@ fn create_tunnel_routes(
             .and_modify(|endpoints| endpoints.push(tep))
             .or_insert(vec![tep]);
     }
-    let tunnel_routes = prefix_map.into_iter().map(|(pfx, endpoints)| {
+    prefix_map.into_iter().map(|(pfx, endpoints)| {
         let vip = match pfx {
             // SAFETY: Prefixes are already verified by IpNet
             IpNet::V4(p) => IpCidr::Ip4(Ipv4Cidr::new(
@@ -448,8 +448,7 @@ fn create_tunnel_routes(
             )),
         };
         (vip, endpoints)
-    });
-    tunnel_routes
+    })
 }
 
 #[cfg(test)]

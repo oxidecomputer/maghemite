@@ -10,7 +10,7 @@
 use super::ExchangeError;
 use crate::db::Route;
 use crate::discovery::Version;
-use crate::sm::{Config, Event, PeerEvent, SmContext};
+use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
 use crate::{err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
 use ddm_protocol::{v2, v3};
@@ -41,66 +41,62 @@ use tokio::time::timeout;
 const UNIT_EXCHANGE_SERVER: &str = "exchange_server";
 
 #[derive(Clone)]
-pub struct HandlerContext {
+pub struct ExchangeHandlerContext {
     ctx: SmContext,
-    peer: Ipv6Addr,
+    peer: PeerIdentity,
 }
 
 pub(crate) fn announce_underlay(
     ctx: &SmContext,
     config: Config,
     prefixes: HashSet<v3::PathVector>,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::UnderlayUpdate::announce(prefixes);
-    send_update(ctx, config, update.into(), addr, version, rt, log)
+    send_update(ctx, config, update.into(), peer, rt, log)
 }
 
 pub(crate) fn announce_tunnel(
     ctx: &SmContext,
     config: Config,
     endpoints: HashSet<v3::TunnelOrigin>,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::TunnelUpdate::announce(endpoints.into_iter().collect());
-    send_update(ctx, config, update.into(), addr, version, rt, log)
+    send_update(ctx, config, update.into(), peer, rt, log)
 }
 
 pub(crate) fn withdraw_underlay(
     ctx: &SmContext,
     config: Config,
     prefixes: HashSet<v3::PathVector>,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::UnderlayUpdate::withdraw(prefixes);
-    send_update(ctx, config, update.into(), addr, version, rt, log)
+    send_update(ctx, config, update.into(), peer, rt, log)
 }
 
 pub(crate) fn withdraw_tunnel(
     ctx: &SmContext,
     config: Config,
     endpoints: HashSet<v3::TunnelOrigin>,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let update = v3::TunnelUpdate::withdraw(endpoints.into_iter().collect());
-    send_update(ctx, config, update.into(), addr, version, rt, log)
+    send_update(ctx, config, update.into(), peer, rt, log)
 }
 
 pub(crate) fn do_pull(
     ctx: &SmContext,
-    addr: &Ipv6Addr,
+    addr: Ipv6Addr,
     rt: &Arc<tokio::runtime::Handle>,
 ) -> Result<v3::PullResponse, ExchangeError> {
     let uri = format!(
@@ -113,7 +109,7 @@ pub(crate) fn do_pull(
 
 pub(crate) fn do_pull_v2(
     ctx: &SmContext,
-    addr: &Ipv6Addr,
+    addr: Ipv6Addr,
     rt: &Arc<tokio::runtime::Handle>,
 ) -> Result<v2::PullResponse, ExchangeError> {
     let uri = format!(
@@ -138,27 +134,30 @@ fn do_pull_common(
 
     let resp = client.request(req);
 
+    // TODO: Add a counter for pull failures.
+    //
+    // Note that this will require not using ? or moving the entire clause
+    // into a separate function and then checking for an error return. See
+    // https://github.com/oxidecomputer/maghemite/issues/1045
     rt.block_on(async move {
-        let body = timeout(Duration::from_millis(250), resp)
-            .await??
-            .into_body()
-            .collect()
-            .await?
-            .to_bytes();
-        Ok(body)
+        let resp = timeout(Duration::from_millis(250), resp).await??;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ExchangeError::Http(status));
+        }
+        Ok(resp.into_body().collect().await?.to_bytes())
     })
 }
 
 pub(crate) fn pull(
     ctx: &SmContext,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ExchangeError> {
-    let pr: v3::PullResponse = match version {
-        Version::V2 => do_pull_v2(ctx, &addr, &rt)?.into(),
-        Version::V3 => do_pull(ctx, &addr, &rt)?,
+    let pr: v3::PullResponse = match peer.version {
+        Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
+        Version::V3 => do_pull(ctx, peer.addr, &rt)?,
     };
 
     if stop.load(Ordering::Relaxed) {
@@ -167,7 +166,7 @@ pub(crate) fn pull(
 
     let update = v3::Update::announce(pr);
 
-    handle_update(&update, ctx, addr);
+    handle_update(&update, ctx, peer);
 
     Ok(())
 }
@@ -176,17 +175,16 @@ fn send_update(
     ctx: &SmContext,
     config: Config,
     update: v3::Update,
-    addr: Ipv6Addr,
-    version: Version,
+    peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
-    match version {
+    match peer.version {
         Version::V2 => {
-            send_update_v2(ctx, config, update.into(), addr, rt, log)
+            send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
         }
-        Version::V3 => send_update_v3(ctx, config, update, addr, rt, log),
+        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
     }
 }
 
@@ -243,7 +241,32 @@ fn send_update_common(
 
     rt.block_on(async move {
         match timeout(config.exchange_timeout, resp).await {
-            Ok(_) => Ok(()),
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                err!(
+                    log,
+                    config.if_name,
+                    "peer request to {} failed with status {}",
+                    uri,
+                    status,
+                );
+                ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
+                Err(ExchangeError::Http(status))
+            }
+            Ok(Err(e)) => {
+                err!(
+                    log,
+                    config.if_name,
+                    "peer request error to {}: {}",
+                    uri,
+                    e,
+                );
+                ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
+                Err(e.into())
+            }
             Err(e) => {
                 err!(
                     log,
@@ -262,10 +285,10 @@ fn send_update_common(
 pub fn handler(
     ctx: SmContext,
     addr: Ipv6Addr,
-    peer: Ipv6Addr,
+    peer: PeerIdentity,
     log: Logger,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
-    let context = Arc::new(Mutex::new(HandlerContext {
+    let context = Arc::new(Mutex::new(ExchangeHandlerContext {
         ctx: ctx.clone(),
         peer,
     }));
@@ -320,7 +343,7 @@ pub fn handler(
 }
 
 pub fn api_description() -> Result<
-    ApiDescription<Arc<Mutex<HandlerContext>>>,
+    ApiDescription<Arc<Mutex<ExchangeHandlerContext>>>,
     ApiDescriptionRegisterError,
 > {
     let mut api = ApiDescription::new();
@@ -336,7 +359,7 @@ pub fn api_description() -> Result<
     path = "/v2/push",
 }]
 async fn push_handler_v2(
-    ctx: RequestContext<Arc<Mutex<HandlerContext>>>,
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
     request: TypedBody<v2::Update>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let update_v2 = request.into_inner();
@@ -349,7 +372,7 @@ async fn push_handler_v2(
     path = "/v3/push",
 }]
 async fn push_handler(
-    ctx: RequestContext<Arc<Mutex<HandlerContext>>>,
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
     request: TypedBody<v3::Update>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let update = request.into_inner();
@@ -357,13 +380,13 @@ async fn push_handler(
 }
 
 async fn push_handler_common(
-    ctx: RequestContext<Arc<Mutex<HandlerContext>>>,
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
     update: v3::Update,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let ctx = ctx.context().lock().await.clone();
 
     tokio::task::spawn_blocking(move || {
-        handle_update(&update, &ctx.ctx, ctx.peer);
+        handle_update(&update, &ctx.ctx, &ctx.peer);
     })
     .await
     .map_err(|e| {
@@ -378,67 +401,11 @@ async fn push_handler_common(
     path = "/v2/pull",
 }]
 async fn pull_handler_v2(
-    ctx: RequestContext<Arc<Mutex<HandlerContext>>>,
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
 ) -> Result<HttpResponseOk<v2::PullResponse>, HttpError> {
-    let ctx = ctx.context().lock().await.clone();
-
-    let mut underlay = HashSet::new();
-    let mut tunnel = HashSet::new();
-
-    // Only transit routers redistribute prefixes
-    if ctx.ctx.config.kind == RouterKind::Transit {
-        for route in &ctx.ctx.db.imported() {
-            // don't redistribute prefixes to their originators
-            if route.nexthop == ctx.peer {
-                continue;
-            }
-            let mut pv = v3::PathVector {
-                destination: route.destination,
-                path: route.path.clone(),
-            };
-            pv.path.push(ctx.ctx.router_id.clone());
-            underlay.insert(pv);
-        }
-        for route in &ctx.ctx.db.imported_tunnel() {
-            if route.nexthop == ctx.peer {
-                continue;
-            }
-            let tv = route.origin;
-            tunnel.insert(tv);
-        }
-    }
-    let originated = ctx.ctx.db.originated();
-    for prefix in &originated {
-        let pv = v3::PathVector {
-            destination: *prefix,
-            path: vec![ctx.ctx.router_id.clone()],
-        };
-        underlay.insert(pv);
-    }
-
-    let originated_tunnel = ctx.ctx.db.originated_tunnel();
-    for prefix in &originated_tunnel {
-        let tv = v3::TunnelOrigin {
-            overlay_prefix: prefix.overlay_prefix,
-            boundary_addr: prefix.boundary_addr,
-            vni: prefix.vni,
-            metric: prefix.metric,
-        };
-        tunnel.insert(tv);
-    }
-
-    Ok(HttpResponseOk(v2::PullResponse {
-        underlay: if underlay.is_empty() {
-            None
-        } else {
-            Some(underlay.into_iter().map(v2::PathVector::from).collect())
-        },
-        tunnel: if tunnel.is_empty() {
-            None
-        } else {
-            Some(tunnel.into_iter().map(v2::TunnelOrigin::from).collect())
-        },
-    }))
+    pull_handler_common(ctx)
+        .await
+        .map(|res| res.map(Into::into))
 }
 
 #[endpoint {
@@ -446,7 +413,13 @@ async fn pull_handler_v2(
     path = "/v3/pull",
 }]
 async fn pull_handler(
-    ctx: RequestContext<Arc<Mutex<HandlerContext>>>,
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
+) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
+    pull_handler_common(ctx).await
+}
+
+async fn pull_handler_common(
+    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
 ) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
     let ctx = ctx.context().lock().await.clone();
 
@@ -457,7 +430,7 @@ async fn pull_handler(
     if ctx.ctx.config.kind == RouterKind::Transit {
         for route in &ctx.ctx.db.imported() {
             // don't redistribute prefixes to their originators
-            if route.nexthop == ctx.peer {
+            if route.nexthop == ctx.peer.addr {
                 continue;
             }
             let mut pv = v3::PathVector {
@@ -468,7 +441,7 @@ async fn pull_handler(
             underlay.insert(pv);
         }
         for route in &ctx.ctx.db.imported_tunnel() {
-            if route.nexthop == ctx.peer {
+            if route.nexthop == ctx.peer.addr {
                 continue;
             }
             let tv = route.origin;
@@ -509,18 +482,22 @@ async fn pull_handler(
     }))
 }
 
-fn handle_update(update: &v3::Update, ctx: &SmContext, peer_addr: Ipv6Addr) {
+fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     ctx.stats.updates_received.fetch_add(1, Ordering::Relaxed);
 
+    if update.is_empty() {
+        return;
+    }
+
     if let Some(underlay_update) = &update.underlay {
-        handle_underlay_update(underlay_update, ctx, peer_addr);
+        handle_underlay_update(underlay_update, ctx, peer);
     }
 
     if let Some(tunnel_update) = &update.tunnel {
-        handle_tunnel_update(tunnel_update, ctx, peer_addr);
+        handle_tunnel_update(tunnel_update, ctx, peer);
     }
 
-    // distribute updates
+    // distribute updates, unless there is nothing to distribute
 
     if ctx.config.kind == RouterKind::Transit
         && let Err(e) = ctx
@@ -538,7 +515,7 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer_addr: Ipv6Addr) {
 fn handle_tunnel_update(
     update: &v3::TunnelUpdate,
     ctx: &SmContext,
-    peer_addr: Ipv6Addr,
+    peer: &PeerIdentity,
 ) {
     let mut import = HashSet::new();
     let mut remove = HashSet::new();
@@ -552,7 +529,7 @@ fn handle_tunnel_update(
                 vni: x.vni,
                 metric: x.metric,
             },
-            nexthop: peer_addr,
+            nexthop: peer.addr,
         });
     }
     db.import_tunnel(&import);
@@ -565,20 +542,16 @@ fn handle_tunnel_update(
                 vni: x.vni,
                 metric: x.metric,
             },
-            nexthop: peer_addr,
+            nexthop: peer.addr,
         });
     }
     db.delete_import_tunnel(&remove);
-
-    ctx.stats
-        .imported_tunnel_endpoints
-        .store(ctx.db.imported_tunnel_count() as u64, Ordering::Relaxed);
 }
 
 fn handle_underlay_update(
     update: &v3::UnderlayUpdate,
     ctx: &SmContext,
-    peer_addr: Ipv6Addr,
+    peer: &PeerIdentity,
 ) {
     let mut import = HashSet::new();
     let db = &ctx.db;
@@ -591,7 +564,7 @@ fn handle_underlay_update(
         }
         import.insert(Route {
             destination: prefix.destination,
-            nexthop: peer_addr,
+            nexthop: peer.addr,
             ifname: ctx.config.if_name.clone(),
             path: prefix.path.clone(),
         });
@@ -602,14 +575,10 @@ fn handle_underlay_update(
     for prefix in &update.withdraw {
         withdraw.insert(Route {
             destination: prefix.destination,
-            nexthop: peer_addr,
+            nexthop: peer.addr,
             ifname: ctx.config.if_name.clone(),
             path: prefix.path.clone(),
         });
     }
     db.delete_import(&withdraw);
-
-    ctx.stats
-        .imported_underlay_prefixes
-        .store(ctx.db.imported_count() as u64, Ordering::Relaxed);
 }

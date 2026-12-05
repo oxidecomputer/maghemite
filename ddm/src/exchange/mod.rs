@@ -45,6 +45,9 @@ pub enum ExchangeError {
     #[error("timeout error: {0}")]
     Timeout(#[from] tokio::time::error::Elapsed),
 
+    #[error("peer responded with http status: {0}")]
+    Http(hyper::StatusCode),
+
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
 }

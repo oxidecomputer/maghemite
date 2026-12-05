@@ -5,6 +5,7 @@
 use anyhow::{Result, anyhow};
 use client_common::{eprintln_nopipe, println_nopipe};
 use ddm_admin_client::Client;
+use ddm_api_types_versions::latest::db::{Peer, PeerInfo, PeerStatus};
 use ddm_api_types_versions::latest::external_peers::ExternalPeers;
 use ddm_api_types_versions::latest::net::TunnelOrigin;
 use oxnet::Ipv6Net;
@@ -521,9 +522,9 @@ async fn run_trio_tests(
     let t1 = Client::new("http://10.0.0.3:8000", log.clone())?;
 
     // If we never get a response from a server, return 99 as a sentinel value.
-    wait_for_eq!(s1.get_peers().await.map_or(99, |x| x.len()), 1);
-    wait_for_eq!(s2.get_peers().await.map_or(99, |x| x.len()), 1);
-    wait_for_eq!(t1.get_peers().await.map_or(99, |x| x.len()), 2);
+    wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1);
+    wait_for_eq!(peer_count(&s2).await.unwrap_or(99), 1);
+    wait_for_eq!(peer_count(&t1).await.unwrap_or(99), 2);
 
     println_nopipe!("initial peering test passed");
 
@@ -617,7 +618,7 @@ async fn run_trio_tests(
     let peers = t1.get_peers().await?;
     let p0: Ipv6Addr = peers
         .values()
-        .next()
+        .find_map(exchange_peer)
         .ok_or(anyhow!("expected transit peer"))?
         .addr;
 
@@ -845,10 +846,10 @@ async fn run_quartet_tests(
     let t1 = Client::new("http://10.0.0.4:8000", log.clone())?;
 
     // If we never get a response from a server, return 99 as a sentinel value.
-    wait_for_eq!(s1.get_peers().await.map_or(99, |x| x.len()), 1);
-    wait_for_eq!(s2.get_peers().await.map_or(99, |x| x.len()), 1);
-    wait_for_eq!(s3.get_peers().await.map_or(99, |x| x.len()), 1);
-    wait_for_eq!(t1.get_peers().await.map_or(99, |x| x.len()), 3);
+    wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1);
+    wait_for_eq!(peer_count(&s2).await.unwrap_or(99), 1);
+    wait_for_eq!(peer_count(&s3).await.unwrap_or(99), 1);
+    wait_for_eq!(peer_count(&t1).await.unwrap_or(99), 3);
 
     println_nopipe!("initial peering test passed");
 
@@ -1191,10 +1192,7 @@ async fn run_sextet_tests(
                 stringify!($client),
                 $count
             );
-            wait_for_eq!(
-                $client.get_peers().await.map(|x| x.len()).ok(),
-                Some($count)
-            );
+            wait_for_eq!(peer_count(&$client).await.ok(), Some($count));
         }};
     }
 
@@ -1255,6 +1253,7 @@ async fn run_sextet_tests(
                 .await
                 .expect("get peers")
                 .values()
+                .filter_map(exchange_peer)
                 .map(|x| x.addr.to_string())
                 .collect::<Vec<_>>();
 
@@ -1485,6 +1484,23 @@ async fn prefix_count(c: &Client) -> Result<usize> {
         .values()
         .map(|x| x.len())
         .sum::<usize>())
+}
+
+/// The peer a routing session is exchanging routes with, if any.
+fn exchange_peer(info: &PeerInfo) -> Option<&Peer> {
+    match &info.status {
+        PeerStatus::Exchange(p) => Some(p),
+        PeerStatus::Init | PeerStatus::Solicit => None,
+    }
+}
+
+/// The number of routing sessions that have discovered a peer.
+async fn peer_count(c: &Client) -> Result<usize> {
+    Ok(c.get_peers()
+        .await?
+        .values()
+        .filter(|x| exchange_peer(x).is_some())
+        .count())
 }
 
 async fn tunnel_endpoint_count(c: &Client) -> Result<usize> {
