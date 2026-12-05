@@ -50,7 +50,7 @@ use mg_api_types::ndp::{
 };
 use mg_api_types::rdb::rib::AddressFamily;
 use mg_api_types::rdb::router::BgpRouterInfo;
-use mg_api_types_versions::{v1, v2, v4, v5, v8, v11};
+use mg_api_types_versions::{v1, v2, v4, v5, v8, v11, v14};
 use mg_common::lock;
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 use rdb::{Asn, RibExt};
@@ -248,7 +248,9 @@ pub async fn read_neighbors_v1(
         .filter(|x| x.asn == rq.asn)
         .map(|x| {
             v8::bgp::config::Neighbor::from(v11::bgp::config::Neighbor::from(
-                Neighbor::from_rdb_neighbor_info(rq.asn, &x),
+                v14::bgp::config::Neighbor::from(
+                    Neighbor::from_rdb_neighbor_info(rq.asn, &x),
+                ),
             ))
             .into()
         })
@@ -283,11 +285,12 @@ pub async fn read_neighbor_v1(
             format!("neighbor {} not found in db", rq.addr),
         ))?;
 
-    let result: v1::bgp::config::Neighbor =
-        v8::bgp::config::Neighbor::from(v11::bgp::config::Neighbor::from(
+    let result: v1::bgp::config::Neighbor = v8::bgp::config::Neighbor::from(
+        v11::bgp::config::Neighbor::from(v14::bgp::config::Neighbor::from(
             Neighbor::from_rdb_neighbor_info(rq.asn, neighbor_info),
-        ))
-        .into();
+        )),
+    )
+    .into();
     Ok(HttpResponseOk(result))
 }
 
@@ -1992,8 +1995,13 @@ pub(crate) mod helpers {
         ensure: bool,
     ) -> Result<(), Error> {
         let log = &ctx.log;
+        // The v1 key is a plain `String`, so redact it before logging.
+        let mut redacted = rq.clone();
+        if let Some(key) = redacted.parameters.md5_auth_key.as_mut() {
+            *key = "<redacted>".to_string();
+        }
         bgp_log!(log, info, "add neighbor {}", rq.host.ip();
-            "params" => format!("{rq:#?}")
+            "params" => format!("{redacted:#?}")
         );
 
         let (event_tx, event_rx) = channel();
@@ -2006,7 +2014,12 @@ pub(crate) mod helpers {
             rq.parameters.allow_export.clone(),
         );
 
-        let info = SessionInfo::from(&rq.parameters);
+        let info = SessionInfo::try_from(&rq.parameters).map_err(|e| {
+            Error::InvalidRequest(format!(
+                "invalid MD5 authentication key: {e}"
+            ))
+        })?;
+        let md5_auth_key = info.md5_auth_key.clone();
 
         let start_session = if ensure {
             match get_router!(&ctx, rq.asn)?.ensure_session(
@@ -2051,7 +2064,7 @@ pub(crate) mod helpers {
                     resolution: rq.parameters.resolution,
                     remote_asn: rq.parameters.remote_asn,
                     min_ttl: rq.parameters.min_ttl,
-                    md5_auth_key: rq.parameters.md5_auth_key,
+                    md5_auth_key,
                     multi_exit_discriminator: rq
                         .parameters
                         .multi_exit_discriminator,

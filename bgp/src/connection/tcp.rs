@@ -26,6 +26,7 @@ use crate::{
     unnumbered::UnnumberedManager,
 };
 use mg_common::lock;
+use oxnet::Md5AuthString;
 use slog::{Logger, info};
 use slog_error_chain::InlineErrorChain;
 use std::{
@@ -251,7 +252,7 @@ impl BgpListener<BgpConnectionTcp> for BgpListenerTcp {
     fn apply_policy(
         conn: &BgpConnectionTcp,
         min_ttl: Option<u8>,
-        md5_key: Option<String>,
+        md5_key: Option<Md5AuthString>,
     ) -> Result<(), ConnectionPolicyError> {
         let tcp_stream = lock!(conn.conn);
 
@@ -263,15 +264,7 @@ impl BgpListener<BgpConnectionTcp> for BgpListenerTcp {
         if let Some(ref key) = md5_key {
             #[cfg(target_os = "linux")]
             {
-                let mut keyval = [0u8; MAX_MD5SIG_KEYLEN];
-                let len = key.len();
-                keyval[..len].copy_from_slice(key.as_bytes());
-                set_md5_sig(
-                    tcp_stream.as_raw_fd(),
-                    len as u16,
-                    keyval,
-                    conn.peer,
-                )?;
+                set_md5_sig(tcp_stream.as_raw_fd(), key, conn.peer)?;
             }
 
             #[cfg(target_os = "illumos")]
@@ -316,39 +309,33 @@ impl BgpConnector<BgpConnectionTcp> for BgpConnectorTcp {
         // Apply MD5 authentication before connecting (Linux)
         #[cfg(target_os = "linux")]
         if let Some(key) = &config.md5_auth_key {
-            let mut keyval = [0u8; MAX_MD5SIG_KEYLEN];
-            let len = key.len();
-            keyval[..len].copy_from_slice(key.as_bytes());
-            set_md5_sig(s.as_raw_fd(), len as u16, keyval, peer).inspect_err(
-                |e| {
-                    connection_log_lite!(log,
-                        warn,
-                        "failed to apply MD5 auth for {peer}";
-                        "direction" => ConnectionDirection::Outbound,
-                        "peer" => format!("{peer}"),
-                        "error" => InlineErrorChain::new(e)
-                    );
-                },
-            )?;
+            set_md5_sig(s.as_raw_fd(), key, peer).inspect_err(|e| {
+                connection_log_lite!(log,
+                    warn,
+                    "failed to apply MD5 auth for {peer}";
+                    "direction" => ConnectionDirection::Outbound,
+                    "peer" => format!("{peer}"),
+                    "error" => InlineErrorChain::new(e)
+                );
+            })?;
         }
 
         // Setup MD5 for Illumos (initialization + SA tracking data)
         #[cfg(target_os = "illumos")]
-        let md5_locals = if let Some(key) = &config.md5_auth_key {
-            Some(
-                setup_outbound_md5(s.as_raw_fd(), key, peer.ip(), peer, &log)
+        let md5_sas = match &config.md5_auth_key {
+            Some(key) => Some(
+                setup_outbound_md5(s.as_raw_fd(), key, peer, &log)
                     .inspect_err(|e| {
-                    connection_log_lite!(log,
-                        warn,
-                        "failed to apply MD5 auth for {peer}";
-                        "direction" => ConnectionDirection::Outbound,
-                        "peer" => format!("{peer}"),
-                        "error" => InlineErrorChain::new(e)
-                    );
-                })?,
-            )
-        } else {
-            None
+                        connection_log_lite!(log,
+                            warn,
+                            "failed to apply MD5 auth for {peer}";
+                            "direction" => ConnectionDirection::Outbound,
+                            "peer" => format!("{peer}"),
+                            "error" => InlineErrorChain::new(e)
+                        );
+                    })?,
+            ),
+            None => None,
         };
 
         let handle = std::thread::Builder::new()
@@ -465,19 +452,18 @@ impl BgpConnector<BgpConnectionTcp> for BgpConnectorTcp {
 
                 // Setup SA tracking and keepalive for Illumos MD5 (using pre-selected sources)
                 #[cfg(target_os = "illumos")]
-                if let Some((key, locals)) = md5_locals
-                    && let Err(e) =
-                        conn.set_md5_security_associations(&key, locals, peer)
-                    {
-                        connection_log_lite!(log,
-                            warn,
-                            "failed to start SA tracking for {peer}: {e}";
-                            "direction" => ConnectionDirection::Outbound,
-                            "peer" => format!("{peer}"),
-                            "error" => format!("{e}")
-                        );
-                        return;
-                    }
+                if let Some(sas) = md5_sas
+                    && let Err(e) = conn.track_md5_sas(sas)
+                {
+                    connection_log_lite!(log,
+                        warn,
+                        "failed to start SA tracking for {peer}: {e}";
+                        "direction" => ConnectionDirection::Outbound,
+                        "peer" => format!("{peer}"),
+                        "error" => format!("{e}")
+                    );
+                    return;
+                }
 
                 connection_log_lite!(log,
                     info,
@@ -1149,38 +1135,24 @@ impl BgpConnectionTcp {
     fn manage_md5_associations(
         &self,
         fd: i32,
-        key: &str,
+        key: &Md5AuthString,
         locals: Vec<SocketAddr>,
         peer: SocketAddr,
     ) -> Result<(), Md5Error> {
-        // First set up the socket using the standalone function
-        init_md5_associations(fd, key, locals.clone(), peer)?;
-        // Then start SA tracking and keepalive
-        self.set_md5_security_associations(key, locals, peer)?;
-        Ok(())
+        let sas = Md5Sas::new(key, &locals, peer);
+        sas.install()?;
+        set_md5_sockopt(fd).map_err(Md5Error::AuthenticationSetup)?;
+        self.track_md5_sas(sas)
     }
 
+    /// Start tracking `sas` and keep its SAs alive. If this connection already
+    /// tracks SAs, the new associations are merged into the existing set.
     #[cfg(target_os = "illumos")]
-    fn set_md5_security_associations(
-        &self,
-        key: &str,
-        locals: Vec<SocketAddr>,
-        peer: SocketAddr,
-    ) -> Result<(), Md5Error> {
+    fn track_md5_sas(&self, sas: Md5Sas) -> Result<(), Md5Error> {
         let mut guard = lock!(self.sas);
         match &mut *guard {
-            Some(sas) => {
-                for local in locals.into_iter() {
-                    sas.associations.insert((local, peer));
-                }
-            }
-            None => {
-                let mut sas = Md5Sas::new(key);
-                for local in locals.into_iter() {
-                    sas.associations.insert((local, peer));
-                }
-                *guard = Some(sas);
-            }
+            Some(existing) => existing.associations.extend(sas.associations),
+            None => *guard = Some(sas),
         }
         drop(guard);
         self.sa_keepalive()?;
@@ -1334,17 +1306,22 @@ impl Default for TcpMd5Sig {
     }
 }
 
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    Md5AuthString::MAX_LEN <= u16::MAX as usize,
+    "tcpm_keylen is a u16",
+);
+
 /// Apply TCP_MD5SIG socket option to a socket
 #[cfg(target_os = "linux")]
 fn set_md5_sig(
     fd: RawFd,
-    keylen: u16,
-    key: [u8; MAX_MD5SIG_KEYLEN],
+    key: &Md5AuthString,
     peer: SocketAddr,
 ) -> Result<(), Md5Error> {
     let mut sig = TcpMd5Sig {
-        tcpm_keylen: keylen,
-        tcpm_key: key,
+        tcpm_keylen: key.byte_len() as u16,
+        tcpm_key: key.to_padded_bytes(),
         ..Default::default()
     };
     let addr = socket2::SockAddr::from(peer);
@@ -1363,17 +1340,30 @@ fn set_md5_sig(
 /// Md5 security associations (PF_KEY tracking)
 #[cfg(target_os = "illumos")]
 pub struct Md5Sas {
-    key: String,
+    key: Md5AuthString,
     associations: HashSet<(SocketAddr, SocketAddr)>,
 }
 
 #[cfg(target_os = "illumos")]
 impl Md5Sas {
-    fn new(key: &str) -> Self {
+    fn new(
+        key: &Md5AuthString,
+        locals: &[SocketAddr],
+        peer: SocketAddr,
+    ) -> Self {
         Self {
-            key: key.to_owned(),
-            associations: HashSet::new(),
+            key: key.clone(),
+            associations: locals.iter().map(|local| (*local, peer)).collect(),
         }
+    }
+
+    /// Install every SA pair, failing on the first error. Used for initial
+    /// setup; the keepalive loop refreshes pairs individually instead.
+    fn install(&self) -> std::io::Result<()> {
+        for (local, peer) in &self.associations {
+            apply_md5_sa_pair(*local, *peer, &self.key)?;
+        }
+        Ok(())
     }
 }
 
@@ -1454,7 +1444,7 @@ fn sa_set(src: SocketAddr, dst: SocketAddr) -> [(SocketAddr, SocketAddr); 4] {
 fn apply_md5_sa_pair(
     local: SocketAddr,
     peer: SocketAddr,
-    key: &str,
+    key: &Md5AuthString,
 ) -> std::io::Result<()> {
     for (a, b) in sa_set(local, peer) {
         let exists =
@@ -1474,7 +1464,7 @@ fn apply_md5_sa_pair(
             libnet::pf_key::tcp_md5_key_add(
                 a.into(),
                 b.into(),
-                key,
+                key.as_str(),
                 PFKEY_DURATION,
             )
             .map_err(|e| {
@@ -1487,35 +1477,18 @@ fn apply_md5_sa_pair(
     Ok(())
 }
 
-/// Initialize MD5 associations for Illumos (initial setup only, no SA tracking)
-/// This is called before the BgpConnectionTcp object exists, so it only sets up
-/// the socket. SA tracking and keepalive are started later via instance methods.
-#[cfg(target_os = "illumos")]
-fn init_md5_associations(
-    fd: i32,
-    key: &str,
-    locals: Vec<SocketAddr>,
-    peer: SocketAddr,
-) -> Result<(), Md5Error> {
-    // Set MD5 security associations for Illumos
-    for local in locals.iter() {
-        apply_md5_sa_pair(*local, peer, key)?;
-    }
-    set_md5_sockopt(fd).map_err(Md5Error::AuthenticationSetup)
-}
-
-/// Setup MD5 for outbound Illumos connections: select source addresses and
-/// initialize SAs.
-/// Returns (key, locals) tuple for later keepalive tracking.
+/// Setup MD5 for outbound Illumos connections: select source addresses,
+/// install SAs, and enable TCP_MD5SIG on the socket.
+/// Returns the installed SAs; the connection tracks and keeps them alive once
+/// it exists.
 #[cfg(target_os = "illumos")]
 fn setup_outbound_md5(
     fd: i32,
-    key: &str,
-    peer_ip: IpAddr,
+    key: &Md5AuthString,
     peer: SocketAddr,
     logger: &Logger,
-) -> Result<(String, Vec<SocketAddr>), Md5Error> {
-    let sources = source_address_select(peer_ip).inspect_err(|e| {
+) -> Result<Md5Sas, Md5Error> {
+    let sources = source_address_select(peer.ip()).inspect_err(|e| {
         connection_log_lite!(logger,
             warn,
             "MD5 setup for {peer}";
@@ -1540,9 +1513,10 @@ fn setup_outbound_md5(
         .map(|x| SocketAddr::new(*x, crate::BGP_PORT.get()))
         .collect();
 
-    init_md5_associations(fd, key, local.clone(), peer)?;
-
-    Ok((key.to_string(), local))
+    let sas = Md5Sas::new(key, &local, peer);
+    sas.install()?;
+    set_md5_sockopt(fd).map_err(Md5Error::AuthenticationSetup)?;
+    Ok(sas)
 }
 
 #[cfg(any(target_os = "linux", target_os = "illumos"))]
