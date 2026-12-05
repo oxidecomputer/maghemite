@@ -201,8 +201,6 @@ async fn run() {
         }
     }
 
-    termination_handler();
-
     let router_stats = Arc::new(RouterStats::default());
     let peers: Vec<SmContext> = sms.iter().map(|x| x.ctx.clone()).collect();
 
@@ -359,23 +357,6 @@ fn start_state_machines(
     _log: &Logger,
 ) -> Vec<StateMachine> {
     Vec::new()
-}
-
-/// Install a Ctrl-C handler that exits the process. Dataplane state is left
-/// in place: a restarted ddmd converges it via the reconcilers, which heal
-/// drift rather than requiring a clean slate.
-///
-/// Note that neither the reconciler, nor this handler is capable of preventing
-/// route removal failures from becoming stale, and so we leave that for future
-/// design work.
-fn termination_handler() {
-    tokio::spawn(async move {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("error setting termination handler");
-        const SIGTERM_EXIT: i32 = 130;
-        std::process::exit(SIGTERM_EXIT);
-    });
 }
 
 pub(crate) fn init_logger() -> Logger {
