@@ -78,8 +78,7 @@ impl DendriteBackend {
     /// List the underlay routes dendrite currently has installed on our
     /// behalf.
     ///
-    /// Targets owned by other dpd clients are filtered out, so a prefix with
-    /// no ddmd-tagged targets does not appear in the result at all.
+    /// Targets owned by other dpd clients are filtered out.
     pub async fn list_underlay_routes(&self) -> Result<HashSet<Route>, Error> {
         let mut routes = HashSet::new();
         let mut page_token: Option<String> = None;
