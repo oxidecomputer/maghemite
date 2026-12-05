@@ -14,6 +14,7 @@ use dpd_client::{Client, ClientState};
 use slog::Logger;
 use slog::{error, info, o};
 use slog_error_chain::SlogInlineError;
+use std::collections::HashSet;
 use std::net::SocketAddrV6;
 
 const DDM_DPD_TAG: &str = "ddmd";
@@ -35,6 +36,11 @@ pub enum Error {
         port_name: String,
         #[source]
         err: ConversionError,
+    },
+    #[error("failed to list routes from dendrite")]
+    ListRoutes {
+        #[source]
+        err: ProgenitorError<dpd_client::types::Error>,
     },
     #[error("failed to add route to dendrite: {route:?}")]
     AddRoute {
@@ -67,6 +73,49 @@ impl DendriteBackend {
         // requests don't poison it, so it never needs to be rebuilt.
         let client = Client::new(&format!("http://{dpd_addr}"), client_state);
         Self { client, log }
+    }
+
+    /// List the underlay routes dendrite currently has installed on our
+    /// behalf.
+    ///
+    /// Targets owned by other dpd clients are filtered out, so a prefix with
+    /// no ddmd-tagged targets does not appear in the result at all.
+    pub async fn list_underlay_routes(&self) -> Result<HashSet<Route>, Error> {
+        let mut routes = HashSet::new();
+        let mut page_token: Option<String> = None;
+
+        loop {
+            let page = self
+                .client
+                .route_ipv6_list(None, page_token.as_deref())
+                .await
+                .map_err(|err| {
+                    let error = Error::ListRoutes { err };
+                    error!(self.log, "failed to list underlay routes"; &error);
+                    error
+                })?
+                .into_inner();
+
+            routes.extend(page.items.into_iter().flat_map(|entry| {
+                let dest = entry.cidr;
+                entry
+                    .targets
+                    .into_iter()
+                    .filter(|t| t.tag == DDM_DPD_TAG)
+                    .map(move |t| Route {
+                        dest,
+                        gw: t.tgt_ip,
+                        ifname: ifname_for_port_link(&t.port_id, &t.link_id),
+                    })
+            }));
+
+            page_token = page.next_page;
+            if page_token.is_none() {
+                break;
+            }
+        }
+
+        Ok(routes)
     }
 
     /// Add underlay routes to dendrite, returning any errors encountered.
@@ -256,6 +305,15 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
     }
 }
 
+/// Map a dendrite switch port and link back to the tfport interface name that
+/// fronts it, the inverse of [`port_id_for_ifname`].
+//
+// This must agree with `tfport_name` in dendrite's tfportd, which is what
+// actually names these devices.
+fn ifname_for_port_link(port_id: &PortId, link_id: &LinkId) -> InterfaceName {
+    InterfaceName::new(format!("tfport{port_id}_{}", link_id.0))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -263,6 +321,28 @@ mod test {
 
     fn ifname(s: &str) -> InterfaceName {
         InterfaceName::new(s)
+    }
+
+    #[test]
+    fn test_ifname_for_port_link() {
+        for name in ["tfportrear0_0", "tfportrear31_0", "tfportqsfp7_0"] {
+            let port_id = port_id_for_ifname(&ifname(name)).unwrap();
+            assert_eq!(
+                ifname_for_port_link(&port_id, &LinkId(0)),
+                ifname(name),
+                "{name}"
+            );
+        }
+
+        // Links other than 0 are reported as dendrite sees them, even though
+        // we only ever install routes on link 0 today.
+        assert_eq!(
+            ifname_for_port_link(
+                &port_id_for_ifname(&ifname("tfportqsfp1_0")).unwrap(),
+                &LinkId(2),
+            ),
+            ifname("tfportqsfp1_2"),
+        );
     }
 
     #[test]
