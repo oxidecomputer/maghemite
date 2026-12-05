@@ -42,18 +42,6 @@ pub enum Error {
         #[source]
         err: ProgenitorError<dpd_client::types::Error>,
     },
-    #[error("failed to add route to dendrite: {route:?}")]
-    AddRoute {
-        route: Route,
-        #[source]
-        err: ProgenitorError<dpd_client::types::Error>,
-    },
-    #[error("failed to remove route from dendrite: {route:?}")]
-    RemoveRoute {
-        route: Route,
-        #[source]
-        err: ProgenitorError<dpd_client::types::Error>,
-    },
 }
 
 /// The dendrite backend for ddm-lower
@@ -121,11 +109,7 @@ impl DendriteBackend {
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
-    pub async fn add_underlay_routes(
-        &self,
-        routes: Vec<Route>,
-    ) -> Result<(), Vec<Error>> {
-        let mut errors = vec![];
+    pub async fn add_underlay_routes(&self, routes: Vec<Route>) {
         for r in routes {
             let port_id = match port_id_for_ifname(&r.ifname) {
                 Ok(port_id) => port_id,
@@ -135,7 +119,6 @@ impl DendriteBackend {
                         "failed to parse ifname to add route";
                         &error
                     );
-                    errors.push(error);
                     continue;
                 }
             };
@@ -180,15 +163,8 @@ impl DendriteBackend {
                         r.gw,
                         err
                     );
-                    errors.push(Error::AddRoute { route: r, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 
@@ -201,11 +177,7 @@ impl DendriteBackend {
     // destination prefix with two different destination egress ports, we want
     // to be able to delete one but not the other. Looks like this would be an
     // update to the dpd api.
-    pub async fn remove_underlay_routes(
-        &self,
-        routes: Vec<Route>,
-    ) -> Result<(), Vec<Error>> {
-        let mut errors = vec![];
+    pub async fn remove_underlay_routes(&self, routes: Vec<Route>) {
         for r in routes {
             info!(
                 self.log,
@@ -243,15 +215,8 @@ impl DendriteBackend {
                         r.gw,
                         err
                     );
-                    errors.push(Error::RemoveRoute { route: r, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 }

@@ -14,7 +14,6 @@
 //! reconciler handles them; transits keep tunnel routes in the RIB for
 //! redistribution.
 
-use crate::db::DbData;
 use ddm_lower::{InterfaceName, Route};
 use derive_more::Display;
 use std::collections::HashSet;
@@ -38,8 +37,10 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// The db tracks imported routes per path, but the dataplane only knows
 /// (destination, nexthop) vectors. The conversion drops the path and the set
 /// collapses the duplicates.
-pub(crate) fn desired_underlay(data: &DbData) -> HashSet<Route> {
-    data.imported
+pub(crate) fn desired_underlay(
+    imported: &HashSet<crate::db::Route>,
+) -> HashSet<Route> {
+    imported
         .iter()
         .map(|r| Route {
             dest: r.destination,
@@ -60,6 +61,7 @@ enum ReconcilerTrigger {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::db::DbData;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -76,7 +78,7 @@ mod test {
             });
         }
 
-        let desired = desired_underlay(&data);
+        let desired = desired_underlay(&data.imported);
         let expected = HashSet::from([Route {
             dest: "fd00:1::/64".parse().unwrap(),
             gw: "fe80::1".parse().unwrap(),

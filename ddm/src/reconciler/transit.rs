@@ -51,7 +51,6 @@ impl TransitReconciler {
             let trigger = tokio::select! {
                 _ = ticker.tick() => {
                     ReconcilerTrigger::Timeout
-
                 }
                 changed = rx.changed() => {
                     if changed.is_err() {
@@ -66,7 +65,7 @@ impl TransitReconciler {
                     ReconcilerTrigger::WatchNotification
                 }
             };
-            let desired = desired_underlay(&rx.borrow_and_update());
+            let desired = desired_underlay(&rx.borrow_and_update().imported);
             self.reconcile(desired, trigger).await;
         }
     }
@@ -112,7 +111,7 @@ impl TransitReconciler {
         // to delete.
         //
         // We can ignore the return value as we log all errors in the backend.
-        let _ = self.backend.remove_underlay_routes(remove).await;
-        let _ = self.backend.add_underlay_routes(add).await;
+        self.backend.remove_underlay_routes(remove).await;
+        self.backend.add_underlay_routes(add).await;
     }
 }

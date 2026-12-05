@@ -26,39 +26,8 @@ pub enum Error {
     #[error("failed to get routes from illumos")]
     GetRoutes(#[source] libnet::Error),
 
-    #[error("failed to add route to illumos: {route:?}")]
-    AddRoute {
-        route: Route,
-        #[source]
-        err: libnet::route::Error,
-    },
-
-    #[error("failed to remove route from illumos: {route:?}")]
-    RemoveRoute {
-        route: Route,
-        #[source]
-        err: libnet::route::Error,
-    },
-
     #[error("failed to open OpteHdl")]
     OpteOpenHdl(#[source] opte_ioctl::Error),
-
-    #[error("failed to create VNI: value must fit in 24 bits: origin = {0:?}")]
-    VniTooLarge(TunnelOrigin),
-
-    #[error("failed to set tunnel routes for {req:?}")]
-    OpteSetV2B {
-        req: SetVirt2BoundaryReq,
-        #[source]
-        err: opte_ioctl::Error,
-    },
-
-    #[error("failed to clear tunnel routes for {req:?}")]
-    OpteClearV2B {
-        req: ClearVirt2BoundaryReq,
-        #[source]
-        err: opte_ioctl::Error,
-    },
 
     #[error("failed to get tunnel routes")]
     OpteDumpV2B(#[source] opte_ioctl::Error),
@@ -87,23 +56,22 @@ impl IllumosBackend {
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
-    pub fn add_underlay_routes(
-        &self,
-        mut routes: Vec<Route>,
-    ) -> Result<(), Vec<Error>> {
+    pub fn add_underlay_routes(&self, mut routes: Vec<Route>) {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let local_addrs = Self::read_local_ipv6_addrs().map_err(|e| {
-            error!(
-                self.log,
-                "failed to read local ipv6 addresses: {}",
-                InlineErrorChain::new(&e)
-            );
-            vec![e]
-        })?;
+        let local_addrs = match Self::read_local_ipv6_addrs() {
+            Ok(local_addrs) => local_addrs,
+            Err(e) => {
+                error!(
+                    self.log,
+                    "failed to read local ipv6 addresses: {}",
+                    InlineErrorChain::new(&e)
+                );
+                return;
+            }
+        };
         routes.retain(|r| !Self::route_is_local(r, &local_addrs));
 
-        let mut errors = vec![];
         for r in routes {
             info!(
                 self.log,
@@ -132,15 +100,8 @@ impl IllumosBackend {
                         r.gw,
                         err
                     );
-                    errors.push(Error::AddRoute { route: r, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 
@@ -148,12 +109,7 @@ impl IllumosBackend {
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
-    pub fn remove_underlay_routes(
-        &self,
-        routes: Vec<Route>,
-    ) -> Result<(), Vec<Error>> {
-        let mut errors = vec![];
-
+    pub fn remove_underlay_routes(&self, routes: Vec<Route>) {
         for r in routes {
             info!(
                 self.log,
@@ -198,15 +154,8 @@ impl IllumosBackend {
                         r.gw,
                         err
                     );
-                    errors.push(Error::RemoveRoute { route: r, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 
@@ -284,17 +233,17 @@ impl IllumosBackend {
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
-    pub fn add_tunnel_routes(
-        &self,
-        origins: &HashSet<TunnelOrigin>,
-    ) -> Result<(), Vec<Error>> {
+    pub fn add_tunnel_routes(&self, origins: &HashSet<TunnelOrigin>) {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let hdl = OpteHdl::open().map_err(|e| {
-            error!(self.log, "failed to open OpteHdl: {e}");
-            vec![Error::OpteOpenHdl(e)]
-        })?;
-        let (tunnel_routes, mut errors) = create_tunnel_routes(origins);
+        let hdl = match OpteHdl::open() {
+            Ok(hdl) => hdl,
+            Err(e) => {
+                error!(self.log, "failed to open OpteHdl: {e}");
+                return;
+            }
+        };
+        let tunnel_routes = create_tunnel_routes(&self.log, origins);
 
         for (vip, tep) in tunnel_routes {
             info!(
@@ -319,15 +268,8 @@ impl IllumosBackend {
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep,
                         "error" => InlineErrorChain::new(&err));
-                    errors.push(Error::OpteSetV2B { req, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 
@@ -335,17 +277,18 @@ impl IllumosBackend {
     ///
     /// We log any errors inside here, but we also return them so that they can
     /// be used by the reconciler for statistics and external reporting.
-    pub fn remove_tunnel_routes(
-        &self,
-        origins: &HashSet<TunnelOrigin>,
-    ) -> Result<(), Vec<Error>> {
+    pub fn remove_tunnel_routes(&self, origins: &HashSet<TunnelOrigin>) {
         // An error here prevents us from doing anything else at this time.
         // We'll try again on the next reconciliation.
-        let hdl = OpteHdl::open().map_err(|e| {
-            error!(self.log, "failed to open OpteHdl: {e}");
-            vec![Error::OpteOpenHdl(e)]
-        })?;
-        let (tunnel_routes, mut errors) = create_tunnel_routes(origins);
+
+        let hdl = match OpteHdl::open() {
+            Ok(hdl) => hdl,
+            Err(e) => {
+                error!(self.log, "failed to open OpteHdl: {e}");
+                return;
+            }
+        };
+        let tunnel_routes = create_tunnel_routes(&self.log, origins);
 
         for (vip, tep) in tunnel_routes {
             info!(
@@ -370,15 +313,8 @@ impl IllumosBackend {
                         "prefix" => %vip,
                         "tunnel_endpoints" => ?req.tep,
                         "error" => InlineErrorChain::new(&err));
-                    errors.push(Error::OpteClearV2B { req, err });
                 }
             }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
         }
     }
 
@@ -469,7 +405,7 @@ impl IllumosBackend {
         Ok(local_addrs)
     }
 
-    /// Return true if a route refers to a local address, false otherwise.
+    /// Return true if the route's nexthop is a local address, false otherwise.
     fn route_is_local(route: &Route, local_addrs: &BTreeSet<Ipv6Addr>) -> bool {
         local_addrs.contains(&route.gw)
             || local_addrs.contains(&route.dest.addr())
@@ -480,16 +416,13 @@ impl IllumosBackend {
 //
 // Returns valid tunnel routes along with any errors.
 fn create_tunnel_routes(
+    log: &Logger,
     origins: &HashSet<TunnelOrigin>,
-) -> (
-    impl Iterator<Item = (IpCidr, Vec<TunnelEndpoint>)>,
-    Vec<Error>,
-) {
-    let mut errors = vec![];
+) -> impl Iterator<Item = (IpCidr, Vec<TunnelEndpoint>)> {
     let mut prefix_map = BTreeMap::<IpNet, Vec<TunnelEndpoint>>::new();
     for o in origins {
         let Ok(vni) = Vni::new(o.vni) else {
-            errors.push(Error::VniTooLarge(*o));
+            error!(log, "vni too large: {}", o.vni);
             continue;
         };
         let tep = TunnelEndpoint {
@@ -516,7 +449,7 @@ fn create_tunnel_routes(
         };
         (vip, endpoints)
     });
-    (tunnel_routes, errors)
+    tunnel_routes
 }
 
 #[cfg(test)]
@@ -535,13 +468,13 @@ mod test {
 
     #[test]
     fn test_create_tunnel_routes_aggregates_endpoints() {
+        let log = util::test::logger();
         let origins = HashSet::from([
             origin("0.0.0.0/0", "fd00:a::1", 99),
             origin("0.0.0.0/0", "fd00:b::1", 99),
             origin("fd01::/64", "fd00:a::1", 100),
         ]);
-        let (routes, errors) = create_tunnel_routes(&origins);
-        assert!(errors.is_empty());
+        let routes = create_tunnel_routes(&log, &origins);
 
         let routes: BTreeMap<String, Vec<TunnelEndpoint>> = routes
             .map(|(cidr, teps)| (cidr.to_string(), teps))
@@ -556,16 +489,14 @@ mod test {
 
     #[test]
     fn test_create_tunnel_routes_vni_too_large() {
+        let log = util::test::logger();
         let bad = origin("fd01::/64", "fd00:a::1", 1 << 24);
         let good = origin("fd02::/64", "fd00:b::1", 99);
         let origins = HashSet::from([bad, good]);
 
-        // The oversized VNI is reported, and the remaining origins still
+        // The oversized VNI is skipped, and the remaining origins still
         // convert.
-        let (routes, errors) = create_tunnel_routes(&origins);
-        assert!(
-            matches!(errors.as_slice(), [Error::VniTooLarge(o)] if *o == bad)
-        );
+        let routes = create_tunnel_routes(&log, &origins);
         let routes: Vec<_> = routes.collect();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].0.to_string(), "fd02::/64");

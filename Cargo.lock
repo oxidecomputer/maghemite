@@ -1534,6 +1534,7 @@ dependencies = [
  "slog",
  "slog-error-chain",
  "thiserror 2.0.21",
+ "util",
 ]
 
 [[package]]

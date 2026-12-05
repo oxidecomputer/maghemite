@@ -33,7 +33,7 @@ struct Desired {
 impl Desired {
     fn new(data: &DbData) -> Self {
         Self {
-            underlay: desired_underlay(data),
+            underlay: desired_underlay(&data.imported),
             tunnel: effective_route_set(&data.imported_tunnel)
                 .iter()
                 .map(|r| r.origin)
@@ -147,19 +147,7 @@ impl ServerReconciler {
                     trigger,
                     InlineErrorChain::new(&err)
                 );
-
-                // If we can't retrieve routes, this ensures we'll try to
-                // add all routes, and won't try to delete any below.
-                //
-                // The next time through we'll hopefully succeed and be
-                // more precise.
-                //
-                // We could also choose to exit here and try again in the
-                // next pass, but it's possible that `get_owned_routes`
-                // fails, but the add succeeds, thus preventing us from
-                // having to wait for the next reconciliation to add new
-                // routes.
-                HashSet::new()
+                return;
             }
         };
 
@@ -179,13 +167,8 @@ impl ServerReconciler {
             underlay_remove.len(),
         );
 
-        // We log failures in the backend. No need to duplicate here,
-        // although we may want to collect stats in the future.
-        let _ = backend.remove_underlay_routes(underlay_remove);
-
-        // We log failures in the backend. No need to duplicate here,
-        // although we may want to collect stats in the future.
-        let _ = backend.add_underlay_routes(underlay_add);
+        backend.remove_underlay_routes(underlay_remove);
+        backend.add_underlay_routes(underlay_add);
     }
 
     fn reconcile_tunnel_routes(
@@ -220,12 +203,10 @@ impl ServerReconciler {
         // individually. We add before removing so that we never leave a
         // prefix without a TEP unnecessarily.
         if !tunnel_add.is_empty() {
-            // We already log errors in the backend
-            let _ = backend.add_tunnel_routes(&tunnel_add);
+            backend.add_tunnel_routes(&tunnel_add);
         }
         if !tunnel_remove.is_empty() {
-            // We already log errors in the backend
-            let _ = backend.remove_tunnel_routes(&tunnel_remove);
+            backend.remove_tunnel_routes(&tunnel_remove);
         }
     }
 }
