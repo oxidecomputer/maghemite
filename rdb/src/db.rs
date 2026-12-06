@@ -1726,12 +1726,12 @@ mod test {
         StaticRouteKey,
         db::{Db, MRIB_SOURCE_CHUNK, STATIC4_ROUTES, STATIC6_ROUTES},
         rib::{RibPrefix, RibPrefixFamily},
-        test::{TestDb, underlay_group, vni},
+        test::{TestDb, underlay_group},
         types::{
-            Asn, MulticastAddr, MulticastAddrV4, MulticastAddrV6,
-            MulticastRoute, MulticastRouteKey, MulticastSourceProtocol,
-            PrefixDbKey, UnderlayMulticastIpv6, UnicastAddrV4, UnicastAddrV6,
-            test_helpers::path_vecs_equal,
+            Asn, ExternalMulticastIp, ExternalMulticastIpv4,
+            ExternalMulticastIpv6, MulticastRoute, MulticastRouteKey,
+            MulticastSourceProtocol, PrefixDbKey, UnderlayMulticastIpv6,
+            UnicastAddrV4, UnicastAddrV6, test_helpers::path_vecs_equal,
         },
     };
     use client_common::eprintln_nopipe;
@@ -2074,7 +2074,7 @@ mod test {
             source: IpAddr,
             prefix: P,
             nexthop: IpAddr,
-            group: MulticastAddr,
+            group: ExternalMulticastIp,
         ) {
             let static_route = StaticRouteKey {
                 prefix: prefix.into(),
@@ -2084,7 +2084,7 @@ mod test {
             };
             db.add_static_routes(&[static_route]).unwrap();
 
-            let key = MulticastRouteKey::new(Some(source), group, vni())
+            let key = MulticastRouteKey::new(Some(source), group)
                 .expect("valid unicast source in the group's address family");
             let route = MulticastRoute::new(
                 key,
@@ -2126,7 +2126,7 @@ mod test {
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
             "192.0.2.0/24".parse::<Ipv4Net>().unwrap(),
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            MulticastAddr::new("225.1.1.1".parse().unwrap())
+            ExternalMulticastIp::new("225.1.1.1".parse().unwrap())
                 .expect("valid mcast"),
         );
 
@@ -2136,7 +2136,7 @@ mod test {
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 10)),
             "2001:db8::/32".parse::<Ipv6Net>().unwrap(),
             IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
-            MulticastAddr::new("ff0e::1".parse().unwrap())
+            ExternalMulticastIp::new("ff0e::1".parse().unwrap())
                 .expect("valid mcast"),
         );
     }
@@ -2149,9 +2149,9 @@ mod test {
 
         let source = UnicastAddrV4::new(Ipv4Addr::new(203, 0, 113, 9))
             .expect("valid unicast");
-        let group = MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, 9))
+        let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 9, 9, 9))
             .expect("valid mcast");
-        let key = MulticastRouteKey::source_specific_v4(source, group, vni());
+        let key = MulticastRouteKey::source_specific_v4(source, group);
         let route = MulticastRoute::new(
             key,
             underlay_group(),
@@ -2283,9 +2283,8 @@ mod test {
 
         let key = MulticastRouteKey::new(
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
-            MulticastAddr::new("225.1.1.2".parse().unwrap())
+            ExternalMulticastIp::new("225.1.1.2".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("valid unicast source in the group's address family");
 
@@ -2353,9 +2352,8 @@ mod test {
 
         let key = MulticastRouteKey::new(
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
-            MulticastAddr::new("225.1.1.2".parse().unwrap())
+            ExternalMulticastIp::new("225.1.1.2".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("valid unicast source in the group address family");
         let route = MulticastRoute::new(
@@ -2401,10 +2399,10 @@ mod test {
         let db =
             crate::test::get_test_db("mrib_asm_ssm", log).expect("create db");
 
-        let asm_group = MulticastAddr::new("225.5.5.5".parse().unwrap())
+        let asm_group = ExternalMulticastIp::new("225.5.5.5".parse().unwrap())
             .expect("valid mcast");
         let star_g_key =
-            MulticastRouteKey::any_source(asm_group, vni()).expect("ASM group");
+            MulticastRouteKey::any_source(asm_group).expect("ASM group");
         let star_g_route = MulticastRoute::new(
             star_g_key,
             underlay_group(),
@@ -2422,12 +2420,11 @@ mod test {
             "(*,G) should also be in mrib_in"
         );
 
-        let ssm_group = MulticastAddrV4::new(Ipv4Addr::new(232, 1, 1, 1))
+        let ssm_group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 1, 1, 1))
             .expect("valid mcast");
         let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 100))
             .expect("valid unicast");
-        let sg_key =
-            MulticastRouteKey::source_specific_v4(source, ssm_group, vni());
+        let sg_key = MulticastRouteKey::source_specific_v4(source, ssm_group);
         let sg_route = MulticastRoute::new(
             sg_key,
             underlay_group(),
@@ -2445,10 +2442,10 @@ mod test {
             "(S,G) should NOT be in mrib_loc without unicast route"
         );
 
-        let v6_group = MulticastAddr::new("ff0e::5555".parse().unwrap())
+        let v6_group = ExternalMulticastIp::new("ff0e::5555".parse().unwrap())
             .expect("valid mcast");
         let v6_star_g_key =
-            MulticastRouteKey::any_source(v6_group, vni()).expect("ASM group");
+            MulticastRouteKey::any_source(v6_group).expect("ASM group");
         let v6_star_g_route = MulticastRoute::new(
             v6_star_g_key,
             underlay_group(),
@@ -2462,7 +2459,7 @@ mod test {
             "IPv6 (*,G) should be selected immediately"
         );
 
-        let v6_ssm_group = MulticastAddrV6::new(Ipv6Addr::new(
+        let v6_ssm_group = ExternalMulticastIpv6::new(Ipv6Addr::new(
             0xff3e, 0, 0, 0, 0, 0, 0x8000, 0x1234,
         ))
         .expect("valid mcast");
@@ -2470,11 +2467,8 @@ mod test {
             0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x100,
         ))
         .expect("valid unicast");
-        let v6_sg_key = MulticastRouteKey::source_specific_v6(
-            v6_source,
-            v6_ssm_group,
-            vni(),
-        );
+        let v6_sg_key =
+            MulticastRouteKey::source_specific_v6(v6_source, v6_ssm_group);
         let v6_sg_route = MulticastRoute::new(
             v6_sg_key,
             underlay_group(),
@@ -2515,17 +2509,15 @@ mod test {
         db.add_static_routes(&[static_route]).unwrap();
 
         let star_g = MulticastRouteKey::any_source(
-            MulticastAddr::new("225.9.9.9".parse().unwrap())
+            ExternalMulticastIp::new("225.9.9.9".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("ASM group");
         let sg = MulticastRouteKey::source_specific_v4(
             UnicastAddrV4::new(Ipv4Addr::new(10, 9, 9, 9))
                 .expect("valid unicast"),
-            MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, 10))
+            ExternalMulticastIpv4::new(Ipv4Addr::new(232, 9, 9, 10))
                 .expect("valid mcast"),
-            vni(),
         );
         let keys = [star_g, sg];
         let routes = keys.map(|key| {
@@ -2577,14 +2569,14 @@ mod test {
         let db = crate::test::get_test_db("mrib_reval_batch", log)
             .expect("create db");
 
-        let group = MulticastAddrV4::new(Ipv4Addr::new(232, 8, 8, 8))
+        let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 8, 8, 8))
             .expect("valid mcast");
         let keys: Vec<MulticastRouteKey> = [1u8, 2]
             .into_iter()
             .map(|host| {
                 let source = UnicastAddrV4::new(Ipv4Addr::new(10, 8, 8, host))
                     .expect("valid unicast");
-                MulticastRouteKey::source_specific_v4(source, group, vni())
+                MulticastRouteKey::source_specific_v4(source, group)
             })
             .collect();
         let routes: Vec<MulticastRoute> = keys
@@ -2646,9 +2638,9 @@ mod test {
         let keys: Vec<MulticastRouteKey> = (1..=count)
             .map(|octet| {
                 let group =
-                    MulticastAddrV4::new(Ipv4Addr::new(232, 9, 0, octet))
+                    ExternalMulticastIpv4::new(Ipv4Addr::new(232, 9, 0, octet))
                         .expect("valid mcast");
-                MulticastRouteKey::source_specific_v4(source, group, vni())
+                MulticastRouteKey::source_specific_v4(source, group)
             })
             .collect();
         let routes: Vec<MulticastRoute> = keys
@@ -2706,17 +2698,16 @@ mod test {
         db.watch_mrib("test".to_string(), tx);
 
         let any_source = MulticastRouteKey::any_source(
-            MulticastAddr::new("225.9.9.9".parse().unwrap())
+            ExternalMulticastIp::new("225.9.9.9".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("ASM group");
         let source_specific = [(1u8, 1u8), (1, 2), (2, 3)].map(|(host, g)| {
             let source = UnicastAddrV4::new(Ipv4Addr::new(10, 9, 0, host))
                 .expect("valid unicast");
-            let group = MulticastAddrV4::new(Ipv4Addr::new(232, 9, 9, g))
+            let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 9, 9, g))
                 .expect("valid mcast");
-            MulticastRouteKey::source_specific_v4(source, group, vni())
+            MulticastRouteKey::source_specific_v4(source, group)
         });
         let keys: Vec<MulticastRouteKey> =
             std::iter::once(any_source).chain(source_specific).collect();

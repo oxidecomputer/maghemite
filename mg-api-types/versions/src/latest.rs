@@ -181,12 +181,13 @@ pub mod rdb {
 
 pub mod mrib {
     pub use crate::v15::mrib::EmbeddedIpv4;
+    pub use crate::v15::mrib::ExternalMulticastIp;
+    pub use crate::v15::mrib::ExternalMulticastIpError;
+    pub use crate::v15::mrib::ExternalMulticastIpFamily;
+    pub use crate::v15::mrib::ExternalMulticastIpv4;
+    pub use crate::v15::mrib::ExternalMulticastIpv6;
     pub use crate::v15::mrib::InvalidEmbeddedRp;
     pub use crate::v15::mrib::InvalidMulticastSource;
-    pub use crate::v15::mrib::MulticastAddr;
-    pub use crate::v15::mrib::MulticastAddrV4;
-    pub use crate::v15::mrib::MulticastAddrV6;
-    pub use crate::v15::mrib::MulticastGroupError;
     pub use crate::v15::mrib::MulticastRoute;
     pub use crate::v15::mrib::MulticastRouteError;
     pub use crate::v15::mrib::MulticastRouteKey;
@@ -198,8 +199,6 @@ pub mod mrib {
     pub use crate::v15::mrib::UnderlayMulticastIpv6;
     pub use crate::v15::mrib::UnicastAddrV4;
     pub use crate::v15::mrib::UnicastAddrV6;
-    pub use crate::v15::mrib::Vni;
-    pub use crate::v15::mrib::VniError;
 }
 
 pub mod ndp {
