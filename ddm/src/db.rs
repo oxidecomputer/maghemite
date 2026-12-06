@@ -290,7 +290,7 @@ pub fn effective_route_set(
 ) -> HashSet<TunnelRoute> {
     let mut sets = HashMap::<IpNet, EffectiveTunnelRouteSet>::new();
     for x in full.iter() {
-        // The underlying systms clear host bits, so clear them here to make sure
+        // The underlying systems clear host bits, so clear them here to make sure
         // our basis of comparison is the same.
         let key = x.origin.overlay_prefix.clear_host();
         match sets.get_mut(&key) {

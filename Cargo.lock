@@ -5348,7 +5348,7 @@ dependencies = [
 [[package]]
 name = "oxnet"
 version = "0.1.8"
-source = "git+https://github.com/oxidecomputer/oxnet?branch=ry%2Fprefix-host-bits-clear#2e0bb0b5297b18ebef6d049d439a8a178468c7d9"
+source = "git+https://github.com/oxidecomputer/oxnet?rev=f149de9f841263553ac7e7851821eae16746810a#f149de9f841263553ac7e7851821eae16746810a"
 dependencies = [
  "ipnetwork",
  "schemars 0.8.22",

@@ -165,6 +165,6 @@ rev = "7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
 git = "https://github.com/oxidecomputer/dendrite"
 rev = "247502812015b409d33240b836d5bf242817453d"
 
-# TODO(ry) remove when oxnet#110 lands
+# XXX remove when oxnet#110 lands in a release
 [patch.crates-io]
-oxnet = { git = "https://github.com/oxidecomputer/oxnet", branch = "ry/prefix-host-bits-clear" }
+oxnet = { git = "https://github.com/oxidecomputer/oxnet", rev = "f149de9f841263553ac7e7851821eae16746810a" }
