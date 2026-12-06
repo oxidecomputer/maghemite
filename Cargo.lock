@@ -5347,9 +5347,8 @@ dependencies = [
 
 [[package]]
 name = "oxnet"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c18d1166306acc00465fd792bab330933eb7587753ff2f15ca3aa0427163dd4"
+version = "0.1.8"
+source = "git+https://github.com/oxidecomputer/oxnet?branch=ry%2Fprefix-host-bits-clear#2e0bb0b5297b18ebef6d049d439a8a178468c7d9"
 dependencies = [
  "ipnetwork",
  "schemars 0.8.22",
