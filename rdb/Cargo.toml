@@ -14,6 +14,7 @@ thiserror.workspace = true
 slog.workspace = true
 mg-common.workspace = true
 itertools.workspace = true
+iddqd.workspace = true
 chrono.workspace = true
 clap = { workspace = true, optional = true }
 oxnet.workspace = true
@@ -23,6 +24,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile = "3"
 
 [features]
 clap = ["dep:clap"]

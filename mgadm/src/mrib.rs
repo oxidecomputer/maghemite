@@ -17,7 +17,7 @@ use clap::{Args, Subcommand};
 use client_common::println_nopipe;
 use mg_admin_client::Client;
 use mg_api_types::mrib::{
-    MulticastAddr, MulticastRoute, RouteOriginFilter, Vni,
+    ExternalMulticastIp, MulticastRoute, RouteOriginFilter,
 };
 use mg_api_types::rdb::rib::AddressFamily;
 
@@ -59,10 +59,6 @@ pub enum StatusCmd {
         #[arg(short, long, conflicts_with = "address_family")]
         source: Option<IpAddr>,
 
-        /// VNI to filter by (if omitted, matches every VNI).
-        #[arg(short, long)]
-        vni: Option<Vni>,
-
         /// Filter by route origin ("static" or "dynamic").
         #[arg(long, value_parser = parse_route_origin)]
         origin: Option<RouteOriginFilter>,
@@ -83,10 +79,6 @@ pub enum StatusCmd {
         #[arg(short, long, conflicts_with = "address_family")]
         source: Option<IpAddr>,
 
-        /// VNI to filter by (if omitted, matches every VNI).
-        #[arg(short, long)]
-        vni: Option<Vni>,
-
         /// Filter by route origin ("static" or "dynamic").
         #[arg(long, value_parser = parse_route_origin)]
         origin: Option<RouteOriginFilter>,
@@ -95,26 +87,24 @@ pub enum StatusCmd {
 
 pub async fn commands(command: Commands, c: Client) -> Result<()> {
     let Commands::Status(status_cmd) = command;
-    let (selected, address_family, group, source, vni, origin) =
+    let (selected, address_family, group, source, origin) =
         match status_cmd.command {
             StatusCmd::Imported {
                 address_family,
                 group,
                 source,
-                vni,
                 origin,
-            } => (false, address_family, group, source, vni, origin),
+            } => (false, address_family, group, source, origin),
             StatusCmd::Selected {
                 address_family,
                 group,
                 source,
-                vni,
                 origin,
-            } => (true, address_family, group, source, vni, origin),
+            } => (true, address_family, group, source, origin),
         };
 
     let group = group
-        .map(MulticastAddr::try_from)
+        .map(ExternalMulticastIp::try_from)
         .transpose()
         .context("invalid multicast group")?;
 
@@ -124,7 +114,6 @@ pub async fn commands(command: Commands, c: Client) -> Result<()> {
             group.as_ref(),
             origin.as_ref(),
             source.as_ref(),
-            vni.as_ref(),
         )
         .await
     } else {
@@ -133,7 +122,6 @@ pub async fn commands(command: Commands, c: Client) -> Result<()> {
             group.as_ref(),
             origin.as_ref(),
             source.as_ref(),
-            vni.as_ref(),
         )
         .await
     };
@@ -141,7 +129,6 @@ pub async fn commands(command: Commands, c: Client) -> Result<()> {
 
     let filtered = group.is_some()
         || source.is_some()
-        || vni.is_some()
         || address_family.is_some()
         || origin.is_some();
     if routes.is_empty() && filtered {
@@ -164,9 +151,8 @@ fn print_routes(routes: &[MulticastRoute]) {
             .map_or_else(|| "*".to_string(), |s| s.to_string());
 
         println_nopipe!(
-            "({source},{}) vni={} underlay={} source={:?}",
+            "({source},{}) underlay={} source={:?}",
             route.key.group(),
-            route.key.vni(),
             route.underlay_group,
             route.source,
         );
@@ -199,15 +185,12 @@ mod tests {
 
         let Commands::Status(cmd) = cli.command;
         match cmd.command {
-            StatusCmd::Imported {
-                group, source, vni, ..
-            } => {
+            StatusCmd::Imported { group, source, .. } => {
                 assert_eq!(
                     group,
                     Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3)))
                 );
                 assert_eq!(source, None);
-                assert_eq!(vni, None);
             }
             _ => panic!("expected Imported"),
         }
@@ -223,16 +206,12 @@ mod tests {
             "225.1.2.3",
             "-s",
             "10.0.0.1",
-            "-v",
-            "100",
         ])
         .unwrap();
 
         let Commands::Status(cmd) = cli.command;
         match cmd.command {
-            StatusCmd::Imported {
-                group, source, vni, ..
-            } => {
+            StatusCmd::Imported { group, source, .. } => {
                 assert_eq!(
                     group,
                     Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3)))
@@ -241,7 +220,6 @@ mod tests {
                     source,
                     Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
                 );
-                assert_eq!(vni, Some(Vni::new(100).unwrap()));
             }
             _ => panic!("expected Imported"),
         }
@@ -257,16 +235,12 @@ mod tests {
             "ff0e::1",
             "--source",
             "2001:db8::1",
-            "--vni",
-            "42",
         ])
         .unwrap();
 
         let Commands::Status(cmd) = cli.command;
         match cmd.command {
-            StatusCmd::Selected {
-                group, source, vni, ..
-            } => {
+            StatusCmd::Selected { group, source, .. } => {
                 assert_eq!(
                     group,
                     Some(IpAddr::V6(Ipv6Addr::new(
@@ -279,7 +253,6 @@ mod tests {
                         0x2001, 0xdb8, 0, 0, 0, 0, 0, 1
                     )))
                 );
-                assert_eq!(vni, Some(Vni::new(42).unwrap()));
             }
             _ => panic!("expected Selected"),
         }
@@ -355,16 +328,13 @@ mod tests {
             for args in [
                 &["-g", "239.1.1.1", "ipv4"][..],
                 &["-s", "10.0.0.1", "ipv4"],
-                &["-v", "16777216"],
-                &["-v", "not-a-vni"],
             ] {
                 assert!(!parses(table, args), "{table} {args:?} should fail");
             }
             for args in [
                 &["-g", "239.1.1.1", "--origin", "dynamic"][..],
                 &["-s", "10.0.0.1"],
-                &["-v", "100"],
-                &["-v", "100", "--origin", "static", "ipv6"],
+                &["--origin", "static", "ipv6"],
             ] {
                 assert!(parses(table, args), "{table} {args:?} should parse");
             }

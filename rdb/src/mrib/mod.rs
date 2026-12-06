@@ -11,34 +11,35 @@
 //!
 //! ## Selection
 //!
-//! `(*,G)` goes directly into `mrib_loc` because there's no source to resolve.
+//! [`Mrib::add_routes`] inserts `(*,G)` routes into `mrib_loc` without a
+//! source lookup.
 //! The multicast lower half advertises the selected group via DDM for underlay
 //! replication.
 //!
 //! `(S,G)` routes use the longest prefix in the unicast loc-rib that covers
-//! S and has a nonempty path set (default included). A shutdown-only match
-//! still counts because unicast [bestpath] continues to select those paths.
+//! S (default included). A shutdown-only match still counts because unicast
+//! [bestpath] continues to select those paths.
 //!
 //! [bestpath]: crate::bestpath::bestpaths
 //!
 //! ```text
-//! mrib_in: configured (G,VNI) and (S,G,VNI) routes
+//! mrib_in: configured (*,G) and (S,G) routes
 //!   |
 //!   +-- (*,G) --> mrib_in -> mrib_loc
 //!   |
 //!   +-- (S,G) --> group keys by source S
 //!   |               for each chunk of up to 64 keys:
 //!   |                 hold the IP family's loc-rib lock
-//!   |                 covering prefix for S with a nonempty path set?
+//!   |                 covering prefix for S in the loc-rib?
 //!   |                   yes: mrib_in -> mrib_loc
 //!   |                   no:  mrib_loc -= keys
 //!   |
 //!   +-- then: notify modified keys as one batch, if any
 //! ```
 //!
-//! Unicast supplies source reachability. G and VNI identify the multicast
-//! entries that receive that selection decision. No RPF neighbor or incoming
-//! interface is derived.
+//! The MRIB selects or withdraws `(S,G)` routes indexed by `S` according to
+//! the source's unicast reachability. Group `G` distinguishes among keys
+//! sharing a source. No RPF neighbor or incoming interface is derived.
 //!
 //! ## Updates and Notifications
 //!
@@ -62,8 +63,12 @@
 //! 3. `Mrib::state` (`mrib_in`, `mrib_loc`, and the source index)
 //! 4. `Mrib::watchers`, taken after `Mrib::state` is released
 //!
-//! Unicast paths release every RIB lock before notifying `Db::watchers` or
-//! revalidating the MRIB.
+//! The `unicast` module keeps the RIB guards private. Unicast paths release
+//! these guards before notifying `Db::watchers` or revalidating the MRIB.
+//! For lock preconditions on method calls, see
+//! [Static Lock Capabilities for Deadlock Freedom, §4.4][lock-capabilities].
+//!
+//! [lock-capabilities]: https://homes.cs.washington.edu/~mernst/pubs/lock-capabilities-tr111001.pdf#page=10
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -72,6 +77,7 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use mg_api_types::rdb::rib::AddressFamily;
 use mg_common::{lock, read_lock, write_lock};
 use oxnet::IpNet;
@@ -99,12 +105,9 @@ pub trait MribTableExt {
 }
 
 impl MribTableExt for MribTable {
-    fn filter_by_origin(self, origin: Option<RouteOriginFilter>) -> Self {
-        let Some(origin) = origin else {
-            return self;
-        };
-        self.into_iter()
-            .filter(|(_, route)| match (origin, route.source) {
+    fn filter_by_origin(mut self, origin: Option<RouteOriginFilter>) -> Self {
+        if let Some(origin) = origin {
+            self.retain(|_, route| match (origin, route.source) {
                 (
                     RouteOriginFilter::Static,
                     MulticastSourceProtocol::Static,
@@ -113,8 +116,9 @@ impl MribTableExt for MribTable {
                     RouteOriginFilter::Dynamic,
                     MulticastSourceProtocol::Static,
                 ) => false,
-            })
-            .collect()
+            });
+        }
+        self
     }
 }
 
@@ -127,15 +131,15 @@ impl MribTableExt for MribTable {
 ///
 /// - `mrib_in`: All configured multicast routes (currently static only).
 /// - `mrib_loc`: Routes that passed selection.
-///   - A `(*,G)` wildcard route passes selection directly.
+///   - A `(*,G)` route is selected when it is added.
 ///   - An `(S,G)` route is selected when the unicast loc-rib has a prefix
-///     that covers source S and has a nonempty path set. The lookup stops at
-///     the longest prefix like this (default included), even if all its paths
-///     are marked for shutdown.
+///     that covers source S. The lookup stops at the longest prefix like
+///     this (default included), even if all its paths are marked for
+///     shutdown.
 ///
 ///     This is a next-hop reachability rule in the vein of
-///     [RFC 4271 §9.1.2.1][RFC 4271], and not an RPF check. We do not currently
-///     track which neighbor or interface resolved source S.
+///     [RFC 4271 §9.1.2.1][RFC 4271], and not an RPF check. We do not
+///     currently track which neighbor or interface resolved source S.
 ///
 /// Today, both tables hold one route per [`MulticastRouteKey`].
 ///
@@ -157,7 +161,7 @@ pub(crate) struct Mrib {
     /// Each registration has its own inner `Arc`. Cleanup in
     /// [`Self::notify`] uses that identity to keep a newer registration
     /// under the same tag.
-    watchers: Arc<RwLock<Vec<Arc<MribWatcher>>>>,
+    watchers: Arc<RwLock<IdOrdMap<WatcherHandle>>>,
 
     log: Logger,
 }
@@ -183,8 +187,21 @@ struct MribWatcher {
     ///
     /// A later registration with the same tag replaces this one.
     tag: String,
-    /// Channel that receives MRIB change notifications.
+    /// Sends MRIB change notifications to the watcher.
     sender: Sender<MribChangeNotification>,
+}
+
+/// A registered watcher, keyed by its tag in [`Mrib::watchers`].
+struct WatcherHandle(Arc<MribWatcher>);
+
+impl IdOrdItem for WatcherHandle {
+    type Key<'a> = &'a str;
+
+    fn key(&self) -> Self::Key<'_> {
+        &self.0.tag
+    }
+
+    id_upcast!();
 }
 
 /// Remove `key` from the source index.
@@ -254,8 +271,8 @@ impl Mrib {
     pub(crate) fn new(log: Logger) -> Self {
         Self {
             state: Arc::new(Mutex::new(MribState::default())),
-            watchers: Arc::new(RwLock::new(Vec::new())),
-            log,
+            watchers: Arc::new(RwLock::new(IdOrdMap::new())),
+            log: log.new(slog::o!("unit" => UNIT_MRIB)),
         }
     }
 
@@ -269,9 +286,9 @@ impl Mrib {
         tag: String,
         sender: Sender<MribChangeNotification>,
     ) {
-        let mut watchers = write_lock!(self.watchers);
-        watchers.retain(|w| w.tag != tag);
-        watchers.push(Arc::new(MribWatcher { tag, sender }));
+        write_lock!(self.watchers).insert_overwrite(WatcherHandle(Arc::new(
+            MribWatcher { tag, sender },
+        )));
     }
 
     /// Notify all watchers of MRIB changes.
@@ -279,8 +296,8 @@ impl Mrib {
     /// [`Self::add_routes`], [`Self::remove_routes`], and
     /// [`Self::set_source_reachable`] do not trigger notifications.
     ///
-    /// [`crate::Db`] collects the keys a logical operation modifies
-    /// and calls this once with the entire set.
+    /// [`crate::Db`] calls this once per operation, with all keys that the
+    /// operation modified.
     ///
     /// Sends happen under the read lock. A watcher whose channel has closed
     /// is logged and then removed under the write lock, matched by its `Arc`
@@ -288,7 +305,7 @@ impl Mrib {
     /// between the send and the removal holds a new `Arc` and is kept.
     pub(crate) fn notify(&self, n: MribChangeNotification) {
         let mut closed = Vec::new();
-        for watcher in read_lock!(self.watchers).iter() {
+        for WatcherHandle(watcher) in read_lock!(self.watchers).iter() {
             if let Err(e) = watcher.sender.send(n.clone()) {
                 rdb_log!(
                     self,
@@ -296,7 +313,6 @@ impl Mrib {
                     "failed to send MRIB change notification to watcher \
                      {}: {e}",
                     watcher.tag;
-                    "unit" => UNIT_MRIB,
                     "message" => "mrib_change_notification",
                     "message_contents" => format!("{n}"),
                     "error" => format!("{e}")
@@ -305,8 +321,15 @@ impl Mrib {
             }
         }
         if !closed.is_empty() {
-            write_lock!(self.watchers)
-                .retain(|w| !closed.iter().any(|c| Arc::ptr_eq(c, w)));
+            let mut watchers = write_lock!(self.watchers);
+            for closed in &closed {
+                if watchers
+                    .get(closed.tag.as_str())
+                    .is_some_and(|current| Arc::ptr_eq(&current.0, closed))
+                {
+                    watchers.remove(closed.tag.as_str());
+                }
+            }
         }
     }
 
@@ -403,9 +426,8 @@ impl Mrib {
     /// the upsert replaces the existing entry with the new route. If `routes`
     /// has a key more than once, the last entry wins.
     ///
-    /// With no source to resolve, `(*,G)` routes are also selected (directly) into
-    /// `mrib_loc` under the same lock. The caller (`Db`) is responsible for
-    /// selecting `(S,G)` routes.
+    /// The same lock also covers `mrib_loc` updates for `(*,G)` routes.
+    /// The caller (`Db`) selects `(S,G)` routes.
     ///
     /// Returns the keys whose `mrib_in` or `mrib_loc` entry was modified.
     pub(crate) fn add_routes(
@@ -492,7 +514,7 @@ impl Mrib {
             .filter_map(|(key, route)| {
                 let group_id = route.group_id?;
                 let group = StaticMulticastGroupKey {
-                    key: key.group_key(),
+                    group: key.group(),
                     group_id,
                 };
                 groups.contains(&group).then_some(*key)
@@ -555,9 +577,9 @@ mod tests {
     use mg_common::log::*;
 
     use super::*;
-    use crate::test::{underlay_group, vni};
+    use crate::test::underlay_group;
     use crate::types::{
-        MulticastAddr, MulticastAddrV4, MulticastAddrV6,
+        ExternalMulticastIp, ExternalMulticastIpv4, ExternalMulticastIpv6,
         MulticastSourceProtocol, UnicastAddrV4, UnicastAddrV6,
     };
 
@@ -569,10 +591,9 @@ mod tests {
         let (tx, rx) = channel();
         mrib.watch("test-watcher".to_string(), tx);
 
-        let group = MulticastAddr::new("225.3.3.3".parse().unwrap())
+        let group = ExternalMulticastIp::new("225.3.3.3".parse().unwrap())
             .expect("valid mcast");
-        let key =
-            MulticastRouteKey::any_source(group, vni()).expect("ASM group");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
         let route = MulticastRoute::new(
             key,
             underlay_group(),
@@ -603,10 +624,9 @@ mod tests {
         mrib.watch("same-tag".to_string(), live_tx);
         assert_eq!(read_lock!(mrib.watchers).len(), 1);
 
-        let group = MulticastAddr::new("225.6.6.6".parse().unwrap())
+        let group = ExternalMulticastIp::new("225.6.6.6".parse().unwrap())
             .expect("valid mcast");
-        let key =
-            MulticastRouteKey::any_source(group, vni()).expect("ASM group");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
 
         mrib.notify(MribChangeNotification::from(key));
         assert_eq!(read_lock!(mrib.watchers).len(), 1);
@@ -629,17 +649,16 @@ mod tests {
         mrib.watch("live".to_string(), live_tx);
         assert_eq!(read_lock!(mrib.watchers).len(), 2);
 
-        let group = MulticastAddr::new("225.7.7.7".parse().unwrap())
+        let group = ExternalMulticastIp::new("225.7.7.7".parse().unwrap())
             .expect("valid mcast");
-        let key =
-            MulticastRouteKey::any_source(group, vni()).expect("ASM group");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
 
         mrib.notify(MribChangeNotification::from(key));
         assert!(live_rx.try_recv().unwrap().changed.contains(&key));
 
         let watchers = read_lock!(mrib.watchers);
         assert_eq!(watchers.len(), 1);
-        assert_eq!(watchers[0].tag, "live");
+        assert!(watchers.get("live").is_some());
     }
 
     #[test]
@@ -647,10 +666,9 @@ mod tests {
         let log = init_file_logger("mrib_in_loc_test.log");
         let mrib = Mrib::new(log);
 
-        let group = MulticastAddr::new("225.4.4.4".parse().unwrap())
+        let group = ExternalMulticastIp::new("225.4.4.4".parse().unwrap())
             .expect("valid mcast");
-        let key =
-            MulticastRouteKey::any_source(group, vni()).expect("ASM group");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
         let route = MulticastRoute::new(
             key,
             underlay_group(),
@@ -661,10 +679,9 @@ mod tests {
 
         let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 1))
             .expect("valid unicast");
-        let group_v4 = MulticastAddrV4::new(Ipv4Addr::new(225, 4, 4, 4))
+        let group_v4 = ExternalMulticastIpv4::new(Ipv4Addr::new(225, 4, 4, 4))
             .expect("valid mcast");
-        let key_sg =
-            MulticastRouteKey::source_specific_v4(source, group_v4, vni());
+        let key_sg = MulticastRouteKey::source_specific_v4(source, group_v4);
         mrib.add_routes([MulticastRoute::new(
             key_sg,
             underlay_group(),
@@ -699,10 +716,11 @@ mod tests {
             [(shared, 1u8), (shared, 2), (other, 3)]
                 .into_iter()
                 .map(|(source, octet)| {
-                    let group =
-                        MulticastAddrV4::new(Ipv4Addr::new(232, 1, 1, octet))
-                            .expect("valid mcast");
-                    MulticastRouteKey::source_specific_v4(source, group, vni())
+                    let group = ExternalMulticastIpv4::new(Ipv4Addr::new(
+                        232, 1, 1, octet,
+                    ))
+                    .expect("valid mcast");
+                    MulticastRouteKey::source_specific_v4(source, group)
                 })
                 .collect();
         for key in &keys {
@@ -713,9 +731,8 @@ mod tests {
             )]);
         }
         let any_source = MulticastRouteKey::any_source(
-            MulticastAddr::new("225.1.1.1".parse().unwrap())
+            ExternalMulticastIp::new("225.1.1.1".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("ASM group");
         mrib.add_routes([MulticastRoute::new(
@@ -753,12 +770,11 @@ mod tests {
         let v6_source =
             UnicastAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
                 .expect("valid unicast");
-        let v6_group = MulticastAddrV6::new(Ipv6Addr::new(
+        let v6_group = ExternalMulticastIpv6::new(Ipv6Addr::new(
             0xff3e, 0, 0, 0, 0, 0, 0x8000, 1,
         ))
         .expect("valid mcast");
-        let v6_key =
-            MulticastRouteKey::source_specific_v6(v6_source, v6_group, vni());
+        let v6_key = MulticastRouteKey::source_specific_v6(v6_source, v6_group);
         mrib.add_routes([MulticastRoute::new(
             v6_key,
             underlay_group(),
@@ -790,9 +806,9 @@ mod tests {
 
         let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 7))
             .expect("valid unicast");
-        let group = MulticastAddrV4::new(Ipv4Addr::new(232, 7, 7, 7))
+        let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 7, 7, 7))
             .expect("valid mcast");
-        let key = MulticastRouteKey::source_specific_v4(source, group, vni());
+        let key = MulticastRouteKey::source_specific_v4(source, group);
         let route = MulticastRoute::new(
             key,
             underlay_group(),
@@ -824,10 +840,9 @@ mod tests {
         let mrib = Mrib::new(log);
 
         // IPv6 any-source multicast route (*,G)
-        let group = MulticastAddr::new("ff0e::1".parse().unwrap())
+        let group = ExternalMulticastIp::new("ff0e::1".parse().unwrap())
             .expect("valid mcast");
-        let key =
-            MulticastRouteKey::any_source(group, vni()).expect("ASM group");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
         let route = MulticastRoute::new(
             key,
             underlay_group(),
@@ -841,11 +856,11 @@ mod tests {
         let source =
             UnicastAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
                 .expect("valid unicast");
-        let group_v6 =
-            MulticastAddrV6::new(Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 0, 1))
-                .expect("valid mcast");
-        let key_sg =
-            MulticastRouteKey::source_specific_v6(source, group_v6, vni());
+        let group_v6 = ExternalMulticastIpv6::new(Ipv6Addr::new(
+            0xff0e, 0, 0, 0, 0, 0, 0, 1,
+        ))
+        .expect("valid mcast");
+        let key_sg = MulticastRouteKey::source_specific_v6(source, group_v6);
         let route_sg = MulticastRoute::new(
             key_sg,
             underlay_group(),
@@ -862,9 +877,8 @@ mod tests {
         assert_eq!(mrib.loc_mrib(None).len(), 1);
 
         let v4_key = MulticastRouteKey::any_source(
-            MulticastAddr::new("225.1.1.1".parse().unwrap())
+            ExternalMulticastIp::new("225.1.1.1".parse().unwrap())
                 .expect("valid mcast"),
-            vni(),
         )
         .expect("ASM group");
         mrib.add_routes([MulticastRoute::new(

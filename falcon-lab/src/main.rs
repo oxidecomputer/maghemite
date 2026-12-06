@@ -22,7 +22,7 @@ mod scenario;
 mod topo;
 mod util;
 
-const DEFAULT_NPUVM_COMMIT: &str = "a6a878533f9eae542552ef66223a37443f931149";
+const DEFAULT_NPUVM_COMMIT: &str = "8b7ee615ed52f71766cfabccb47b9daadd483a23";
 
 /// The dendrite revision the workspace pins `dpd-client` to (see `build.rs`),
 /// used unless `--dendrite-commit` overrides it.

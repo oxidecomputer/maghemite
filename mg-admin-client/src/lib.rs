@@ -61,10 +61,10 @@ progenitor::generate_api!(
         MribAddStaticRequest = mg_api_types_versions::latest::mrib::MribAddStaticRequest,
         MribDeleteStaticGroupRequest = mg_api_types_versions::latest::mrib::MribDeleteStaticGroupRequest,
         MribDeleteStaticRequest = mg_api_types_versions::latest::mrib::MribDeleteStaticRequest,
-        MulticastAddr = mg_api_types_versions::latest::mrib::MulticastAddr,
-        MulticastAddrV4 = mg_api_types_versions::latest::mrib::MulticastAddrV4,
-        MulticastAddrV6 = mg_api_types_versions::latest::mrib::MulticastAddrV6,
-        MulticastRoute = mg_api_types_versions::latest::mrib::MulticastRoute,
+        ExternalMulticastIp = mg_api_types_versions::latest::mrib::ExternalMulticastIp,
+        ExternalMulticastIpv4 = mg_api_types_versions::latest::mrib::ExternalMulticastIpv4,
+        ExternalMulticastIpv6 = mg_api_types_versions::latest::mrib::ExternalMulticastIpv6,
+        MulticastRoute =mg_api_types_versions::latest::mrib::MulticastRoute,
         MulticastRouteKey = mg_api_types_versions::latest::mrib::MulticastRouteKey,
         MulticastRouteKeyV4 = mg_api_types_versions::latest::mrib::MulticastRouteKeyV4,
         MulticastRouteKeyV6 = mg_api_types_versions::latest::mrib::MulticastRouteKeyV6,
@@ -75,7 +75,6 @@ progenitor::generate_api!(
         UnderlayMulticastIpv6 = mg_api_types_versions::latest::mrib::UnderlayMulticastIpv6,
         UnicastAddrV4 = mg_api_types_versions::latest::mrib::UnicastAddrV4,
         UnicastAddrV6 = mg_api_types_versions::latest::mrib::UnicastAddrV6,
-        Vni = mg_api_types_versions::latest::mrib::Vni,
 
         Duration = std::time::Duration,
    }

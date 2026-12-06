@@ -132,9 +132,8 @@ fn print_mroutes(routes: &[MulticastRoute]) {
             .map_or_else(|| "*".to_string(), |s| s.to_string());
 
         println_nopipe!(
-            "({source}, {}) vni={} underlay={}",
+            "({source}, {}) underlay={}",
             route.key.group(),
-            route.key.vni(),
             route.underlay_group,
         );
     }

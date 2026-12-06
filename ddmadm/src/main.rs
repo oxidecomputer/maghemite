@@ -2,21 +2,33 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use client_common::println_nopipe;
 use colored::*;
 use ddm_admin_client::Client;
-use ddm_api_types_versions::latest::db::PeerStatus;
+use ddm_api_types_versions::latest::db::{PeerStatus, RouterKind};
 use ddm_api_types_versions::latest::external_peers::ExternalPeers;
 use ddm_api_types_versions::latest::net as types;
 use mg_common::cli::oxide_cli_style;
 use mg_common::format_duration_human;
+use oximeter::types::{
+    Datum, FieldValue, ProducerResults, ProducerResultsItem,
+};
 use oxnet::{IpNet, Ipv6Net};
 use slog::{Drain, Logger};
+use std::collections::BTreeMap;
 use std::io::{Write, stdout};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::time::Duration;
 use tabwriter::TabWriter;
+use uuid::Uuid;
+
+/// Port ddmd serves its oximeter producer on by default.
+const DEFAULT_STATS_PORT: u16 = 8001;
+
+/// How long to wait for the oximeter producer to respond.
+const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None, styles = oxide_cli_style())]
@@ -35,8 +47,14 @@ struct Arg {
 
 #[derive(Debug, Parser)]
 enum SubCommand {
-    /// Get a DDM router's peers.
+    /// Get the peer on each address object, if there is one.
     GetPeers,
+
+    /// Get the counters for each session from the router's oximeter producer.
+    PeerStats(PeerStats),
+
+    /// Get the oximeter producer serving the router's stats.
+    StatsProducer,
 
     /// Expire a peer.
     ExpirePeer(Peer),
@@ -59,10 +77,10 @@ enum SubCommand {
     /// Get the tunnel endpoints a DDM router has originated.
     TunnelOriginated,
 
-    /// Advertise prefixes from a DDM router.
+    /// Advertise tunnel endpoints from a transit router.
     TunnelAdvertise(TunnelEndpoint),
 
-    /// Withdraw prefixes from a DDM router.
+    /// Withdraw tunnel endpoints from a transit router.
     TunnelWithdraw(TunnelEndpoint),
 
     /// Sync prefix information from peers.
@@ -98,6 +116,22 @@ struct TunnelEndpoint {
 }
 
 #[derive(Debug, Parser)]
+struct PeerStats {
+    /// Address object of the session to show. None shows every session.
+    addrobj: Option<String>,
+
+    /// Oximeter producer ID. If not set, it is fetched from the router.
+    #[arg(long)]
+    producer_id: Option<Uuid>,
+
+    /// Oximeter producer address. If not set, the address the router
+    /// reports is used, or this host's underlay address on port 8001 when the
+    /// router is not asked.
+    #[arg(long)]
+    producer_addr: Option<SocketAddr>,
+}
+
+#[derive(Debug, Parser)]
 struct Peer {
     addr: Ipv6Addr,
 }
@@ -130,37 +164,56 @@ async fn run() -> Result<()> {
             let mut tw = TabWriter::new(stdout());
             writeln!(
                 &mut tw,
-                "{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 "Interface".dimmed(),
                 "Host".dimmed(),
                 "Address".dimmed(),
                 "Kind".dimmed(),
+                "Version".dimmed(),
+                "External".dimmed(),
                 "Status".dimmed(),
                 "Duration".dimmed(),
             )?;
-            let mut peers: Vec<_> = msg.into_inner().into_iter().collect();
-            peers.sort_by_key(|(index, _)| index.clone());
-            for (index, info) in &peers {
-                let (state, duration) = match &info.status {
-                    PeerStatus::Init(d) => ("Init", d),
-                    PeerStatus::Solicit(d) => ("Solicit", d),
-                    PeerStatus::Exchange(d) => ("Exchange", d),
-                    PeerStatus::Expired(d) => ("Expired", d),
+            let peers: BTreeMap<_, _> = msg.into_inner().into_iter().collect();
+            for (addrobj, info) in &peers {
+                let (state, peer) = match &info.status {
+                    PeerStatus::Init => ("Init", None),
+                    PeerStatus::Solicit => ("Solicit", None),
+                    PeerStatus::Exchange(p) => ("Exchange", Some(p)),
+                };
+                let (host, addr, kind, version) = match peer {
+                    Some(p) => (
+                        p.host.clone(),
+                        p.addr.to_string(),
+                        match p.kind {
+                            RouterKind::Server => "Server",
+                            RouterKind::Transit => "Transit",
+                        },
+                        p.version.to_string(),
+                    ),
+                    None => ("-".into(), "-".into(), "-", "-".into()),
                 };
                 writeln!(
                     &mut tw,
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    index,
-                    info.host,
-                    info.addr,
-                    match info.kind {
-                        ddm_api_types_versions::latest::db::RouterKind::Server => "Server",
-                        ddm_api_types_versions::latest::db::RouterKind::Transit => "Transit",
-                    },
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    addrobj,
+                    host,
+                    addr,
+                    kind,
+                    version,
+                    if info.external { "Yes" } else { "No" },
                     state,
-                    format_duration_human(*duration),
+                    format_duration_human(info.duration),
                 )?;
             }
+            tw.flush()?;
+        }
+        SubCommand::PeerStats(args) => peer_stats(&client, args).await?,
+        SubCommand::StatsProducer => {
+            let producer = client.get_stats_producer().await?.into_inner();
+            let mut tw = TabWriter::new(stdout());
+            writeln!(&mut tw, "{}\t{}", "ID".dimmed(), producer.id)?;
+            writeln!(&mut tw, "{}\t{}", "Address".dimmed(), producer.address)?;
             tw.flush()?;
         }
         SubCommand::ExpirePeer(peer) => {
@@ -293,6 +346,115 @@ async fn run() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Session metrics shown by `peer-stats`, in display order.
+const SESSION_METRICS: [(&str, &str); 12] = [
+    ("solicitations_sent", "Solicitations sent"),
+    ("solicitations_received", "Solicitations received"),
+    ("advertisements_sent", "Advertisements sent"),
+    ("advertisements_received", "Advertisements received"),
+    ("peer_expirations", "Peer expirations"),
+    ("peer_address_changes", "Peer address changes"),
+    ("peer_sessions_established", "Peer sessions established"),
+    ("updates_sent", "Updates sent"),
+    ("updates_received", "Updates received"),
+    ("update_send_fail", "Update send failures"),
+    ("imported_underlay_prefixes", "Imported underlay prefixes"),
+    ("imported_tunnel_endpoints", "Imported tunnel endpoints"),
+];
+
+async fn peer_stats(client: &Client, args: PeerStats) -> Result<()> {
+    let (id, addr) = match args.producer_id {
+        Some(id) => {
+            let addr = match args.producer_addr {
+                Some(addr) => addr,
+                None => SocketAddr::new(
+                    mg_common::nexus::local_underlay_address()
+                        .context("find underlay address for the producer")?,
+                    DEFAULT_STATS_PORT,
+                ),
+            };
+            (id, addr)
+        }
+        None => {
+            let producer = client
+                .get_stats_producer()
+                .await
+                .context("get the oximeter producer from the router")?
+                .into_inner();
+            (producer.id, args.producer_addr.unwrap_or(producer.address))
+        }
+    };
+
+    let url = format!("http://{addr}/{id}");
+    let results: ProducerResults = reqwest::Client::builder()
+        .timeout(STATS_TIMEOUT)
+        .build()?
+        .get(&url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .with_context(|| format!("collect stats from {url}"))?
+        .json()
+        .await
+        .with_context(|| format!("decode stats from {url}"))?;
+
+    // address object -> metric name -> value
+    let mut sessions: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for item in results {
+        let samples = match item {
+            ProducerResultsItem::Ok(samples) => samples,
+            ProducerResultsItem::Err(e) => {
+                bail!("producer at {url} failed to produce stats: {e}")
+            }
+        };
+        for sample in samples {
+            if sample.target_name() != "ddm_session" {
+                continue;
+            }
+            // ddmd reports the address object name in the interface field.
+            let Some(FieldValue::String(addrobj)) = sample
+                .target_fields()
+                .find(|f| f.name == "interface")
+                .map(|f| &f.value)
+            else {
+                continue;
+            };
+            let value = match sample.measurement.datum() {
+                Datum::U64(v) => *v,
+                Datum::CumulativeU64(c) => c.value(),
+                _ => continue,
+            };
+            sessions
+                .entry(addrobj.to_string())
+                .or_default()
+                .insert(sample.metric_name().to_string(), value);
+        }
+    }
+
+    if let Some(addrobj) = &args.addrobj {
+        sessions.retain(|name, _| name == addrobj);
+        if sessions.is_empty() {
+            return Err(anyhow!("no session on address object {addrobj}"));
+        }
+    }
+
+    let mut tw = TabWriter::new(stdout());
+    for (addrobj, mut metrics) in sessions {
+        writeln!(&mut tw, "{}", addrobj.bold())?;
+        for (name, label) in SESSION_METRICS {
+            if let Some(value) = metrics.remove(name) {
+                writeln!(&mut tw, "  {}\t{}", label.dimmed(), value)?;
+            }
+        }
+        // Metrics this version of ddmadm does not know about.
+        for (name, value) in metrics {
+            writeln!(&mut tw, "  {}\t{}", name.dimmed(), value)?;
+        }
+    }
+    tw.flush()?;
     Ok(())
 }
 

@@ -9,7 +9,7 @@ pub mod types;
 
 pub use db::Db;
 pub use mrib::{MribTable, MribTableExt};
-pub use rib::{Rib, Rib4, Rib6, RibExt};
+pub use rib::{Rib, RibExt};
 pub use types::*;
 pub mod bestpath;
 pub mod error;
