@@ -9,7 +9,8 @@ export DENDRITE_VERSION=`grep -A3 'dpd-client' Cargo.toml | sed -n 's/^rev = "\(
 
 function cleanup {
     # Set file owner and group back to the previous configuration of this directory.
-    pfexec chown -R `ls -ld . | awk '{print $3}' `:`ls -ld . | awk '{print $4}'` .
+    pfexec chown -R `ls -ldn -- . | awk '{print $3 ":" $4}'` .
+    
 }
 trap cleanup EXIT
 
