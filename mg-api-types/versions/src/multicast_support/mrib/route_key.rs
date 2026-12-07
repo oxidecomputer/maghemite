@@ -38,7 +38,9 @@ validated! {
     pub struct MulticastRouteKeyV4 {
         /// Multicast group address.
         group: ExternalMulticastIpv4,
-        /// Source address (null or omitted for `(*,G)` routes).
+        /// Source address (is omitted for `(*,G)` routes). Requests may also
+        /// send `null` directly.
+        #[serde(skip_serializing_if = "Option::is_none")]
         source: Option<UnicastAddrV4>,
     }
 
@@ -82,7 +84,9 @@ validated! {
     pub struct MulticastRouteKeyV6 {
         /// Multicast group address.
         group: ExternalMulticastIpv6,
-        /// Source address (null or omitted for `(*,G)` routes).
+        /// Source address (is omitted for `(*,G)` routes). Requests may also
+        /// send `null` directly.
+        #[serde(skip_serializing_if = "Option::is_none")]
         source: Option<UnicastAddrV6>,
     }
 

@@ -222,7 +222,7 @@ impl MulticastRouteKey {
     }
 
     /// Create a source-specific IPv4 multicast route key `(S,G)`.
-    pub fn source_specific_v4(
+    pub const fn source_specific_v4(
         source: UnicastAddrV4,
         group: ExternalMulticastIpv4,
     ) -> Self {
@@ -230,7 +230,7 @@ impl MulticastRouteKey {
     }
 
     /// Create a source-specific IPv6 multicast route key `(S,G)`.
-    pub fn source_specific_v6(
+    pub const fn source_specific_v6(
         source: UnicastAddrV6,
         group: ExternalMulticastIpv6,
     ) -> Self {
@@ -238,10 +238,16 @@ impl MulticastRouteKey {
     }
 
     /// Return the source address as `IpAddr`.
-    pub fn source(&self) -> Option<IpAddr> {
+    pub const fn source(&self) -> Option<IpAddr> {
         match self {
-            Self::V4(k) => k.source().map(|s| IpAddr::V4(s.ip())),
-            Self::V6(k) => k.source().map(|s| IpAddr::V6(s.ip())),
+            Self::V4(k) => match k.source() {
+                Some(source) => Some(IpAddr::V4(source.ip())),
+                None => None,
+            },
+            Self::V6(k) => match k.source() {
+                Some(source) => Some(IpAddr::V6(source.ip())),
+                None => None,
+            },
         }
     }
 
@@ -278,7 +284,7 @@ pub struct MulticastRoute {
 
 impl MulticastRoute {
     /// Create a multicast route.
-    pub fn new(
+    pub const fn new(
         key: MulticastRouteKey,
         underlay_group: UnderlayMulticastIpv6,
         source: MulticastSourceProtocol,
