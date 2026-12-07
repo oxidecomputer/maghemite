@@ -8,7 +8,9 @@ export SIDECAR_LITE_VERSION=4d57f3a1fac7e5ed2a63ab5bc54b9b18b7b2cf73
 export DENDRITE_VERSION=`grep -A3 'dpd-client' Cargo.toml | sed -n 's/^rev = "\(.*\)"/\1/p'`
 
 function cleanup {
-    pfexec chown -R `id -un`:`id -gn` .
+    # Set file owner and group back to the previous configuration of this directory.
+    pfexec chown -R `ls -ldn -- . | awk '{print $3 ":" $4}'` .
+    
 }
 trap cleanup EXIT
 

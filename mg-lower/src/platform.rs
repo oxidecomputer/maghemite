@@ -88,7 +88,7 @@ impl From<libnet::route::Route> for SysRoute {
             dest: r.dest,
             mask: r.mask,
             gw: r.gw,
-            delay: r.delay,
+            delay: 0,
             ifx: r.ifx,
         }
     }
