@@ -68,7 +68,7 @@ pub async fn static_add_mcast_route(
             .map(|input| MulticastRoute {
                 key: input.key,
                 underlay_group: input.underlay_group,
-                source: MulticastSourceProtocol::Static,
+                source_protocol: MulticastSourceProtocol::Static,
                 group_id: Some(input.group_id),
             }),
     );

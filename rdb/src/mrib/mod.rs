@@ -107,7 +107,7 @@ pub trait MribTableExt {
 impl MribTableExt for MribTable {
     fn filter_by_origin(mut self, origin: Option<RouteOriginFilter>) -> Self {
         if let Some(origin) = origin {
-            self.retain(|_, route| match (origin, route.source) {
+            self.retain(|_, route| match (origin, route.source_protocol) {
                 (
                     RouteOriginFilter::Static,
                     MulticastSourceProtocol::Static,

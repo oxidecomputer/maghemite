@@ -1320,7 +1320,7 @@ impl Db {
             .map(|route| {
                 // TODO: Handle dynamically learned origins (IGMP, MLD) when
                 // they are added to `MulticastSourceProtocol`.
-                let MulticastSourceProtocol::Static = route.source;
+                let MulticastSourceProtocol::Static = route.source_protocol;
                 (route.key, route)
             })
             .collect();
@@ -1367,7 +1367,9 @@ impl Db {
         self.mrib
             .full_mrib(None)
             .into_values()
-            .filter(|route| route.source == MulticastSourceProtocol::Static)
+            .filter(|route| {
+                route.source_protocol == MulticastSourceProtocol::Static
+            })
             .collect()
     }
 
@@ -2562,7 +2564,7 @@ mod test {
             .map(|(key, group_id)| MulticastRoute {
                 key,
                 underlay_group: underlay_group(),
-                source: MulticastSourceProtocol::Static,
+                source_protocol: MulticastSourceProtocol::Static,
                 group_id,
             })
             .collect();
@@ -2615,7 +2617,7 @@ mod test {
         db.add_static_mcast_routes([MulticastRoute {
             key,
             underlay_group: underlay_group(),
-            source: MulticastSourceProtocol::Static,
+            source_protocol: MulticastSourceProtocol::Static,
             group_id: Some(group_id),
         }]);
 

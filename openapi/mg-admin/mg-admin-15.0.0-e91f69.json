@@ -4220,7 +4220,7 @@
               }
             ]
           },
-          "source": {
+          "source_protocol": {
             "description": "Protocol that originated the route.",
             "allOf": [
               {
@@ -4239,7 +4239,7 @@
         },
         "required": [
           "key",
-          "source",
+          "source_protocol",
           "underlay_group"
         ]
       },

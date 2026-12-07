@@ -151,10 +151,10 @@ fn print_routes(routes: &[MulticastRoute]) {
             .map_or_else(|| "*".to_string(), |s| s.to_string());
 
         println_nopipe!(
-            "({source},{}) underlay={} source={:?}",
+            "({source},{}) underlay={} protocol={:?}",
             route.key.group(),
             route.underlay_group,
-            route.source,
+            route.source_protocol,
         );
     }
 }
