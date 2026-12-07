@@ -279,7 +279,7 @@ pub struct MulticastRoute {
     // programs underlay members on the switch from imported DDM subscriptions.
     pub underlay_group: UnderlayMulticastIpv6,
     /// Protocol that originated the route.
-    pub source: MulticastSourceProtocol,
+    pub source_protocol: MulticastSourceProtocol,
 }
 
 impl MulticastRoute {
@@ -287,12 +287,12 @@ impl MulticastRoute {
     pub const fn new(
         key: MulticastRouteKey,
         underlay_group: UnderlayMulticastIpv6,
-        source: MulticastSourceProtocol,
+        source_protocol: MulticastSourceProtocol,
     ) -> Self {
         Self {
             key,
             underlay_group,
-            source,
+            source_protocol,
         }
     }
 }

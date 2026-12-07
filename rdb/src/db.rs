@@ -1320,7 +1320,7 @@ impl Db {
             .map(|route| {
                 // TODO: Handle dynamically learned origins (IGMP, MLD) when
                 // they are added to `MulticastSourceProtocol`.
-                let MulticastSourceProtocol::Static = route.source;
+                let MulticastSourceProtocol::Static = route.source_protocol;
                 (route.key, route)
             })
             .collect();
@@ -1350,7 +1350,9 @@ impl Db {
         self.mrib
             .full_mrib(None)
             .into_values()
-            .filter(|route| route.source == MulticastSourceProtocol::Static)
+            .filter(|route| {
+                route.source_protocol == MulticastSourceProtocol::Static
+            })
             .collect()
     }
 
