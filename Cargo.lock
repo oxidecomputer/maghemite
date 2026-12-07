@@ -963,7 +963,7 @@ dependencies = [
 [[package]]
 name = "common"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=50e43e38d809635080e69d16a7661127a03c78c5#50e43e38d809635080e69d16a7661127a03c78c5"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=b6baf126a257dc913146fbd4e08623cde530f1f0#b6baf126a257dc913146fbd4e08623cde530f1f0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1732,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "dpd-client"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=50e43e38d809635080e69d16a7661127a03c78c5#50e43e38d809635080e69d16a7661127a03c78c5"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=b6baf126a257dc913146fbd4e08623cde530f1f0#b6baf126a257dc913146fbd4e08623cde530f1f0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1757,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "dpd-types"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=50e43e38d809635080e69d16a7661127a03c78c5#50e43e38d809635080e69d16a7661127a03c78c5"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=b6baf126a257dc913146fbd4e08623cde530f1f0#b6baf126a257dc913146fbd4e08623cde530f1f0"
 dependencies = [
  "dpd-types-versions",
 ]
@@ -1765,7 +1765,7 @@ dependencies = [
 [[package]]
 name = "dpd-types-versions"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=50e43e38d809635080e69d16a7661127a03c78c5#50e43e38d809635080e69d16a7661127a03c78c5"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=b6baf126a257dc913146fbd4e08623cde530f1f0#b6baf126a257dc913146fbd4e08623cde530f1f0"
 dependencies = [
  "chrono",
  "oxnet",

@@ -159,8 +159,8 @@ rev = "7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
 
 [workspace.dependencies.dpd-client]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "50e43e38d809635080e69d16a7661127a03c78c5"
+rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
 
 [workspace.dependencies.dpd-types-versions]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "50e43e38d809635080e69d16a7661127a03c78c5"
+rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
