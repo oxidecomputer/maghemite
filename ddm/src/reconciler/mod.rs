@@ -43,7 +43,7 @@ pub(crate) fn desired_underlay(
     imported
         .iter()
         .map(|r| Route {
-            dest: r.destination,
+            dest: r.destination.clear_host(),
             gw: r.nexthop,
             ifname: InterfaceName::new(r.ifname.clone()),
         })
@@ -85,5 +85,25 @@ mod test {
             ifname: InterfaceName::new("cxgbe0"),
         }]);
         assert_eq!(desired, expected);
+    }
+
+    #[test]
+    fn test_desired_underlay_clears_host_bits() {
+        let mut data = DbData::default();
+        for dest in ["fd80:252f:7f85:13f0::1/64", "fd80:252f:7f85:13f0::/64"] {
+            data.imported.insert(crate::db::Route {
+                destination: dest.parse().unwrap(),
+                nexthop: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
+                ifname: "vioif1".to_string(),
+                path: vec!["a".to_string()],
+            });
+        }
+
+        let expected = HashSet::from([Route {
+            dest: "fd80:252f:7f85:13f0::/64".parse().unwrap(),
+            gw: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
+            ifname: InterfaceName::new("vioif1"),
+        }]);
+        assert_eq!(desired_underlay(&data.imported), expected);
     }
 }

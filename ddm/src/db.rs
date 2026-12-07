@@ -290,7 +290,10 @@ pub fn effective_route_set(
 ) -> HashSet<TunnelRoute> {
     let mut sets = HashMap::<IpNet, EffectiveTunnelRouteSet>::new();
     for x in full.iter() {
-        match sets.get_mut(&x.origin.overlay_prefix) {
+        // The underlying systems clear host bits, so clear them here to make sure
+        // our basis of comparison is the same.
+        let key = x.origin.overlay_prefix.clear_host();
+        match sets.get_mut(&key) {
             Some(set) => {
                 if x.origin.metric > 0 {
                     match set {
@@ -301,7 +304,7 @@ pub fn effective_route_set(
                             let mut value = HashSet::new();
                             value.insert(*x);
                             sets.insert(
-                                x.origin.overlay_prefix,
+                                key,
                                 EffectiveTunnelRouteSet::Active(value),
                             );
                         }
@@ -321,15 +324,9 @@ pub fn effective_route_set(
                 let mut value = HashSet::new();
                 value.insert(*x);
                 if x.origin.metric > 0 {
-                    sets.insert(
-                        x.origin.overlay_prefix,
-                        EffectiveTunnelRouteSet::Active(value),
-                    );
+                    sets.insert(key, EffectiveTunnelRouteSet::Active(value));
                 } else {
-                    sets.insert(
-                        x.origin.overlay_prefix,
-                        EffectiveTunnelRouteSet::Inactive(value),
-                    );
+                    sets.insert(key, EffectiveTunnelRouteSet::Inactive(value));
                 }
             }
         }
@@ -345,6 +342,7 @@ pub fn effective_route_set(
             //     metric to zero so there are not hash function differences
             //     on subsequent operations involving the returned set.
             v.origin.metric = 0;
+            v.origin.overlay_prefix = v.origin.overlay_prefix.clear_host();
             result.insert(v);
         }
     }
@@ -425,5 +423,42 @@ mod test {
             nexthop: "fe80:a::1".parse().unwrap(),
         });
         assert_eq!(to_del, expected_del);
+    }
+
+    fn tnl_route(prefix: &str, tep: &str, metric: u64) -> TunnelRoute {
+        TunnelRoute {
+            origin: TunnelOrigin {
+                overlay_prefix: prefix.parse().unwrap(),
+                boundary_addr: tep.parse().unwrap(),
+                vni: 99,
+                metric,
+            },
+            nexthop: "fe80::1".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_effective_tunnel_route_set_groups_by_masked_prefix() {
+        let full = HashSet::from([
+            tnl_route("10.0.0.1/24", "fd00:a::1", 100),
+            tnl_route("10.0.0.2/24", "fd00:b::1", 100),
+            tnl_route("10.0.0.3/24", "fd00:c::1", 0),
+        ]);
+        let expected = HashSet::from([
+            tnl_route("10.0.0.0/24", "fd00:a::1", 0),
+            tnl_route("10.0.0.0/24", "fd00:b::1", 0),
+        ]);
+        assert_eq!(effective_route_set(&full), expected);
+    }
+
+    #[test]
+    fn test_effective_tunnel_route_set_merges_host_bit_variants() {
+        let full = HashSet::from([
+            tnl_route("fd01::/64", "fd00:a::1", 100),
+            tnl_route("fd01::1/64", "fd00:a::1", 100),
+            tnl_route("fd01::2/64", "fd00:b::1", 0),
+        ]);
+        let expected = HashSet::from([tnl_route("fd01::/64", "fd00:a::1", 0)]);
+        assert_eq!(effective_route_set(&full), expected);
     }
 }

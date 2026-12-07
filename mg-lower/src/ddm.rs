@@ -41,7 +41,7 @@ fn ensure_tep_underlay_origin(
     .into_iter()
     .collect();
 
-    let target = Ipv6Net::new(tep, 64).unwrap();
+    let target = Ipv6Net::new(tep, 64).unwrap().clear_host();
 
     if current.contains(&target) {
         return;
