@@ -63,6 +63,10 @@ async fn sync_prefix_test() {
         // There are four lights!
         assert_eq!(ddm.tunnel_originated.lock().unwrap().len(), 4);
         assert_eq!(dpd.v4_routes.lock().unwrap().len(), 4);
+        assert_eq!(
+            *ddm.originated.lock().unwrap(),
+            vec!["fd00:a:b:c::/64".parse::<oxnet::Ipv6Net>().unwrap()],
+        );
 
         tx.send(()).unwrap();
     });

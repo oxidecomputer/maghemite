@@ -41,6 +41,7 @@ members = [
     "ddm-api",
     "ddm-api-types",
     "ddm-api-types/versions",
+    "ddm-lower",
     "ddm-protocol",
     "dropshot-apis",
     "bfd",
@@ -77,7 +78,9 @@ rdb = { path = "rdb", features = ["clap"] }
 ddm-api = { path = "ddm-api" }
 ddm-api-types = { path = "ddm-api-types" }
 ddm-api-types-versions = { path = "ddm-api-types/versions" }
+ddm-lower = { path = "ddm-lower" }
 ddm-protocol = { path = "ddm-protocol" }
+util = { path = "util" }
 
 # External
 slog = { version = "2.8.2", features = ["max_level_trace", "release_max_level_debug"] }
@@ -147,6 +150,7 @@ internet-checksum = "0.2.1"
 network-interface = { git = "https://github.com/oxidecomputer/network-interface", branch = "illumos" }
 natord = "1.0"
 iddqd = "0.5"
+derive_more = {version = "2.1.1", features = ["full"]}
 
 
 [workspace.dependencies.opte-ioctl]
@@ -164,3 +168,7 @@ rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
 [workspace.dependencies.dpd-types-versions]
 git = "https://github.com/oxidecomputer/dendrite"
 rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
+
+# XXX remove when oxnet#110 lands in a release
+[patch.crates-io]
+oxnet = { git = "https://github.com/oxidecomputer/oxnet", rev = "f149de9f841263553ac7e7851821eae16746810a" }
