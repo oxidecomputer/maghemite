@@ -22,7 +22,7 @@ use mg_api_types::rdb::rib::AddressFamily;
 use mg_api_types::rdb::router::BgpRouterInfo;
 use mg_api_types_versions::v12;
 use mg_common::{lock, read_lock, write_lock};
-use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+use oxnet::{Ipv4Net, Ipv6Net};
 use sled::Tree;
 use slog::{Logger, error};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,7 +86,7 @@ const BESTPATH_FANOUT: &str = "bestpath_fanout";
 /// in the RIB.
 const DEFAULT_BESTPATH_FANOUT: NonZeroU8 = NonZeroU8::MIN;
 
-use crate::rib::{Rib, Rib4, Rib6, RibPrefix, RibPrefixFamily};
+use crate::rib::{Rib, Rib4, Rib6, RibPrefixFamily};
 
 /// The central routing information base. Both persistent an volatile route
 /// information is managed through this structure.
@@ -187,7 +187,7 @@ impl Db {
             log,
         };
 
-        db.normalize_static_routes()?;
+        db.clear_static_route_host_bits()?;
         db.reaper.run();
 
         Ok(db)
@@ -254,25 +254,25 @@ impl Db {
             Some(AddressFamily::Ipv4) => self
                 .loc_rib4()
                 .into_iter()
-                .map(|(p4, paths)| (IpNet::from(p4), paths))
+                .map(|(p4, paths)| (RibPrefixFamily::from(p4), paths))
                 .collect(),
 
             Some(AddressFamily::Ipv6) => self
                 .loc_rib6()
                 .into_iter()
-                .map(|(p6, paths)| (IpNet::from(p6), paths))
+                .map(|(p6, paths)| (RibPrefixFamily::from(p6), paths))
                 .collect(),
 
             None => {
                 let mut rib: Rib = self
                     .loc_rib4()
                     .into_iter()
-                    .map(|(p4, paths)| (IpNet::from(p4), paths))
+                    .map(|(p4, paths)| (RibPrefixFamily::from(p4), paths))
                     .collect();
                 rib.extend(
                     self.loc_rib6()
                         .into_iter()
-                        .map(|(p6, paths)| (IpNet::from(p6), paths)),
+                        .map(|(p6, paths)| (RibPrefixFamily::from(p6), paths)),
                 );
                 rib
             }
@@ -292,23 +292,23 @@ impl Db {
             Some(AddressFamily::Ipv4) => self
                 .full_rib4()
                 .into_iter()
-                .map(|(p4, paths)| (IpNet::from(p4), paths))
+                .map(|(p4, paths)| (RibPrefixFamily::from(p4), paths))
                 .collect(),
             Some(AddressFamily::Ipv6) => self
                 .full_rib6()
                 .into_iter()
-                .map(|(p6, paths)| (IpNet::from(p6), paths))
+                .map(|(p6, paths)| (RibPrefixFamily::from(p6), paths))
                 .collect(),
             None => {
                 let mut rib: Rib = self
                     .full_rib4()
                     .into_iter()
-                    .map(|(p4, paths)| (IpNet::from(p4), paths))
+                    .map(|(p4, paths)| (RibPrefixFamily::from(p4), paths))
                     .collect();
                 rib.extend(
                     self.full_rib6()
                         .into_iter()
-                        .map(|(p6, paths)| (IpNet::from(p6), paths)),
+                        .map(|(p6, paths)| (RibPrefixFamily::from(p6), paths)),
                 );
                 rib
             }
@@ -697,17 +697,20 @@ impl Db {
         Ok(result)
     }
 
-    pub fn get_prefix_paths(&self, prefix: &IpNet) -> Vec<Path> {
+    pub fn get_prefix_paths(&self, prefix: &RibPrefixFamily) -> Vec<Path> {
         match prefix {
-            IpNet::V4(p4) => self.rib4_in.paths(RibPrefix::normalize(*p4)),
-            IpNet::V6(p6) => self.rib6_in.paths(RibPrefix::normalize(*p6)),
+            RibPrefixFamily::V4(p4) => self.rib4_in.paths(*p4),
+            RibPrefixFamily::V6(p6) => self.rib6_in.paths(*p6),
         }
     }
 
-    pub fn get_selected_prefix_paths(&self, prefix: &IpNet) -> Vec<Path> {
+    pub fn get_selected_prefix_paths(
+        &self,
+        prefix: &RibPrefixFamily,
+    ) -> Vec<Path> {
         match prefix {
-            IpNet::V4(p4) => self.rib4_loc.paths(RibPrefix::normalize(*p4)),
-            IpNet::V6(p6) => self.rib6_loc.paths(RibPrefix::normalize(*p6)),
+            RibPrefixFamily::V4(p4) => self.rib4_loc.paths(*p4),
+            RibPrefixFamily::V6(p6) => self.rib6_loc.paths(*p6),
         }
     }
 
@@ -732,13 +735,13 @@ impl Db {
     fn add_static_routes_to_tree(
         &self,
         tree: Tree,
-        routes: &[(RibPrefixFamily, StaticRouteKey)],
+        routes: &[StaticRouteKey],
         pcn: &mut PrefixChangeNotification,
     ) -> Result<(), Error> {
         let mut route_keys = Vec::new();
 
-        for (_, route) in routes {
-            let key = serde_json::to_string(&route)?;
+        for route in routes {
+            let key = serde_json::to_string(route)?;
             route_keys.push(key);
         }
 
@@ -750,9 +753,9 @@ impl Db {
         })?;
         tree.flush()?;
 
-        for (prefix, route) in routes {
-            self.add_prefix_path(*prefix, &Path::from(*route));
-            pcn.changed.insert((*prefix).into());
+        for route in routes {
+            self.add_prefix_path(route.prefix, &Path::from(*route));
+            pcn.changed.insert(route.prefix);
         }
 
         Ok(())
@@ -773,17 +776,9 @@ impl Db {
         let (routes4, routes6) = routes.iter().cloned().fold(
             (Vec::new(), Vec::new()),
             |(mut v4, mut v6), srk| {
-                let prefix = RibPrefixFamily::normalize(srk.prefix);
-                let route = (
-                    prefix,
-                    StaticRouteKey {
-                        prefix: prefix.into(),
-                        ..srk
-                    },
-                );
                 match srk.prefix {
-                    IpNet::V4(_) => v4.push(route),
-                    IpNet::V6(_) => v6.push(route),
+                    RibPrefixFamily::V4(_) => v4.push(srk),
+                    RibPrefixFamily::V6(_) => v6.push(srk),
                 }
                 (v4, v6)
             },
@@ -805,12 +800,11 @@ impl Db {
         res
     }
 
-    pub fn add_bgp_prefixes(&self, prefixes: &[IpNet], path: Path) {
-        let prefixes = prefixes.iter().copied().map(RibPrefixFamily::normalize);
+    pub fn add_bgp_prefixes(&self, prefixes: &[RibPrefixFamily], path: Path) {
         let mut pcn = PrefixChangeNotification::default();
         for prefix in prefixes {
-            self.add_prefix_path(prefix, &path);
-            pcn.changed.insert(prefix.into());
+            self.add_prefix_path(*prefix, &path);
+            pcn.changed.insert(*prefix);
         }
         self.notify(pcn);
     }
@@ -822,7 +816,7 @@ impl Db {
         Ok(self
             .get_static_entries_from_tree(tree)
             .into_iter()
-            .map(|(_, rkey)| rkey)
+            .map(|(_, route)| route)
             .collect())
     }
 
@@ -846,8 +840,7 @@ impl Db {
                 };
 
                 let key_str = String::from_utf8_lossy(&key);
-                let rkey: StaticRouteKey = match serde_json::from_str(&key_str)
-                {
+                let rkey = match serde_json::from_str(&key_str) {
                     Ok(item) => item,
                     Err(e) => {
                         rdb_log!(
@@ -931,8 +924,10 @@ impl Db {
         self.log_fanout_err(err4.or(err6));
 
         let mut pcn = PrefixChangeNotification::default();
-        pcn.changed.extend(changed4.into_iter().map(IpNet::from));
-        pcn.changed.extend(changed6.into_iter().map(IpNet::from));
+        pcn.changed
+            .extend(changed4.into_iter().map(RibPrefixFamily::from));
+        pcn.changed
+            .extend(changed6.into_iter().map(RibPrefixFamily::from));
         self.notify(pcn);
     }
 
@@ -989,8 +984,8 @@ impl Db {
     }
 
     // TODO: Move `rib_priority` out of the sled key and into the value itself.
-    // The key should use the normalized prefix along with the nexthop and
-    // VLAN ID (static routes in the sled have no interface).
+    // The key should then only capture the prefix, nexthop, and VLAN ID (static
+    // routes in the sled have no interface).
     //
     // Adding the same route at a new `rib_priority` replaces the RIB path,
     // and sled keeps both rows intact. Deleting at a different priority can
@@ -999,21 +994,14 @@ impl Db {
     fn remove_static_routes_from_tree(
         &self,
         tree: Tree,
-        routes: &[(RibPrefixFamily, StaticRouteKey)],
+        routes: &[StaticRouteKey],
     ) -> Result<(), Error> {
         let mut pcn = PrefixChangeNotification::default();
 
         let mut route_keys = Vec::new();
-        for (prefix, route) in routes {
-            let normalized = StaticRouteKey {
-                prefix: (*prefix).into(),
-                ..*route
-            };
-            route_keys.push(serde_json::to_string(&normalized)?);
-            if normalized != *route {
-                route_keys.push(serde_json::to_string(route)?);
-            }
-            pcn.changed.insert((*prefix).into());
+        for route in routes {
+            route_keys.push(serde_json::to_string(route)?);
+            pcn.changed.insert(route.prefix);
         }
 
         tree.transaction(|tx_db| {
@@ -1024,8 +1012,8 @@ impl Db {
         })?;
         tree.flush()?;
 
-        for (prefix, route) in routes {
-            self.remove_prefix_path(*prefix, &Path::from(*route));
+        for route in routes {
+            self.remove_prefix_path(route.prefix, &Path::from(*route));
         }
 
         self.notify(pcn);
@@ -1039,10 +1027,9 @@ impl Db {
         let (routes4, routes6) = routes.iter().fold(
             (Vec::new(), Vec::new()),
             |(mut r4, mut r6), srk| {
-                let route = (RibPrefixFamily::normalize(srk.prefix), *srk);
                 match srk.prefix {
-                    IpNet::V4(_) => r4.push(route),
-                    IpNet::V6(_) => r6.push(route),
+                    RibPrefixFamily::V4(_) => r4.push(*srk),
+                    RibPrefixFamily::V6(_) => r6.push(*srk),
                 }
                 (r4, r6)
             },
@@ -1060,10 +1047,13 @@ impl Db {
         Ok(())
     }
 
-    fn normalize_static_routes(&self) -> Result<(), Error> {
+    // Deserialization clears host bits in memory. Rewrite the sled keys
+    // on startup because deletes use the cleared key bytes.
+    fn clear_static_route_host_bits(&self) -> Result<(), Error> {
         let mut pcn = PrefixChangeNotification::default();
         let mut original_count = 0;
-        let mut normalized_count = 0;
+        let mut cleared_count = 0;
+        let mut rewritten_count = 0;
 
         let res = (|| {
             for tree in [STATIC4_ROUTES, STATIC6_ROUTES] {
@@ -1074,18 +1064,14 @@ impl Db {
                 let mut rewrites = Vec::new();
                 let mut routes = BTreeSet::new();
                 for (key, route) in entries {
-                    let prefix = RibPrefixFamily::normalize(route.prefix);
-                    let normalized = StaticRouteKey {
-                        prefix: prefix.into(),
-                        ..route
-                    };
-                    if normalized != route {
-                        rewrites
-                            .push((key, serde_json::to_string(&normalized)?));
+                    let cleared = serde_json::to_string(&route)?;
+                    if key.as_ref() != cleared.as_bytes() {
+                        rewrites.push((key, cleared));
                     }
-                    routes.insert((prefix, normalized));
+                    routes.insert(route);
                 }
-                normalized_count += routes.len();
+                cleared_count += routes.len();
+                rewritten_count += rewrites.len();
 
                 if !rewrites.is_empty() {
                     tree.transaction(|tx_db| {
@@ -1098,9 +1084,9 @@ impl Db {
                     tree.flush()?;
                 }
 
-                for (prefix, route) in routes {
-                    self.add_prefix_path(prefix, &Path::from(route));
-                    pcn.changed.insert(prefix.into());
+                for route in routes {
+                    self.add_prefix_path(route.prefix, &Path::from(route));
+                    pcn.changed.insert(route.prefix);
                 }
             }
             Ok::<(), Error>(())
@@ -1110,15 +1096,16 @@ impl Db {
             self.notify(pcn);
         }
 
-        if res.is_ok() && original_count != normalized_count {
+        if res.is_ok() && rewritten_count > 0 {
             rdb_log!(
                 self,
                 info,
-                "normalized static routes on startup";
+                "rewrote legacy static route keys on startup";
                 "unit" => UNIT_PERSISTENT,
                 "original_count" => original_count,
-                "normalized_count" => normalized_count,
-                "deduplicated" => original_count - normalized_count
+                "cleared_count" => cleared_count,
+                "rewritten" => rewritten_count,
+                "deduplicated" => original_count - cleared_count
             );
         }
 
@@ -1126,15 +1113,14 @@ impl Db {
     }
 
     // for each route in @prefixes, remove all bgp paths learned from @peer
-    pub fn remove_bgp_prefixes(&self, prefixes: &[IpNet], peer: &PeerId) {
-        let prefixes: Vec<_> = prefixes
-            .iter()
-            .copied()
-            .map(RibPrefixFamily::normalize)
-            .collect();
+    pub fn remove_bgp_prefixes(
+        &self,
+        prefixes: &[RibPrefixFamily],
+        peer: &PeerId,
+    ) {
         let mut pcn = PrefixChangeNotification::default();
-        self.remove_path_for_prefixes(&prefixes, peer);
-        pcn.changed.extend(prefixes.into_iter().map(IpNet::from));
+        self.remove_path_for_prefixes(prefixes, peer);
+        pcn.changed.extend(prefixes.iter().copied());
         self.notify(pcn);
     }
 
@@ -1144,14 +1130,14 @@ impl Db {
         // TODO(ipv6): call this just for enabled address-families.
         // no need to walk the full rib for an AF that isn't affected
         let peer_routes4: Vec<_> = self
-            .full_rib(Some(AddressFamily::Ipv4))
-            .keys()
-            .copied()
+            .full_rib4()
+            .into_keys()
+            .map(RibPrefixFamily::from)
             .collect();
         let peer_routes6: Vec<_> = self
-            .full_rib(Some(AddressFamily::Ipv6))
-            .keys()
-            .copied()
+            .full_rib6()
+            .into_keys()
+            .map(RibPrefixFamily::from)
             .collect();
         self.remove_bgp_prefixes(&peer_routes4, peer);
         self.remove_bgp_prefixes(&peer_routes6, peer);
@@ -1294,7 +1280,7 @@ impl Db {
     ///
     /// A `changed` value of `None` revisits every `(S,G)` route after a
     /// bestpath rerun.
-    fn validate_mrib(&self, changed: Option<&BTreeSet<IpNet>>) {
+    fn validate_mrib(&self, changed: Option<&BTreeSet<RibPrefixFamily>>) {
         if changed.is_some_and(BTreeSet::is_empty) {
             return;
         }
@@ -1727,7 +1713,7 @@ mod test {
     use crate::{
         StaticRouteKey,
         db::{Db, MRIB_SOURCE_CHUNK, STATIC4_ROUTES, STATIC6_ROUTES},
-        rib::{RibPrefix, RibPrefixFamily},
+        rib::RibPrefixFamily,
         test::{TestDb, underlay_group},
         types::{
             Asn, ExternalMulticastIp, ExternalMulticastIpv4,
@@ -1754,7 +1740,7 @@ mod test {
 
     pub fn check_prefix_path(
         db: &Db,
-        prefix: &IpNet,
+        prefix: &RibPrefixFamily,
         rib_in_paths: Vec<Path>,
         loc_rib_paths: Vec<Path>,
     ) -> bool {
@@ -1783,11 +1769,10 @@ mod test {
         use mg_api_types::rdb::{
             DEFAULT_RIB_PRIORITY_BGP, DEFAULT_RIB_PRIORITY_STATIC,
         };
-        use oxnet::{IpNet, Ipv4Net};
         // init test vars
-        let p0 = IpNet::from("192.168.0.0/24".parse::<Ipv4Net>().unwrap());
-        let p1 = IpNet::from("192.168.1.0/24".parse::<Ipv4Net>().unwrap());
-        let p2 = IpNet::from("192.168.2.0/24".parse::<Ipv4Net>().unwrap());
+        let p0 = rib_prefix("192.168.0.0/24");
+        let p1 = rib_prefix("192.168.1.0/24");
+        let p2 = rib_prefix("192.168.2.0/24");
         let remote_ip0 = IpAddr::from_str("203.0.113.0").unwrap();
         let remote_ip1 = IpAddr::from_str("203.0.113.1").unwrap();
         let remote_ip2 = IpAddr::from_str("203.0.113.2").unwrap();
@@ -2071,7 +2056,7 @@ mod test {
     #[test]
     fn test_mrib_revalidation_on_rib_change() {
         // Exercise selection and withdrawal for both address families.
-        fn test_address_family<P: Into<IpNet> + Copy>(
+        fn test_address_family<P: Into<RibPrefixFamily> + Copy>(
             db: &Db,
             source: IpAddr,
             prefix: P,
@@ -2214,10 +2199,7 @@ mod test {
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
         });
-        db.add_prefix_path(
-            RibPrefixFamily::V4(RibPrefix::normalize(host)),
-            &host_path,
-        );
+        db.add_prefix_path(RibPrefixFamily::from(host), &host_path);
 
         let unrelated = StaticRouteKey {
             prefix: "192.0.2.0/24".parse::<Ipv4Net>().unwrap().into(),
@@ -2243,10 +2225,7 @@ mod test {
             "change to a prefix covering the source revalidates it"
         );
 
-        db.remove_prefix_path(
-            RibPrefixFamily::V4(RibPrefix::normalize(host)),
-            &host_path,
-        );
+        db.remove_prefix_path(RibPrefixFamily::from(host), &host_path);
         db.remove_static_routes(&[unrelated, covering]).unwrap();
         assert!(db.get_selected_mcast_route(&key).is_none());
 
@@ -2748,7 +2727,7 @@ mod test {
             24,
         );
         let static_route = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop,
             vlan_id: Some(100),
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2765,7 +2744,7 @@ mod test {
         // Check that it appears in RIB
         let rib_routes = db.full_rib(Some(AddressFamily::Ipv4));
         assert_eq!(rib_routes.len(), 1);
-        assert!(rib_routes.contains_key(&IpNet::V4(prefix4)));
+        assert!(rib_routes.contains_key(&prefix4.into()));
 
         // Remove the route
         db.remove_static_routes(&[static_route]).unwrap();
@@ -2790,7 +2769,7 @@ mod test {
             64,
         );
         let static_route = StaticRouteKey {
-            prefix: IpNet::V6(prefix6),
+            prefix: prefix6.into(),
             nexthop,
             vlan_id: Some(200),
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2807,7 +2786,7 @@ mod test {
         // Check that it appears in RIB
         let rib_routes = db.full_rib(Some(AddressFamily::Ipv6));
         assert_eq!(rib_routes.len(), 1);
-        assert!(rib_routes.contains_key(&IpNet::V6(prefix6)));
+        assert!(rib_routes.contains_key(&prefix6.into()));
 
         // Remove the route
         db.remove_static_routes(&[static_route]).unwrap();
@@ -2831,7 +2810,7 @@ mod test {
 
         // Test route without VLAN ID
         let route_no_vlan = StaticRouteKey {
-            prefix: IpNet::V6(prefix6),
+            prefix: prefix6.into(),
             nexthop: IpAddr::V6(Ipv6Addr::from_str("fe80::1").unwrap()),
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2839,7 +2818,7 @@ mod test {
 
         // Test route with VLAN ID
         let route_with_vlan = StaticRouteKey {
-            prefix: IpNet::V6(prefix6),
+            prefix: prefix6.into(),
             nexthop: IpAddr::V6(Ipv6Addr::from_str("fe80::2").unwrap()),
             vlan_id: Some(4094), // Maximum VLAN ID
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2876,14 +2855,14 @@ mod test {
             Ipv6Net::new_unchecked(Ipv6Addr::from_str("fd00::").unwrap(), 8);
 
         let route4 = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: IpAddr::V4(Ipv4Addr::from_str("192.168.1.1").unwrap()),
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
         };
 
         let route6 = StaticRouteKey {
-            prefix: IpNet::V6(prefix6),
+            prefix: prefix6.into(),
             nexthop: IpAddr::V6(Ipv6Addr::from_str("fe80::1").unwrap()),
             vlan_id: Some(300),
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2928,14 +2907,14 @@ mod test {
 
         // Create multiple routes to the same prefix with different next-hops and priorities
         let route1 = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: IpAddr::V4(Ipv4Addr::from_str("10.0.0.1").unwrap()),
             vlan_id: None,
             rib_priority: 100,
         };
 
         let route2 = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: IpAddr::V4(Ipv4Addr::from_str("10.0.0.2").unwrap()),
             vlan_id: Some(100),
             rib_priority: 200,
@@ -2972,7 +2951,7 @@ mod test {
 
         // Test route without VLAN ID
         let route_no_vlan = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: IpAddr::V4(Ipv4Addr::from_str("198.51.100.1").unwrap()),
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -2980,7 +2959,7 @@ mod test {
 
         // Test route with VLAN ID
         let route_with_vlan = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: IpAddr::V4(Ipv4Addr::from_str("198.51.100.2").unwrap()),
             vlan_id: Some(4094), // Maximum VLAN ID
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -3191,7 +3170,7 @@ mod test {
         use mg_api_types::rdb::{
             DEFAULT_RIB_PRIORITY_BGP, DEFAULT_RIB_PRIORITY_STATIC,
         };
-        use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+        use oxnet::{Ipv4Net, Ipv6Net};
 
         let db = get_test_db();
 
@@ -3200,7 +3179,7 @@ mod test {
         let prefix4 =
             Ipv4Net::new_unchecked(Ipv4Addr::from_str("10.0.0.0").unwrap(), 24);
         let static_key4 = StaticRouteKey {
-            prefix: IpNet::V4(prefix4),
+            prefix: prefix4.into(),
             nexthop: nexthop4,
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -3208,19 +3187,19 @@ mod test {
         db.add_static_routes(&[static_key4]).unwrap();
 
         // Verify path starts not-shutdown.
-        let paths = db.get_prefix_paths(&IpNet::V4(prefix4));
+        let paths = db.get_prefix_paths(&prefix4.into());
         assert_eq!(paths.len(), 1);
         assert!(!paths[0].shutdown, "static v4 path should start active");
 
         // Shut it down.
         db.set_nexthop_shutdown(nexthop4, true);
-        let paths = db.get_prefix_paths(&IpNet::V4(prefix4));
+        let paths = db.get_prefix_paths(&prefix4.into());
         assert_eq!(paths.len(), 1);
         assert!(paths[0].shutdown, "static v4 path should be shutdown");
 
         // Bring it back up.
         db.set_nexthop_shutdown(nexthop4, false);
-        let paths = db.get_prefix_paths(&IpNet::V4(prefix4));
+        let paths = db.get_prefix_paths(&prefix4.into());
         assert_eq!(paths.len(), 1);
         assert!(!paths[0].shutdown, "static v4 path should be active again");
 
@@ -3231,7 +3210,7 @@ mod test {
             48,
         );
         let static_key6 = StaticRouteKey {
-            prefix: IpNet::V6(prefix6),
+            prefix: prefix6.into(),
             nexthop: nexthop6,
             vlan_id: None,
             rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
@@ -3239,19 +3218,19 @@ mod test {
         db.add_static_routes(&[static_key6]).unwrap();
 
         db.set_nexthop_shutdown(nexthop6, true);
-        let paths = db.get_prefix_paths(&IpNet::V6(prefix6));
+        let paths = db.get_prefix_paths(&prefix6.into());
         assert_eq!(paths.len(), 1);
         assert!(paths[0].shutdown, "static v6 path should be shutdown");
 
         db.set_nexthop_shutdown(nexthop6, false);
-        let paths = db.get_prefix_paths(&IpNet::V6(prefix6));
+        let paths = db.get_prefix_paths(&prefix6.into());
         assert_eq!(paths.len(), 1);
         assert!(!paths[0].shutdown, "static v6 path should be active again");
 
         // --- IPv4 BGP path ---
         let bgp_nexthop =
             IpAddr::V4(Ipv4Addr::from_str("203.0.113.1").unwrap());
-        let bgp_prefix = IpNet::V4(Ipv4Net::new_unchecked(
+        let bgp_prefix = RibPrefixFamily::from(Ipv4Net::new_unchecked(
             Ipv4Addr::from_str("172.16.0.0").unwrap(),
             16,
         ));
@@ -3371,29 +3350,48 @@ mod test {
         }
     }
 
-    fn seed_raw_static_routes(
-        persistent: &sled::Db,
-        routes: &[StaticRouteKey],
-    ) {
-        for route in routes {
-            let tree = match route.prefix {
+    fn static_json(prefix: &str, nexthop: &str) -> String {
+        format!(
+            r#"{{"prefix":"{prefix}","nexthop":"{nexthop}","vlan_id":null,"rib_priority":0}}"#
+        )
+    }
+
+    fn seed_raw_static_routes(persistent: &sled::Db, routes: &[(&str, &str)]) {
+        for (prefix, nexthop) in routes {
+            let tree = match prefix.parse::<IpNet>().unwrap() {
                 IpNet::V4(_) => STATIC4_ROUTES,
                 IpNet::V6(_) => STATIC6_ROUTES,
             };
             persistent
                 .open_tree(tree)
                 .unwrap()
-                .insert(serde_json::to_string(route).unwrap(), "")
+                .insert(static_json(prefix, nexthop), "")
                 .unwrap();
         }
+    }
+
+    fn raw_static_keys(persistent: &sled::Db) -> Vec<String> {
+        let mut keys = Vec::new();
+        for tree in [STATIC4_ROUTES, STATIC6_ROUTES] {
+            for item in persistent.open_tree(tree).unwrap().iter() {
+                let (key, _) = item.unwrap();
+                keys.push(String::from_utf8(key.to_vec()).unwrap());
+            }
+        }
+        keys.sort();
+        keys
     }
 
     fn nexthops(paths: Vec<Path>) -> BTreeSet<IpAddr> {
         paths.into_iter().map(|path| path.nexthop).collect()
     }
 
+    fn rib_prefix(net: &str) -> RibPrefixFamily {
+        RibPrefixFamily::new(net.parse().unwrap())
+    }
+
     #[test]
-    fn test_normalize_static_routes_legacy_keys() {
+    fn test_clear_static_route_host_bits_legacy_keys() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().to_str().unwrap();
         {
@@ -3401,17 +3399,27 @@ mod test {
             seed_raw_static_routes(
                 &persistent,
                 &[
-                    static_key("10.0.0.1/24", "192.168.1.1"),
-                    static_key("10.0.0.5/24", "192.168.1.1"),
-                    static_key("10.0.0.9/24", "192.168.1.2"),
-                    static_key("2001:db8::1/64", "fe80::1"),
-                    static_key("172.16.0.0/16", "192.168.1.1"),
+                    ("10.0.0.1/24", "192.168.1.1"),
+                    ("10.0.0.5/24", "192.168.1.1"),
+                    ("10.0.0.9/24", "192.168.1.2"),
+                    ("2001:db8::1/64", "fe80::1"),
+                    ("172.16.0.0/16", "192.168.1.1"),
+                    ("172.16.5.5/16", "192.168.1.1"),
                 ],
             );
             persistent.flush().unwrap();
         }
 
         let db = Db::new(path, init_file_logger("rib.log")).unwrap();
+
+        let mut expected = vec![
+            static_json("10.0.0.0/24", "192.168.1.1"),
+            static_json("10.0.0.0/24", "192.168.1.2"),
+            static_json("2001:db8::/64", "fe80::1"),
+            static_json("172.16.0.0/16", "192.168.1.1"),
+        ];
+        expected.sort();
+        assert_eq!(raw_static_keys(&db.persistent), expected);
 
         let persisted: BTreeSet<_> =
             db.get_static(None).unwrap().into_iter().collect();
@@ -3435,19 +3443,36 @@ mod test {
             ])
         );
         assert_eq!(
-            nexthops(db.get_prefix_paths(&"10.0.0.0/24".parse().unwrap())),
+            nexthops(db.get_prefix_paths(&rib_prefix("10.0.0.0/24"))),
             BTreeSet::from([
                 "192.168.1.1".parse().unwrap(),
                 "192.168.1.2".parse().unwrap(),
             ])
         );
         assert_eq!(
-            nexthops(db.get_prefix_paths(&"2001:db8::/64".parse().unwrap())),
+            nexthops(db.get_prefix_paths(&rib_prefix("2001:db8::/64"))),
             BTreeSet::from(["fe80::1".parse().unwrap()])
         );
         assert_eq!(
-            nexthops(db.get_prefix_paths(&"172.16.0.0/16".parse().unwrap())),
+            nexthops(db.get_prefix_paths(&rib_prefix("172.16.0.0/16"))),
             BTreeSet::from(["192.168.1.1".parse().unwrap()])
+        );
+
+        db.remove_static_routes(&[static_key("10.0.0.0/24", "192.168.1.1")])
+            .unwrap();
+        expected.retain(|k| *k != static_json("10.0.0.0/24", "192.168.1.1"));
+        assert_eq!(raw_static_keys(&db.persistent), expected);
+        assert_eq!(
+            nexthops(db.get_prefix_paths(&rib_prefix("10.0.0.0/24"))),
+            BTreeSet::from(["192.168.1.2".parse().unwrap()])
+        );
+
+        drop(db);
+        let db = Db::new(path, init_file_logger("rib.log")).unwrap();
+        assert_eq!(raw_static_keys(&db.persistent), expected);
+        assert_eq!(
+            nexthops(db.get_prefix_paths(&rib_prefix("10.0.0.0/24"))),
+            BTreeSet::from(["192.168.1.2".parse().unwrap()])
         );
     }
 
@@ -3455,7 +3480,7 @@ mod test {
     fn test_remove_static_routes_with_host_bits() {
         let db = get_test_db();
         let route = static_key("192.0.2.17/24", "198.51.100.1");
-        let prefix = "192.0.2.0/24".parse().unwrap();
+        let prefix = rib_prefix("192.0.2.0/24");
 
         db.add_static_routes(&[route]).unwrap();
         assert_eq!(
@@ -3473,13 +3498,128 @@ mod test {
     }
 
     #[test]
-    fn test_remove_static_routes_legacy_key() {
+    fn test_static_route_key_json_compat() {
+        let legacy_v4 = r#"{"prefix":"10.0.0.0/24","nexthop":"192.168.1.1","vlan_id":100,"rib_priority":1}"#;
+        let legacy_v6 = r#"{"prefix":"2001:db8::/64","nexthop":"fe80::1","vlan_id":null,"rib_priority":0}"#;
+
+        for legacy in [legacy_v4, legacy_v6] {
+            let key: StaticRouteKey = serde_json::from_str(legacy).unwrap();
+            let written = serde_json::to_string(&key).unwrap();
+            assert_eq!(written, legacy);
+        }
+
+        let key = StaticRouteKey {
+            prefix: "10.0.0.0/24".parse().unwrap(),
+            nexthop: "192.168.1.1".parse().unwrap(),
+            vlan_id: Some(100),
+            rib_priority: 1,
+        };
+        assert_eq!(serde_json::to_string(&key).unwrap(), legacy_v4);
+
+        let host_bits = r#"{"prefix":"10.0.0.7/24","nexthop":"192.168.1.1","vlan_id":100,"rib_priority":1}"#;
+        let cleared: StaticRouteKey = serde_json::from_str(host_bits).unwrap();
+        assert_eq!(cleared, key);
+        assert_eq!(serde_json::to_string(&cleared).unwrap(), legacy_v4);
+    }
+
+    #[test]
+    fn test_bgp_prefixes_with_host_bits() {
+        use mg_api_types::bgp::peer::PeerId;
+        use mg_api_types::rdb::DEFAULT_RIB_PRIORITY_BGP;
+        use mg_api_types::rdb::path::BgpPathProperties;
+
         let db = get_test_db();
-        let route = static_key("192.0.2.17/24", "198.51.100.1");
-        seed_raw_static_routes(&db.persistent, &[route]);
+        let (tx, rx) = mpsc::channel();
+        db.watch("test".to_string(), tx);
 
-        db.remove_static_routes(&[route]).unwrap();
+        let nexthop: IpAddr = "203.0.113.1".parse().unwrap();
+        let peer = PeerId::Ip(nexthop);
+        let path = Path {
+            nexthop,
+            nexthop_interface: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_BGP,
+            shutdown: false,
+            bgp: Some(BgpPathProperties {
+                origin_as: 65001,
+                peer: peer.clone(),
+                id: 1,
+                med: None,
+                local_pref: Some(100),
+                as_path: vec![65001],
+                stale: None,
+            }),
+            vlan_id: None,
+        };
 
-        assert!(db.get_static(None).unwrap().is_empty());
+        for (added, cleared, other, removed, subnet) in [
+            (
+                "10.1.2.3/16",
+                "10.1.0.0/16",
+                "10.1.255.255/16",
+                "10.1.9.9/16",
+                "10.1.0.0/24",
+            ),
+            (
+                "2001:db8:1::1/48",
+                "2001:db8:1::/48",
+                "2001:db8:1:ffff::/48",
+                "2001:db8:1:9::9/48",
+                "2001:db8:1::/64",
+            ),
+        ] {
+            let cleared_net: IpNet = cleared.parse().unwrap();
+
+            db.add_bgp_prefixes(&[rib_prefix(added)], path.clone());
+            let notification = rx.try_recv().expect("adding a prefix notifies");
+            assert_eq!(
+                notification.changed,
+                BTreeSet::from([rib_prefix(cleared)])
+            );
+            assert_eq!(
+                notification
+                    .changed
+                    .iter()
+                    .map(RibPrefixFamily::net)
+                    .collect::<Vec<_>>(),
+                vec![cleared_net]
+            );
+            assert_eq!(
+                db.full_rib(None)
+                    .into_keys()
+                    .map(IpNet::from)
+                    .collect::<Vec<_>>(),
+                vec![cleared_net]
+            );
+
+            for query in [added, cleared, other] {
+                let prefix = rib_prefix(query);
+                assert_eq!(
+                    nexthops(db.get_prefix_paths(&prefix)),
+                    BTreeSet::from([nexthop])
+                );
+                assert_eq!(
+                    nexthops(db.get_selected_prefix_paths(&prefix)),
+                    BTreeSet::from([nexthop])
+                );
+            }
+            assert!(db.get_prefix_paths(&rib_prefix(subnet)).is_empty());
+
+            db.remove_bgp_prefixes(&[rib_prefix(removed)], &peer);
+            let notification =
+                rx.try_recv().expect("removing a prefix notifies");
+            assert_eq!(
+                notification
+                    .changed
+                    .iter()
+                    .map(RibPrefixFamily::net)
+                    .collect::<Vec<_>>(),
+                vec![cleared_net]
+            );
+            assert!(db.get_prefix_paths(&rib_prefix(cleared)).is_empty());
+            assert!(
+                db.get_selected_prefix_paths(&rib_prefix(added)).is_empty()
+            );
+            assert!(db.full_rib(None).is_empty());
+        }
     }
 }

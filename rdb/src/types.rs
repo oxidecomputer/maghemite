@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::error::Error;
+use crate::rib::RibPrefixFamily;
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -72,20 +73,12 @@ impl From<StaticRouteKey> for Path {
     }
 }
 
+/// A static route key whose prefix ignores host bits.
 #[derive(
-    Copy,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    Debug,
+    Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug,
 )]
 pub struct StaticRouteKey {
-    pub prefix: IpNet,
+    pub prefix: RibPrefixFamily,
     pub nexthop: IpAddr,
     pub vlan_id: Option<u16>,
     pub rib_priority: u8,
@@ -285,30 +278,32 @@ pub struct Policy {
 
 #[derive(Clone, Default, Debug)]
 pub struct PrefixChangeNotification {
-    pub changed: BTreeSet<IpNet>,
+    pub changed: BTreeSet<RibPrefixFamily>,
 }
 
-impl From<IpNet> for PrefixChangeNotification {
-    fn from(value: IpNet) -> Self {
+impl From<RibPrefixFamily> for PrefixChangeNotification {
+    fn from(value: RibPrefixFamily) -> Self {
         Self {
             changed: BTreeSet::from([value]),
         }
     }
 }
 
+impl From<IpNet> for PrefixChangeNotification {
+    fn from(value: IpNet) -> Self {
+        RibPrefixFamily::from(value).into()
+    }
+}
+
 impl From<Ipv4Net> for PrefixChangeNotification {
     fn from(value: Ipv4Net) -> Self {
-        Self {
-            changed: BTreeSet::from([value.into()]),
-        }
+        RibPrefixFamily::from(value).into()
     }
 }
 
 impl From<Ipv6Net> for PrefixChangeNotification {
     fn from(value: Ipv6Net) -> Self {
-        Self {
-            changed: BTreeSet::from([value.into()]),
-        }
+        RibPrefixFamily::from(value).into()
     }
 }
 

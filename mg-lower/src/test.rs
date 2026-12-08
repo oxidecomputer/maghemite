@@ -7,7 +7,7 @@ use dpd_client::types::{
 };
 use mg_api_types::rdb::path::Path;
 use oxnet::{IpNet, Ipv4Net};
-use rdb::Rib;
+use rdb::{Rib, RibPrefixFamily};
 
 use crate::dendrite::get_routes_for_prefix;
 use crate::platform::test::{TestDdm, TestDpd, TestSwitchZone};
@@ -397,7 +397,8 @@ async fn sync_v4_over_v6_idempotent() {
         });
 
         let log = util::test::logger();
-        let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefixFamily =
+            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
         // First sync — installs the route.
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
@@ -473,7 +474,8 @@ async fn sync_v4_over_v6_removal() {
         let rib = Rib::default();
 
         let log = util::test::logger();
-        let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefixFamily =
+            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
             .expect("sync_prefix");
@@ -575,7 +577,8 @@ async fn sync_mixed_v4_and_v4_over_v6() {
         });
 
         let log = util::test::logger();
-        let prefix: IpNet = "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefixFamily =
+            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
 
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
             .expect("sync_prefix");

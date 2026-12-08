@@ -10,11 +10,11 @@
 
 use mg_api_types::rdb::path::Path;
 use mg_api_types::rdb::rib::ProtocolFilter;
-use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+use oxnet::{Ipv4Net, Ipv6Net};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Runtime IPv4+IPv6 routing-information-base shape.
-pub type Rib = BTreeMap<IpNet, BTreeSet<Path>>;
+pub type Rib = BTreeMap<RibPrefixFamily, BTreeSet<Path>>;
 /// Runtime IPv4-only RIB.
 pub(crate) type Rib4 = BTreeMap<RibPrefix<Ipv4Net>, BTreeSet<Path>>;
 /// Runtime IPv6-only RIB.
@@ -22,7 +22,7 @@ pub(crate) type Rib6 = BTreeMap<RibPrefix<Ipv6Net>, BTreeSet<Path>>;
 
 mod prefix;
 
-pub(crate) use prefix::{RibNet, RibPrefix, RibPrefixFamily};
+pub use prefix::{HostBitsSet, RibNet, RibPrefix, RibPrefixFamily};
 
 /// Extension methods on [`Rib`] that don't fit on the underlying `BTreeMap`.
 ///
@@ -68,7 +68,9 @@ impl RibExt for Rib {
 
     fn into_latest_api_rib(self) -> mg_api_types::rib::Rib {
         mg_api_types::rib::Rib(
-            self.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+            self.into_iter()
+                .map(|(k, v)| (k.net().to_string(), v))
+                .collect(),
         )
     }
 }
