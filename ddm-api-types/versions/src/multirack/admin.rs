@@ -6,7 +6,8 @@ use oxnet::Ipv6Net;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::net::Ipv6Addr;
+use std::net::{AddrParseError, Ipv6Addr};
+use std::str::FromStr;
 
 /// The prefix used to summarize the underlay space of a rack.
 #[derive(
@@ -16,9 +17,9 @@ pub struct RackPrefix {
     pub prefix: Ipv6Net,
 }
 
-/// Why an `Ipv6Addr` cannot be an [`UnderlayAddress`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum UnderlayAddressError {
+/// Why an `Ipv6Addr` cannot be an [`UnderlayIpv6Addr`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UnderlayIpv6AddrError {
     #[error("underlay address must not be unspecified")]
     UnspecifiedAddress,
     #[error("underlay address must not be loopback")]
@@ -27,6 +28,8 @@ pub enum UnderlayAddressError {
     MulticastAddress(Ipv6Addr),
     #[error("underlay address must not be link-local {0}")]
     LinkLocalAddress(Ipv6Addr),
+    #[error("IP address failed to parse")]
+    AddrParse(#[from] AddrParseError),
 }
 
 /// The underlay address of this router, used as the source address of the
@@ -35,26 +38,36 @@ pub enum UnderlayAddressError {
 /// Must be a routable unicast address: not unspecified, loopback, multicast,
 /// or link-local.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    JsonSchema,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
 )]
 #[serde(try_from = "Ipv6Addr", into = "Ipv6Addr")]
-pub struct UnderlayAddress(Ipv6Addr);
+pub struct UnderlayIpv6Addr(Ipv6Addr);
 
-impl UnderlayAddress {
+impl UnderlayIpv6Addr {
     /// Returns an error unless `address` is a routable unicast address: not
     /// unspecified, loopback, multicast, or link-local.
-    pub fn new(address: Ipv6Addr) -> Result<Self, UnderlayAddressError> {
+    pub fn new(address: Ipv6Addr) -> Result<Self, UnderlayIpv6AddrError> {
         if address.is_unspecified() {
-            return Err(UnderlayAddressError::UnspecifiedAddress);
+            return Err(UnderlayIpv6AddrError::UnspecifiedAddress);
         }
         if address.is_loopback() {
-            return Err(UnderlayAddressError::LoopbackAddress);
+            return Err(UnderlayIpv6AddrError::LoopbackAddress);
         }
         if address.is_multicast() {
-            return Err(UnderlayAddressError::MulticastAddress(address));
+            return Err(UnderlayIpv6AddrError::MulticastAddress(address));
         }
         if address.is_unicast_link_local() {
-            return Err(UnderlayAddressError::LinkLocalAddress(address));
+            return Err(UnderlayIpv6AddrError::LinkLocalAddress(address));
         }
         Ok(Self(address))
     }
@@ -64,16 +77,30 @@ impl UnderlayAddress {
     }
 }
 
-impl TryFrom<Ipv6Addr> for UnderlayAddress {
-    type Error = UnderlayAddressError;
+impl TryFrom<Ipv6Addr> for UnderlayIpv6Addr {
+    type Error = UnderlayIpv6AddrError;
     fn try_from(address: Ipv6Addr) -> Result<Self, Self::Error> {
         Self::new(address)
     }
 }
 
-impl From<UnderlayAddress> for Ipv6Addr {
-    fn from(address: UnderlayAddress) -> Self {
+impl From<UnderlayIpv6Addr> for Ipv6Addr {
+    fn from(address: UnderlayIpv6Addr) -> Self {
         address.0
+    }
+}
+
+impl std::fmt::Display for UnderlayIpv6Addr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for UnderlayIpv6Addr {
+    type Err = UnderlayIpv6AddrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s.parse()?)
     }
 }
 

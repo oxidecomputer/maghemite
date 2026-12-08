@@ -93,6 +93,7 @@ impl DendriteBackend {
                         dest,
                         gw: t.tgt_ip,
                         ifname: ifname_for_port_link(&t.port_id, &t.link_id),
+                        src: None,
                     })
             }));
 

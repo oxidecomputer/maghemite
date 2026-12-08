@@ -15,7 +15,6 @@ use crate::sm::{
     SmContext,
 };
 use crate::{err, inf, wrn};
-use ddm_api_types::admin::PrefixKind;
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
 use ddm_protocol::{v2, v3};
@@ -475,22 +474,22 @@ async fn pull_handler_common(
     if ctx.tx_allowances.redistributed_routes {
         for route in &ctx.ctx.db.imported_underlay() {
             // don't redistribute prefixes to their originators
-            if route.nexthop == ctx.peer.addr {
+            if route.vector.nexthop == ctx.peer.addr {
                 continue;
             }
             let mut pv = v3::PathVector {
-                destination: route.destination,
+                destination: route.vector.destination,
                 path: route.path.clone(),
             };
             pv.path.push(ctx.ctx.router_id.clone());
             underlay.insert(pv);
         }
         for route in &ctx.ctx.db.imported_bootstrap() {
-            if route.nexthop == ctx.peer.addr {
+            if route.vector.nexthop == ctx.peer.addr {
                 continue;
             }
             let mut pv = v3::PathVector {
-                destination: route.destination,
+                destination: route.vector.destination,
                 path: route.path.clone(),
             };
             pv.path.push(ctx.ctx.router_id.clone());
@@ -658,7 +657,17 @@ fn handle_underlay_update(
     peer: &PeerIdentity,
 ) {
     let v3::UnderlayUpdate { announce, withdraw } = underlay;
-    handle_prefix_update(ctx, peer, PrefixKind::Underlay, announce, withdraw)
+    let addrobj_name = &ctx.config.addrobj_name;
+    let announce = announce
+        .iter()
+        .map(|pv| Route::received(pv, peer.addr, addrobj_name))
+        .collect();
+    let withdraw = withdraw
+        .iter()
+        .map(|pv| Route::received(pv, peer.addr, addrobj_name))
+        .collect();
+    ctx.db.import_underlay(&announce);
+    ctx.db.delete_underlay_import(&withdraw);
 }
 
 // Handler for bootstrap routes in a received Update.
@@ -668,44 +677,15 @@ fn handle_bootstrap_update(
     peer: &PeerIdentity,
 ) {
     let v3::BootstrapUpdate { announce, withdraw } = bootstrap;
-    handle_prefix_update(ctx, peer, PrefixKind::Bootstrap, announce, withdraw)
-}
-
-// Common handler for underlay and bootstrap (non-tunnel) routes in a received
-// Update.
-fn handle_prefix_update(
-    ctx: &SmContext,
-    peer: &PeerIdentity,
-    kind: PrefixKind,
-    announce: &HashSet<v3::PathVector>,
-    withdraw: &HashSet<v3::PathVector>,
-) {
-    let db = &ctx.db;
-
-    let mut import = HashSet::new();
-    for prefix in announce {
-        import.insert(Route {
-            destination: prefix.destination,
-            nexthop: peer.addr,
-            addrobj_name: ctx.config.addrobj_name.clone(),
-            path: prefix.path.clone(),
-            kind,
-        });
-    }
-    match kind {
-        PrefixKind::Underlay => db.import_underlay(&import),
-        PrefixKind::Bootstrap => db.import_bootstrap(&import),
-    }
-
-    let mut delete = HashSet::new();
-    for prefix in withdraw {
-        delete.insert(Route {
-            destination: prefix.destination,
-            nexthop: peer.addr,
-            addrobj_name: ctx.config.addrobj_name.clone(),
-            path: prefix.path.clone(),
-            kind,
-        });
-    }
-    db.delete_import(kind, &delete);
+    let addrobj_name = &ctx.config.addrobj_name;
+    let announce = announce
+        .iter()
+        .map(|pv| Route::received(pv, peer.addr, addrobj_name))
+        .collect();
+    let withdraw = withdraw
+        .iter()
+        .map(|pv| Route::received(pv, peer.addr, addrobj_name))
+        .collect();
+    ctx.db.import_bootstrap(&announce);
+    ctx.db.delete_bootstrap_import(&withdraw);
 }

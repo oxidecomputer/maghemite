@@ -2,12 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use ddm_api_types::admin::{PrefixKind, UnderlayAddress};
+use ddm_api_types::admin::UnderlayIpv6Addr;
 use ddm_api_types::net::TunnelOrigin;
 use ddm_protocol::v3::{self, PathVector};
 use oxnet::{IpNet, Ipv6Net};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::net::Ipv6Addr;
@@ -51,7 +49,7 @@ pub struct Db {
 
 // All state is held in memory only. Sled-agent's DDM reconciler re-advertises
 // underlay prefixes, mg-lower re-advertises tunnel endpoints.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct DbData {
     pub imported_underlay: HashSet<Route>,
     pub imported_bootstrap: HashSet<Route>,
@@ -61,7 +59,25 @@ pub struct DbData {
     pub originated_bootstrap: HashSet<Ipv6Net>,
     pub originated_tunnel: HashSet<TunnelOrigin>,
     pub rack_prefix: Option<Ipv6Net>,
-    pub underlay_addr: Option<UnderlayAddress>,
+    pub underlay_addr: Option<UnderlayIpv6Addr>,
+    pub bootstrap_addr: UnderlayIpv6Addr,
+}
+
+impl DbData {
+    pub fn new(bootstrap_addr: UnderlayIpv6Addr) -> Self {
+        Self {
+            imported_underlay: HashSet::new(),
+            imported_bootstrap: HashSet::new(),
+            imported_tunnel: HashSet::new(),
+            external_peers: BTreeSet::new(),
+            originated_underlay: HashSet::new(),
+            originated_bootstrap: HashSet::new(),
+            originated_tunnel: HashSet::new(),
+            rack_prefix: None,
+            underlay_addr: None,
+            bootstrap_addr,
+        }
+    }
 }
 
 const _: () = {
@@ -70,9 +86,11 @@ const _: () = {
 };
 
 impl Db {
-    pub fn new() -> Self {
+    pub fn new(bootstrap_addr: UnderlayIpv6Addr) -> Self {
         Self {
-            data: DbDataSender::new(watch::Sender::new(DbData::default())),
+            data: DbDataSender::new(watch::Sender::new(DbData::new(
+                bootstrap_addr,
+            ))),
         }
     }
 
@@ -108,14 +126,14 @@ impl Db {
     /// Imported underlay routes learned from the peer at `nexthop`.
     pub fn imported_underlay_from(&self, nexthop: Ipv6Addr) -> HashSet<Route> {
         self.imported_matching::<Route>(self.imported_underlay(), |r| {
-            r.nexthop == nexthop
+            r.vector.nexthop == nexthop
         })
     }
 
     /// Imported bootstrap routes learned from the peer at `nexthop`.
     pub fn imported_bootstrap_from(&self, nexthop: Ipv6Addr) -> HashSet<Route> {
         self.imported_matching::<Route>(self.imported_bootstrap(), |r| {
-            r.nexthop == nexthop
+            r.vector.nexthop == nexthop
         })
     }
 
@@ -145,7 +163,10 @@ impl Db {
     /// The number of imported underlay routes learned from the peer at
     /// `nexthop`.
     pub fn imported_underlay_count_from(&self, nexthop: Ipv6Addr) -> usize {
-        self.imported_count(|d| &d.imported_underlay, |r| r.nexthop == nexthop)
+        self.imported_count(
+            |d| &d.imported_underlay,
+            |r| r.vector.nexthop == nexthop,
+        )
     }
 
     /// The number of imported tunnel routes learned from the peer at
@@ -172,13 +193,24 @@ impl Db {
             .send_modify(|d| d.imported_tunnel.extend(r.clone()));
     }
 
-    /// Delete imported routes of `kind` from the local DB.
-    pub fn delete_import(&self, kind: PrefixKind, routes: &HashSet<Route>) {
+    /// Delete imported underlay routes from the local DB.
+    pub fn delete_underlay_import(&self, routes: &HashSet<Route>) {
+        self.delete_import(routes, |d| &mut d.imported_underlay);
+    }
+
+    /// Delete imported bootstrap routes from the local DB.
+    pub fn delete_bootstrap_import(&self, routes: &HashSet<Route>) {
+        self.delete_import(routes, |d| &mut d.imported_bootstrap);
+    }
+
+    /// Delete `routes` from the imported set `imported` selects.
+    fn delete_import(
+        &self,
+        routes: &HashSet<Route>,
+        imported: impl FnOnce(&mut DbData) -> &mut HashSet<Route>,
+    ) {
         self.data.send_modify(|d| {
-            let imported = match kind {
-                PrefixKind::Underlay => &mut d.imported_underlay,
-                PrefixKind::Bootstrap => &mut d.imported_bootstrap,
-            };
+            let imported = imported(d);
             for r in routes {
                 imported.remove(r);
             }
@@ -283,12 +315,12 @@ impl Db {
     }
 
     /// The underlay address of this router, if one is set.
-    pub fn underlay_addr(&self) -> Option<UnderlayAddress> {
+    pub fn underlay_addr(&self) -> Option<UnderlayIpv6Addr> {
         self.data.borrow().underlay_addr
     }
 
     /// Set or clear the underlay address of this router.
-    pub fn set_underlay_addr(&self, addr: Option<UnderlayAddress>) {
+    pub fn set_underlay_addr(&self, addr: Option<UnderlayIpv6Addr>) {
         self.data.send_modify(|d| d.underlay_addr = addr);
     }
 
@@ -304,7 +336,7 @@ impl Db {
         let mut tunnel_removed = HashSet::new();
         self.data.send_modify(|d| {
             for x in &d.imported_underlay {
-                if x.nexthop == nexthop {
+                if x.vector.nexthop == nexthop {
                     underlay_removed.insert(x.clone());
                 }
             }
@@ -313,7 +345,7 @@ impl Db {
             }
 
             for x in &d.imported_bootstrap {
-                if x.nexthop == nexthop {
+                if x.vector.nexthop == nexthop {
                     bootstrap_removed.insert(x.clone());
                 }
             }
@@ -344,28 +376,61 @@ impl Db {
     }
 }
 
-impl Default for Db {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct Route {
+/// Where an imported route forwards to. Many paths can share one vector.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Vector {
     pub destination: Ipv6Net,
     pub nexthop: Ipv6Addr,
     /// The address object of the session the route was learned on.
     pub addrobj_name: String,
+}
+
+#[cfg(feature = "backend")]
+impl Vector {
+    /// The dataplane route for this vector, sourced from `src` if given.
+    pub fn lower(&self, src: Option<UnderlayIpv6Addr>) -> ddm_lower::Route {
+        ddm_lower::Route::new(
+            self.destination,
+            self.nexthop,
+            ddm_lower::InterfaceName::from_addrobj_name(&self.addrobj_name),
+            src,
+        )
+    }
+}
+
+/// An underlay or bootstrap route imported from a peer: one path along a
+/// vector. Its kind is the set it is stored in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Route {
+    pub vector: Vector,
+    /// The routers the route was advertised through, starting with its
+    /// originator and ending with the peer it was learned from.
     pub path: Vec<String>,
-    pub kind: PrefixKind,
+}
+
+impl Route {
+    /// The route `pv` as received from the peer at `nexthop` over the session
+    /// on `addrobj_name`.
+    pub fn received(
+        pv: &PathVector,
+        nexthop: Ipv6Addr,
+        addrobj_name: &str,
+    ) -> Self {
+        Self {
+            vector: Vector {
+                destination: pv.destination,
+                nexthop,
+                addrobj_name: addrobj_name.to_string(),
+            },
+            path: pv.path.clone(),
+        }
+    }
 }
 
 impl From<Route> for PathVector {
     fn from(val: Route) -> Self {
         Self {
-            destination: val.destination,
+            destination: val.vector.destination,
             path: val.path,
         }
     }
@@ -402,23 +467,6 @@ impl TunnelRoute {
 impl From<TunnelRoute> for v3::TunnelOrigin {
     fn from(val: TunnelRoute) -> Self {
         val.origin.to_wire(val.path)
-    }
-}
-
-impl From<Route> for ddm_api_types::admin::LearnedPrefix {
-    fn from(val: Route) -> Self {
-        let Route {
-            destination,
-            nexthop: _,
-            addrobj_name: _,
-            path,
-            kind,
-        } = val;
-        Self {
-            kind,
-            prefix: destination,
-            path,
-        }
     }
 }
 
@@ -532,40 +580,37 @@ mod test {
     use pretty_assertions::assert_eq;
     use std::collections::HashSet;
 
-    fn route(
-        kind: PrefixKind,
-        destination: &str,
-        nexthop: &str,
-        path: &[&str],
-    ) -> Route {
+    fn route(destination: &str, nexthop: &str, path: &[&str]) -> Route {
         Route {
-            destination: destination.parse().unwrap(),
-            nexthop: nexthop.parse().unwrap(),
-            addrobj_name: "tfportrear0_0/ll".to_string(),
+            vector: Vector {
+                destination: destination.parse().unwrap(),
+                nexthop: nexthop.parse().unwrap(),
+                addrobj_name: "tfportrear0_0/ll".to_string(),
+            },
             path: path.iter().map(|x| x.to_string()).collect(),
-            kind,
         }
     }
 
     // Deleting routes of one kind leaves routes of the other kind alone, even
-    // on the same (destination, nexthop) vector.
+    // on the same vector.
     #[test]
     fn delete_import_only_removes_routes_of_its_kind() {
-        use PrefixKind::{Bootstrap, Underlay};
-        let db = Db::new();
-        let x1 = route(Underlay, "fd00:1::/64", "fe80::a", &["p"]);
-        let x2 = route(Underlay, "fd00:1::/64", "fe80::a", &["q", "p"]);
-        let y = route(Underlay, "fd00:2::/64", "fe80::a", &["p"]);
-        // A bootstrap route on the same vector as y.
-        let z = route(Bootstrap, "fd00:2::/64", "fe80::a", &["p"]);
+        let db = Db::new(
+            UnderlayIpv6Addr::new("fd00:b::1".parse().unwrap()).unwrap(),
+        );
+        let x1 = route("fd00:1::/64", "fe80::a", &["p"]);
+        let x2 = route("fd00:1::/64", "fe80::a", &["q", "p"]);
+        let y = route("fd00:2::/64", "fe80::a", &["p"]);
+        // A bootstrap route equal to y.
+        let z = y.clone();
         db.import_underlay(&HashSet::from([x1.clone(), x2.clone(), y.clone()]));
         db.import_bootstrap(&HashSet::from([z.clone()]));
 
-        db.delete_import(Underlay, &HashSet::from([x1, y]));
+        db.delete_underlay_import(&HashSet::from([x1, y]));
         assert_eq!(db.imported_underlay(), HashSet::from([x2.clone()]));
         assert_eq!(db.imported_bootstrap(), HashSet::from([z.clone()]));
 
-        db.delete_import(Bootstrap, &HashSet::from([z]));
+        db.delete_bootstrap_import(&HashSet::from([z]));
         assert_eq!(db.imported_underlay(), HashSet::from([x2]));
         assert!(db.imported_bootstrap().is_empty());
     }

@@ -12,10 +12,11 @@ use ddm::defaults::{
 };
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use ddm::reconciler::{ServerReconciler, TransitReconciler};
+use ddm::sm::StateMachine;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
-use ddm::sm::{Interface, InterfaceState};
-use ddm::sm::{SmContext, StateMachine};
+use ddm::sm::{Interface, InterfaceState, SmContext};
 use ddm_api_types::DEFAULT_ADMIN_PORT;
+use ddm_api_types::admin::UnderlayIpv6Addr;
 use ddm_api_types::db::RouterKind;
 use mg_common::lock;
 use signal::handle_signals;
@@ -145,7 +146,7 @@ struct Arg {
     /// The local IP corresponding to the Bootstrap network.
     /// Used as the RTA_SRC for Bootstrap routes installed into Illumos.
     #[arg(long)]
-    bootstrap_addr: Ipv6Addr,
+    bootstrap_addr: UnderlayIpv6Addr,
 }
 
 fn main() {
@@ -162,7 +163,7 @@ async fn run() {
         .await
         .expect("set up refresh signal handler");
 
-    let db = Db::new();
+    let db = Db::new(arg.bootstrap_addr);
 
     let rt = Arc::new(tokio::runtime::Handle::current());
     let hostname = hostname::get()
@@ -217,7 +218,6 @@ async fn run() {
         peers,
         stats_handler: Arc::new(Mutex::new(None)),
         router_kind: arg.kind,
-        bootstrap_addr: arg.bootstrap_addr,
         tunables: Tunables {
             solicit_interval: Duration::from_millis(arg.solicit_interval),
             expire_threshold: Duration::from_millis(arg.expire_threshold),
@@ -327,7 +327,6 @@ fn start_state_machines(
             tx: tx.clone(),
             log: log.clone(),
             router_id: router_id.to_string(),
-            bootstrap_addr: arg.bootstrap_addr,
             rt: rt.clone(),
             iface: Interface::new(InterfaceState::default()),
             stats: Arc::new(ddm::sm::SessionStats::default()),

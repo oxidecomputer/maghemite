@@ -21,7 +21,7 @@ progenitor::generate_api!(
         LearnedPrefix = ddm_api_types_versions::latest::admin::LearnedPrefix,
         OriginatedPrefix = ddm_api_types_versions::latest::admin::OriginatedPrefix,
         PrefixKind = ddm_api_types_versions::latest::admin::PrefixKind,
-        UnderlayAddress = ddm_api_types_versions::latest::admin::UnderlayAddress,
+        UnderlayIpv6Addr = ddm_api_types_versions::latest::admin::UnderlayIpv6Addr,
     }
 );
 

@@ -8,7 +8,7 @@ use client_common::println_nopipe;
 use colored::*;
 use ddm_admin_client::Client;
 use ddm_api_types_versions::latest::admin::{
-    OriginatedPrefix, PrefixKind, RackPrefix, UnderlayAddress,
+    OriginatedPrefix, PrefixKind, RackPrefix, UnderlayIpv6Addr,
 };
 use ddm_api_types_versions::latest::db::{PeerStatus, RouterKind};
 use ddm_api_types_versions::latest::external_peers::ExternalPeers;
@@ -443,7 +443,7 @@ async fn run() -> Result<()> {
             tw.flush()?;
         }
         SubCommand::SetUnderlayAddress { address } => {
-            let address = UnderlayAddress::new(address)?;
+            let address = UnderlayIpv6Addr::new(address)?;
             client.set_underlay_address(&address).await?;
         }
         SubCommand::ClearUnderlayAddress => {

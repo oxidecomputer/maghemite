@@ -5,6 +5,7 @@
 //! The illumos backend for ddm-lower
 
 use crate::{InterfaceName, Route};
+use ddm_api_types::admin::UnderlayIpv6Addr;
 use ddm_api_types::net::TunnelOrigin;
 use opte_ioctl::{self, OpteHdl};
 use oxide_vpc::api::{
@@ -73,33 +74,31 @@ impl IllumosBackend {
         routes.retain(|r| !Self::route_is_local(r, &local_addrs));
 
         for r in routes {
-            info!(
-                self.log,
-                "[{}] adding route {} -> {}", r.ifname, r.dest, r.gw,
-            );
+            info!(self.log, "[{}] adding route {r}", r.ifname);
+            if r.src.is_none() {
+                error!(
+                    self.log,
+                    "[{}] skipping installation of route without source: {r}",
+                    r.ifname
+                );
+                continue;
+            }
             match libnet::ensure_route_present::<libnet::Ipv6>(
                 r.dest,
                 r.gw,
                 Some(r.ifname.as_str().to_string()),
-                None,
+                r.src.map(|src| src.address()),
             ) {
                 Ok(()) => {
                     info!(
                         self.log,
-                        "[{}] successfully added route {} -> {}",
-                        r.ifname,
-                        r.dest,
-                        r.gw,
+                        "[{}] successfully added route {r}", r.ifname
                     );
                 }
                 Err(err) => {
                     error!(
                         self.log,
-                        "[{}] failed to add route {} -> {}: {}",
-                        r.ifname,
-                        r.dest,
-                        r.gw,
-                        err
+                        "[{}] failed to add route {r}: {err}", r.ifname
                     );
                 }
             }
@@ -112,10 +111,7 @@ impl IllumosBackend {
     /// be used by the reconciler for statistics and external reporting.
     pub fn remove_underlay_routes(&self, routes: Vec<Route>) {
         for r in routes {
-            info!(
-                self.log,
-                "[{}] removing route {} -> {}", r.ifname, r.dest, r.gw,
-            );
+            info!(self.log, "[{}] removing route {r}", r.ifname);
 
             match libnet::delete_route::<libnet::Ipv6>(
                 r.dest,
@@ -125,32 +121,19 @@ impl IllumosBackend {
                 Ok(()) => {
                     info!(
                         self.log,
-                        "[{}] successfully removed route {} -> {}",
-                        r.ifname,
-                        r.dest,
-                        r.gw,
+                        "[{}] successfully removed route {r}", r.ifname
                     );
                 }
                 // The routing socket returns ESRCH when the route is already
                 // gone, which libnet reports as DoesNotExist; don't report it
                 // as a failure or callers will keep retrying the removal.
                 Err(libnet::route::Error::DoesNotExist) => {
-                    info!(
-                        self.log,
-                        "[{}] route {} -> {} already removed",
-                        r.ifname,
-                        r.dest,
-                        r.gw,
-                    );
+                    info!(self.log, "[{}] route {r} already removed", r.ifname);
                 }
                 Err(err) => {
                     error!(
                         self.log,
-                        "[{}] failed to remove route {} -> {}: {}",
-                        r.ifname,
-                        r.dest,
-                        r.gw,
-                        err
+                        "[{}] failed to remove route {r}: {err}", r.ifname
                     );
                 }
             }
@@ -379,10 +362,19 @@ impl IllumosBackend {
                     }
                 };
 
+                let src = if let Some(ip) = r.src
+                    && let IpAddr::V6(ip6) = ip
+                {
+                    UnderlayIpv6Addr::new(ip6).ok()
+                } else {
+                    None
+                };
+
                 Some(Route {
                     dest,
                     gw,
                     ifname: InterfaceName::new(nexthop_iface),
+                    src,
                 })
             })
             .collect();

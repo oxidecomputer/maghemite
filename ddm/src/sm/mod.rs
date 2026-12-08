@@ -432,7 +432,6 @@ pub struct SmContext {
     pub event_channels: BTreeMap<String, Sender<Event>>,
     pub rt: Arc<tokio::runtime::Handle>,
     pub router_id: String,
-    pub bootstrap_addr: Ipv6Addr,
     pub iface: Interface,
     pub stats: Arc<SessionStats>,
     pub log: Logger,

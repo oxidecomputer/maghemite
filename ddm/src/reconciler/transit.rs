@@ -5,10 +5,8 @@
 //! The reconciler for transit routers, which programs the switch ASIC via
 //! dendrite. See [`crate::reconciler`] for the overall design.
 
-use crate::db::Db;
-use crate::reconciler::{
-    RECONCILE_INTERVAL, ReconcilerTrigger, desired_underlay,
-};
+use crate::db::{Db, DbData};
+use crate::reconciler::{RECONCILE_INTERVAL, ReconcilerTrigger};
 use crate::{dbg, err, inf};
 use ddm_lower::Route;
 use ddm_lower::dendrite::DendriteBackend;
@@ -20,6 +18,19 @@ use tokio::time::MissedTickBehavior;
 
 /// Tag used in log entries where the state machines use an interface name.
 const LOG_TAG: &str = "transit_reconciler";
+
+/// The underlay routes implied by a [`DbData`] snapshot on a transit router.
+///
+/// Dendrite has no notion of a source address, so routes carry none, and
+/// underlay and bootstrap routes are forwarded the same way. Routes that share
+/// a vector collapse into one.
+fn desired_underlay(data: &DbData) -> HashSet<Route> {
+    data.imported_underlay
+        .iter()
+        .chain(&data.imported_bootstrap)
+        .map(|r| r.vector.lower(None))
+        .collect()
+}
 
 /// A reconciler for transit routers that applies the desired underlay routes
 /// from the database to the switch ASIC via dendrite.
@@ -113,5 +124,29 @@ impl TransitReconciler {
         // We can ignore the return value as we log all errors in the backend.
         self.backend.remove_underlay_routes(remove).await;
         self.backend.add_underlay_routes(add).await;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::reconciler::test_util::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_desired_underlay_has_no_sources() {
+        // Even with an underlay address, transit routes carry no source, and
+        // underlay and bootstrap routes on one vector collapse into one.
+        let mut data = data(Some(UNDERLAY_ADDR));
+        data.imported_underlay.insert(route("fd00:1::/64", "a"));
+        data.imported_underlay.insert(route("fd00:1::/64", "b"));
+        data.imported_bootstrap.insert(route("fd00:1::/64", "a"));
+        data.imported_bootstrap.insert(route("fd00:2::/64", "a"));
+
+        let expected = HashSet::from([
+            sourceless("fd00:1::/64"),
+            sourceless("fd00:2::/64"),
+        ]);
+        assert_eq!(desired_underlay(&data), expected);
     }
 }

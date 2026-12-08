@@ -16,8 +16,8 @@ use camino::Utf8PathBuf;
 use ddm_api::DdmAdminApi;
 use ddm_api::ddm_admin_api_mod;
 use ddm_api_types::admin::{
-    EnableStatsRequest, ExpirePathParams, OriginatedPrefix, PrefixKind,
-    PrefixMap, RackPrefix, StatsProducer, UnderlayAddress,
+    EnableStatsRequest, ExpirePathParams, LearnedPrefix, OriginatedPrefix,
+    PrefixKind, PrefixMap, RackPrefix, StatsProducer, UnderlayIpv6Addr,
 };
 use ddm_api_types::db::{PeerInfo, RouterKind, TunnelRoute};
 use ddm_api_types::external_peers::ExternalPeers;
@@ -69,7 +69,6 @@ pub struct ApiHandlerContext {
     pub stats_handler: Arc<Mutex<Option<StatsServer>>>,
     pub tunables: Tunables,
     pub router_kind: RouterKind,
-    pub bootstrap_addr: Ipv6Addr,
     pub rack_id: Option<Uuid>,
     pub sled_id: Option<Uuid>,
     pub router_id: String,
@@ -333,13 +332,24 @@ impl DdmAdminApi for DdmAdminApiImpl {
     ) -> Result<HttpResponseOk<PrefixMap>, HttpError> {
         let ctx = lock!(ctx.context());
         let mut result = PrefixMap::default();
-        let imported_underlay = ctx.db.imported_underlay();
-        let imported_bootstrap = ctx.db.imported_bootstrap();
-        for route in imported_underlay.into_iter().chain(imported_bootstrap) {
-            result
-                .entry(route.addrobj_name.clone())
-                .or_default()
-                .insert(route.into());
+        let underlay = ctx
+            .db
+            .imported_underlay()
+            .into_iter()
+            .map(|r| (PrefixKind::Underlay, r));
+        let bootstrap = ctx
+            .db
+            .imported_bootstrap()
+            .into_iter()
+            .map(|r| (PrefixKind::Bootstrap, r));
+        for (kind, route) in underlay.chain(bootstrap) {
+            result.entry(route.vector.addrobj_name).or_default().insert(
+                LearnedPrefix {
+                    kind,
+                    prefix: route.vector.destination,
+                    path: route.path,
+                },
+            );
         }
         Ok(HttpResponseOk(result))
     }
@@ -353,7 +363,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
         let imported_bootstrap = ctx.db.imported_bootstrap();
         for route in imported_underlay.into_iter().chain(imported_bootstrap) {
             result
-                .entry(route.nexthop)
+                .entry(route.vector.nexthop)
                 .or_default()
                 .insert(route.into());
         }
@@ -648,7 +658,6 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 tx: tx.clone(),
                 log: ctx.log.clone(),
                 router_id: ctx.router_id.clone(),
-                bootstrap_addr: ctx.bootstrap_addr,
                 rt: Arc::new(tokio::runtime::Handle::current()),
                 iface: Interface::new(InterfaceState::external()),
                 stats: Arc::new(SessionStats::default()),
@@ -757,7 +766,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
 
     async fn get_underlay_address(
         ctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseOk<UnderlayAddress>, HttpError> {
+    ) -> Result<HttpResponseOk<UnderlayIpv6Addr>, HttpError> {
         let ctx = lock!(ctx.context());
         let address = ctx
             .db
@@ -768,7 +777,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
 
     async fn set_underlay_address(
         ctx: RequestContext<Self::Context>,
-        request: TypedBody<UnderlayAddress>,
+        request: TypedBody<UnderlayIpv6Addr>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let ctx = lock!(ctx.context());
         let address = request.into_inner();

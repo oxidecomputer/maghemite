@@ -441,7 +441,7 @@ pub trait DdmAdminApi {
     }]
     async fn get_underlay_address(
         ctx: RequestContext<Self::Context>,
-    ) -> Result<HttpResponseOk<latest::admin::UnderlayAddress>, HttpError>;
+    ) -> Result<HttpResponseOk<latest::admin::UnderlayIpv6Addr>, HttpError>;
 
     /// Set the underlay address of this router.
     ///
@@ -453,7 +453,7 @@ pub trait DdmAdminApi {
     }]
     async fn set_underlay_address(
         ctx: RequestContext<Self::Context>,
-        request: TypedBody<latest::admin::UnderlayAddress>,
+        request: TypedBody<latest::admin::UnderlayIpv6Addr>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     /// Clear the underlay address of this router.

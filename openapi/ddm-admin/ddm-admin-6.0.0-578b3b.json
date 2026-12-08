@@ -510,7 +510,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UnderlayAddress"
+                  "$ref": "#/components/schemas/UnderlayIpv6Addr"
                 }
               }
             }
@@ -531,7 +531,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/UnderlayAddress"
+                "$ref": "#/components/schemas/UnderlayIpv6Addr"
               }
             }
           },
@@ -930,7 +930,7 @@
           "path"
         ]
       },
-      "UnderlayAddress": {
+      "UnderlayIpv6Addr": {
         "description": "The underlay address of this router, used as the source address of the underlay routes it installs.\n\nMust be a routable unicast address: not unspecified, loopback, multicast, or link-local.",
         "type": "string",
         "format": "ipv6"

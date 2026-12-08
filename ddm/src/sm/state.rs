@@ -412,9 +412,9 @@ impl Exchange {
             "to_remove: {to_remove_underlay:#?}"
         );
         to_remove_underlay.retain(|x| {
-            !imported
-                .iter()
-                .any(|y| y.destination == x.destination && y.path == x.path)
+            !imported.iter().any(|y| {
+                y.vector.destination == x.vector.destination && y.path == x.path
+            })
         });
         dbg!(
             self.log,
@@ -428,7 +428,7 @@ impl Exchange {
                 to_remove_underlay
                     .iter()
                     .map(|x| PathVector {
-                        destination: x.destination,
+                        destination: x.vector.destination,
                         path: {
                             let mut ps = x.path.clone();
                             ps.push(self.ctx.router_id.clone());
@@ -453,9 +453,9 @@ impl Exchange {
             "to_remove: {to_remove_bootstrap:#?}"
         );
         to_remove_bootstrap.retain(|x| {
-            !imported_bootstrap
-                .iter()
-                .any(|y| y.destination == x.destination && y.path == x.path)
+            !imported_bootstrap.iter().any(|y| {
+                y.vector.destination == x.vector.destination && y.path == x.path
+            })
         });
         dbg!(
             self.log,
@@ -469,7 +469,7 @@ impl Exchange {
                 to_remove_bootstrap
                     .iter()
                     .map(|x| PathVector {
-                        destination: x.destination,
+                        destination: x.vector.destination,
                         path: {
                             let mut ps = x.path.clone();
                             ps.push(self.ctx.router_id.clone());

@@ -5,10 +5,8 @@
 //! The reconciler for server routers, which programs the illumos kernel and
 //! OPTE. See [`crate::reconciler`] for the overall design.
 
-use crate::db::{Db, DbData, effective_route_set};
-use crate::reconciler::{
-    RECONCILE_INTERVAL, ReconcilerTrigger, desired_underlay,
-};
+use crate::db::{Db, DbData, Vector, effective_route_set};
+use crate::reconciler::{RECONCILE_INTERVAL, ReconcilerTrigger};
 use crate::{dbg, err, inf};
 use ddm_api_types::net::TunnelOrigin;
 use ddm_lower::illumos::IllumosBackend;
@@ -40,6 +38,34 @@ impl Desired {
                 .collect(),
         }
     }
+}
+
+/// The underlay routes implied by a [`DbData`] snapshot on a server router.
+///
+/// Server routers install routes into the illumos kernel with a source address
+/// (RTF_SETSRC): underlay routes are sourced from the underlay address and
+/// bootstrap routes from the bootstrap address. Underlay routes are left out
+/// until an underlay address is set, and an underlay route takes precedence
+/// over a bootstrap route on the same vector. Routes that share a vector
+/// collapse into one.
+fn desired_underlay(data: &DbData) -> HashSet<Route> {
+    let mut routes: HashSet<Route> = HashSet::new();
+    let mut underlay: HashSet<&Vector> = HashSet::new();
+
+    if let Some(underlay_addr) = data.underlay_addr {
+        underlay.extend(data.imported_underlay.iter().map(|r| &r.vector));
+        routes.extend(underlay.iter().map(|v| v.lower(Some(underlay_addr))));
+    }
+
+    routes.extend(
+        data.imported_bootstrap
+            .iter()
+            .map(|r| &r.vector)
+            .filter(|v| !underlay.contains(v))
+            .map(|v| v.lower(Some(data.bootstrap_addr))),
+    );
+
+    routes
 }
 
 /// A reconciler for server routers that applies the desired underlay routes
@@ -208,5 +234,58 @@ impl ServerReconciler {
         if !tunnel_remove.is_empty() {
             backend.remove_tunnel_routes(&tunnel_remove);
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::reconciler::test_util::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_desired_underlay_underlay_takes_precedence() {
+        let mut data = data(Some(UNDERLAY_ADDR));
+        // Two underlay paths and one bootstrap path along one vector, and an
+        // underlay path along another.
+        data.imported_underlay.insert(route("fd00:1::/64", "a"));
+        data.imported_underlay.insert(route("fd00:1::/64", "b"));
+        data.imported_bootstrap.insert(route("fd00:1::/64", "a"));
+        data.imported_underlay.insert(route("fd00:2::/64", "a"));
+
+        let expected = HashSet::from([
+            dataplane("fd00:1::/64", UNDERLAY_ADDR),
+            dataplane("fd00:2::/64", UNDERLAY_ADDR),
+        ]);
+        assert_eq!(desired_underlay(&data), expected);
+    }
+
+    #[test]
+    fn test_desired_underlay_waits_for_underlay_addr() {
+        let mut data = data(None);
+        // Without an underlay address, the bootstrap route stands even on a
+        // vector an underlay route shares.
+        data.imported_underlay.insert(route("fd00:1::/64", "a"));
+        data.imported_underlay.insert(route("fd00:2::/64", "a"));
+        data.imported_bootstrap.insert(route("fd00:1::/64", "a"));
+
+        let expected =
+            HashSet::from([dataplane("fd00:1::/64", BOOTSTRAP_ADDR)]);
+        assert_eq!(desired_underlay(&data), expected);
+    }
+
+    #[test]
+    fn test_desired_underlay_clears_host_bits() {
+        let mut data = data(Some(UNDERLAY_ADDR));
+        data.imported_underlay
+            .insert(route("fd80:252f:7f85:13f0::1/64", "a"));
+        data.imported_underlay
+            .insert(route("fd80:252f:7f85:13f0::/64", "a"));
+
+        let expected = HashSet::from([dataplane(
+            "fd80:252f:7f85:13f0::/64",
+            UNDERLAY_ADDR,
+        )]);
+        assert_eq!(desired_underlay(&data), expected);
     }
 }

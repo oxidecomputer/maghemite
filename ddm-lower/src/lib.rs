@@ -7,6 +7,7 @@
 //!
 //!  The underlying platform is either dendrite or illumos.
 
+use ddm_api_types::admin::UnderlayIpv6Addr;
 use derive_more::Display;
 use oxnet::Ipv6Net;
 use schemars::JsonSchema;
@@ -34,12 +35,18 @@ pub mod illumos;
 pub struct InterfaceName(String);
 
 impl InterfaceName {
-    pub fn new(name: impl Into<String>) -> InterfaceName {
-        InterfaceName(name.into())
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn from_addrobj_name(addrobj_name: &str) -> Self {
+        let (ifname, _) =
+            addrobj_name.split_once('/').unwrap_or((addrobj_name, ""));
+        Self::new(ifname)
     }
 }
 
@@ -60,4 +67,37 @@ pub struct Route {
     pub dest: Ipv6Net,
     pub gw: Ipv6Addr,
     pub ifname: InterfaceName,
+    pub src: Option<UnderlayIpv6Addr>,
+}
+
+impl Route {
+    pub fn new(
+        dest: Ipv6Net,
+        gw: Ipv6Addr,
+        ifname: InterfaceName,
+        src: Option<UnderlayIpv6Addr>,
+    ) -> Self {
+        Self {
+            dest: dest.clear_host(),
+            gw,
+            ifname,
+            src,
+        }
+    }
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            dest,
+            gw,
+            ifname,
+            src,
+        } = self;
+        let src = match src {
+            Some(s) => format!("{s}"),
+            None => "None".to_string(),
+        };
+        write!(f, "{dest} via {gw} [{ifname}] (src: {src})")
+    }
 }
