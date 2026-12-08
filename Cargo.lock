@@ -1380,6 +1380,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "darling"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
+dependencies = [
+ "darling_core 0.24.1",
+ "darling_macro 0.24.1",
+]
+
+[[package]]
 name = "darling_core"
 version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1407,6 +1417,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "darling_core"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
+dependencies = [
+ "ident_case",
+ "proc-macro2",
+ "quote",
+ "strsim",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "darling_macro"
 version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1426,6 +1449,17 @@ dependencies = [
  "darling_core 0.23.0",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "darling_macro"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
+dependencies = [
+ "darling_core 0.24.1",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1527,8 +1561,8 @@ dependencies = [
  "dpd-client",
  "libc",
  "libnet",
- "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
+ "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
  "oxnet",
  "pretty_assertions",
  "reqwest 0.13.5",
@@ -3301,7 +3335,7 @@ dependencies = [
 [[package]]
 name = "illumos-sys-hdrs"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -3413,13 +3447,13 @@ dependencies = [
 
 [[package]]
 name = "ingot"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20eae0b62f8c5e0215c7b3a00fe75566615ed7f2c96752ef8cd9e335a8922299"
+checksum = "96db79d8528c67f0474c415e774775365601aee31ed3f80efdacd8e047842cae"
 dependencies = [
  "bitflags 2.13.1",
- "ingot-macros 0.2.0",
- "ingot-types 0.2.0",
+ "ingot-macros 0.2.1",
+ "ingot-types 0.2.1",
  "macaddr",
  "serde",
  "zerocopy 0.8.56",
@@ -3441,16 +3475,16 @@ dependencies = [
 
 [[package]]
 name = "ingot-macros"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c6b68cf2c0e9c6c385c8655cd390d861d6fba0e30493ad7e0ab6013a46f61"
+checksum = "01af367878e423f67f1e644c03d3db608f5db46984d73c4e25f19b25f490fc91"
 dependencies = [
- "darling 0.23.0",
+ "darling 0.24.1",
  "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "regex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3466,11 +3500,11 @@ dependencies = [
 
 [[package]]
 name = "ingot-types"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c38331af4cff022b2ea46b220467d5962973853a47bd6851c54c111b71baa42"
+checksum = "42f48a225fc298f8e1fb4b26de157a05d74f35f138f3e207ac104a88ac57fe7c"
 dependencies = [
- "ingot-macros 0.2.0",
+ "ingot-macros 0.2.1",
  "macaddr",
  "zerocopy 0.8.56",
 ]
@@ -3807,10 +3841,10 @@ dependencies = [
 [[package]]
 name = "kstat-macro"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5027,14 +5061,14 @@ dependencies = [
 [[package]]
 name = "opte"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
  "bitflags 2.13.1",
  "dyn-clone",
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "ingot 0.2.1",
- "kstat-macro 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "opte-api 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "ingot 0.2.2",
+ "kstat-macro 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "opte-api 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
  "postcard",
  "ref-cast",
  "serde",
@@ -5059,10 +5093,10 @@ dependencies = [
 [[package]]
 name = "opte-api"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "ingot 0.2.1",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "ingot 0.2.2",
  "ipnetwork",
  "postcard",
  "serde",
@@ -5086,12 +5120,12 @@ dependencies = [
 [[package]]
 name = "opte-ioctl"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
  "libc",
  "libnet",
- "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
+ "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
  "postcard",
  "serde",
  "thiserror 2.0.21",
@@ -5132,12 +5166,12 @@ dependencies = [
 [[package]]
 name = "oxide-vpc"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d#7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
+source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 dependencies = [
  "c8str",
  "cfg-if",
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
- "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=7bdb93d99511f236a13ba7a67a7371f7a4743a7d)",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
  "rand 0.10.4",
  "serde",
  "tabwriter",
@@ -6465,18 +6499,18 @@ dependencies = [
 
 [[package]]
 name = "ref-cast"
-version = "1.0.26"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "216e8f773d7923bcba9ceb86a86c93cabb3903a11872fc3f138c49630e50b96d"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
 dependencies = [
  "ref-cast-impl",
 ]
 
 [[package]]
 name = "ref-cast-impl"
-version = "1.0.26"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9283685feec7d69af75fb0e858d5e7378f33fe4fc699383b2916ab9273e03c"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
 dependencies = [
  "proc-macro2",
  "quote",
