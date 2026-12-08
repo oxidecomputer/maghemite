@@ -352,15 +352,16 @@ proptest! {
     fn prop_static_route_key_deduplication(
         addr in any::<u32>(),
         host1 in any::<u32>(),
-        host2 in any::<u32>(),
+        flip in any::<u32>(),
         length in 0u8..=31u8,
         nexthop in any::<u32>(),
         vlan_id in any::<Option<u16>>(),
         rib_priority in any::<u8>(),
     ) {
+        let host2 = host1 ^ (1 << (flip % u32::from(32 - length)));
         let net1 = ipv4_net_with_host(addr, host1, length);
         let net2 = ipv4_net_with_host(addr, host2, length);
-        prop_assume!(net1 != net2);
+        prop_assert_ne!(net1, net2);
 
         let nexthop = IpAddr::V4(Ipv4Addr::from(nexthop));
         let route1 =
