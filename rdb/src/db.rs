@@ -2530,4 +2530,34 @@ mod test {
             SessionMode::SingleHop => panic!("expected MultiHop, got {mode:?}"),
         }
     }
+
+    #[test]
+    fn test_bestpath_fanout_change_notifies_watchers() {
+        let db = get_test_db();
+        db.set_bestpath_fanout(std::num::NonZeroU8::new(2).unwrap())
+            .unwrap();
+
+        let prefix: IpNet = "172.16.0.0/16".parse().unwrap();
+        let route = |nexthop: &str| StaticRouteKey {
+            prefix,
+            nexthop: nexthop.parse().unwrap(),
+            vlan_id: None,
+            rib_priority: DEFAULT_RIB_PRIORITY_STATIC,
+        };
+        db.add_static_routes(&[route("10.0.0.1"), route("10.0.0.2")])
+            .unwrap();
+        assert_eq!(db.get_selected_prefix_paths(&prefix).len(), 2);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        db.watch("test".into(), tx);
+
+        // Shrink the ECMP set for `prefix` from 2 paths to 1.
+        db.set_bestpath_fanout(std::num::NonZeroU8::new(1).unwrap())
+            .unwrap();
+        assert_eq!(db.get_selected_prefix_paths(&prefix).len(), 1);
+
+        // Watchers (e.g. mg-lower) must hear that `prefix` changed.
+        let n = rx.try_recv().expect("no notification on fanout change");
+        assert!(n.changed.contains(&prefix));
+    }
 }
