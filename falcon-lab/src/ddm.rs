@@ -14,6 +14,11 @@ const DDMD_BIN: &str = "/opt/cargo-bay/ddmd";
 /// File ddmd's stdout/stderr is redirected to inside the helios VM
 const DDM_LOG: &str = "/tmp/ddm.log";
 
+/// Bootstrap address passed to ddmd, which uses it as the source of the
+/// bootstrap routes it installs. falcon-lab scenarios advertise no bootstrap
+/// prefixes, so the address is not configured on the VM.
+const BOOTSTRAP_ADDR: &str = "fdb0::1";
+
 #[derive(Copy, Clone)]
 pub struct DdmNode(pub NodeRef);
 
@@ -21,7 +26,10 @@ impl DdmNode {
     pub async fn run_ddm(&self, d: &Runner) -> Result<()> {
         d.exec(
             self.0,
-            &format!("chmod +x {DDMD_BIN} && {DDMD_BIN} &> {DDM_LOG} &"),
+            &format!(
+                "chmod +x {DDMD_BIN} && \
+                 {DDMD_BIN} --bootstrap-addr {BOOTSTRAP_ADDR} &> {DDM_LOG} &"
+            ),
         )
         .await?;
         Ok(())

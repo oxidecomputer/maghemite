@@ -254,8 +254,7 @@ impl<'a> RouterZone<'a> {
         let index = self.index.get();
 
         // Tighter solicit interval and expire threshold are to speed up tests.
-        // No test installs bootstrap routes yet, so the bootstrap address is
-        // not configured in the zone.
+        // The bootstrap address is the one `setup` puts on lo0.
         let extra_args = format!(
             "--rack-uuid {} --sled-uuid {} --solicit-interval 200 --expire-threshold 500 --bootstrap-addr fdb0:{index}::1",
             uuid::Uuid::new_v4(),
@@ -358,6 +357,13 @@ impl<'a> RouterZone<'a> {
             &z,
             &format!(
                 "ipadm create-addr -t -T static -a fd00:{}::1/64 lo0/u6",
+                index,
+            ),
+        )?;
+        self.zone.zcmd(
+            &z,
+            &format!(
+                "ipadm create-addr -t -T static -a fdb0:{}::1/64 lo0/bs",
                 index,
             ),
         )?;
@@ -579,7 +585,6 @@ async fn run_trio_tests(
     wait_for_eq!(prefix_count(&s2).await?, 0);
     zt1.start_router(false)?;
     wait_for_eq!(peer_count(&t1).await.unwrap_or(99), 2);
-    expire_all_peers(&t1).await?;
     wait_for_eq!(prefix_count(&s1).await?, 1);
     wait_for_eq!(prefix_count(&s2).await?, 1);
     wait_for_eq!(prefix_count(&t1).await.unwrap_or(99), 2);
@@ -595,7 +600,6 @@ async fn run_trio_tests(
     softnpu_dump!(softnpu);
     zs1.start_router(false)?;
     wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1);
-    expire_all_peers(&s1).await?;
 
     // After restarting a server router we must re-advertise its prefixes via
     // the client API. This simulates the omicron ddm reconciler doing its job.
@@ -1726,20 +1730,6 @@ fn exchange_peer(info: &PeerInfo) -> Option<&Peer> {
         PeerStatus::Exchange(p) => Some(p),
         PeerStatus::Init | PeerStatus::Solicit => None,
     }
-}
-
-/// Expire every peer of a just-restarted router, so that it re-learns their
-/// routes now that its underlay address is set.
-///
-/// TODO: remove once ddmd reconciles routes. `start_router` sets the underlay
-/// address after ddmd starts peering, and underlay routes imported before
-/// that are never installed.
-async fn expire_all_peers(c: &Client) -> Result<()> {
-    let peers = c.get_peers().await?.into_inner();
-    for peer in peers.values().filter_map(exchange_peer) {
-        c.expire_peer(&peer.addr).await?;
-    }
-    Ok(())
 }
 
 /// The number of routing sessions that have discovered a peer.

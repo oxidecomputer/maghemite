@@ -21,6 +21,7 @@
   <property_group name='config' type='application'>
      <propval name='admin_host' type='astring' value='::1' />
      <propval name='admin_port' type='count' value='8000' />
+     <propval name='bootstrap_addr' type='astring' value='unknown' />
      <propval name='mode' type='astring' value='server' />
      <propval name='dendrite' type='boolean' value='false' />
      <propval name='dpd_host' type='astring' value='' />
