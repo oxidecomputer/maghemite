@@ -232,12 +232,18 @@ pub trait DdmAdminApi {
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<Ipv6Net>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-        // Before MULTIRACK, every originated prefix was an underlay prefix.
+        // VERSION_MULTIRACK split Underlay routes into Underlay and Bootstrap.
+        // Older API versions only had Underlay routes, but they had no Source
+        // address and were installed unconditionally. We now install routes
+        // only when a source is available, and only the Bootstrap source is
+        // available unconditionally. We therefore map old API routes to
+        // Bootstrap rather than Underlay since we know our peers (regardless
+        // of version) will always install them right away.
         let request = request.map(|prefixes| {
             prefixes
                 .into_iter()
                 .map(|prefix| latest::admin::OriginatedPrefix {
-                    kind: latest::admin::PrefixKind::Underlay,
+                    kind: latest::admin::PrefixKind::Bootstrap,
                     prefix,
                 })
                 .collect()
@@ -288,12 +294,18 @@ pub trait DdmAdminApi {
         ctx: RequestContext<Self::Context>,
         request: TypedBody<HashSet<Ipv6Net>>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-        // Before MULTIRACK, every originated prefix was an underlay prefix.
+        // VERSION_MULTIRACK split Underlay routes into Underlay and Bootstrap.
+        // Older API versions only had Underlay routes, but they had no Source
+        // address and were installed unconditionally. We now install routes
+        // only when a source is available, and only the Bootstrap source is
+        // available unconditionally. We therefore map old API routes to
+        // Bootstrap rather than Underlay since we know our peers (regardless
+        // of version) will always install them right away.
         let request = request.map(|prefixes| {
             prefixes
                 .into_iter()
                 .map(|prefix| latest::admin::OriginatedPrefix {
-                    kind: latest::admin::PrefixKind::Underlay,
+                    kind: latest::admin::PrefixKind::Bootstrap,
                     prefix,
                 })
                 .collect()
