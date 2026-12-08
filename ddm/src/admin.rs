@@ -395,33 +395,37 @@ impl DdmAdminApi for DdmAdminApiImpl {
             };
         }
 
-        ctx.db.originate_underlay(&underlay);
+        if !underlay.is_empty() {
+            ctx.db.originate_underlay(&underlay);
 
-        for e in ctx.event_channels() {
-            e.send(Event::Admin(AdminEvent::Announce(PrefixSet::Underlay(
-                underlay.clone(),
-            ))))
-            .map_err(AdminError::from)?;
+            for e in ctx.event_channels() {
+                e.send(Event::Admin(AdminEvent::Announce(
+                    PrefixSet::Underlay(underlay.clone()),
+                )))
+                .map_err(AdminError::from)?;
+            }
+
+            ctx.stats.originated_underlay_prefixes.store(
+                ctx.db.originated_underlay_count() as u64,
+                Ordering::Relaxed,
+            );
         }
 
-        ctx.stats.originated_underlay_prefixes.store(
-            ctx.db.originated_underlay_count() as u64,
-            Ordering::Relaxed,
-        );
+        if !bootstrap.is_empty() {
+            ctx.db.originate_bootstrap(&bootstrap);
 
-        ctx.db.originate_bootstrap(&bootstrap);
+            for e in ctx.event_channels() {
+                e.send(Event::Admin(AdminEvent::Announce(
+                    PrefixSet::Bootstrap(bootstrap.clone()),
+                )))
+                .map_err(AdminError::from)?;
+            }
 
-        for e in ctx.event_channels() {
-            e.send(Event::Admin(AdminEvent::Announce(PrefixSet::Bootstrap(
-                bootstrap.clone(),
-            ))))
-            .map_err(AdminError::from)?;
+            ctx.stats.originated_bootstrap_prefixes.store(
+                ctx.db.originated_bootstrap_count() as u64,
+                Ordering::Relaxed,
+            );
         }
-
-        ctx.stats.originated_bootstrap_prefixes.store(
-            ctx.db.originated_bootstrap_count() as u64,
-            Ordering::Relaxed,
-        );
 
         Ok(HttpResponseUpdatedNoContent())
     }
@@ -464,33 +468,37 @@ impl DdmAdminApi for DdmAdminApiImpl {
             };
         }
 
-        ctx.db.withdraw_underlay(&underlay);
+        if !underlay.is_empty() {
+            ctx.db.withdraw_underlay(&underlay);
 
-        for e in ctx.event_channels() {
-            e.send(Event::Admin(AdminEvent::Withdraw(PrefixSet::Underlay(
-                underlay.clone(),
-            ))))
-            .map_err(AdminError::from)?;
+            for e in ctx.event_channels() {
+                e.send(Event::Admin(AdminEvent::Withdraw(
+                    PrefixSet::Underlay(underlay.clone()),
+                )))
+                .map_err(AdminError::from)?;
+            }
+
+            ctx.stats.originated_underlay_prefixes.store(
+                ctx.db.originated_underlay_count() as u64,
+                Ordering::Relaxed,
+            );
         }
 
-        ctx.stats.originated_underlay_prefixes.store(
-            ctx.db.originated_underlay_count() as u64,
-            Ordering::Relaxed,
-        );
+        if !bootstrap.is_empty() {
+            ctx.db.withdraw_bootstrap(&bootstrap);
 
-        ctx.db.withdraw_bootstrap(&bootstrap);
+            for e in ctx.event_channels() {
+                e.send(Event::Admin(AdminEvent::Withdraw(
+                    PrefixSet::Bootstrap(bootstrap.clone()),
+                )))
+                .map_err(AdminError::from)?;
+            }
 
-        for e in ctx.event_channels() {
-            e.send(Event::Admin(AdminEvent::Withdraw(PrefixSet::Bootstrap(
-                bootstrap.clone(),
-            ))))
-            .map_err(AdminError::from)?;
+            ctx.stats.originated_bootstrap_prefixes.store(
+                ctx.db.originated_bootstrap_count() as u64,
+                Ordering::Relaxed,
+            );
         }
-
-        ctx.stats.originated_bootstrap_prefixes.store(
-            ctx.db.originated_bootstrap_count() as u64,
-            Ordering::Relaxed,
-        );
 
         Ok(HttpResponseUpdatedNoContent())
     }
