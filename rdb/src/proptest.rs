@@ -6,6 +6,7 @@
 //!
 //! BGP wire-format tests live in `bgp/src/proptest.rs`.
 
+use crate::rib::{RibPrefix, RibPrefixFamily};
 use crate::types::StaticRouteKey;
 use mg_api_types::rdb::neighbor::{BgpNeighborInfo, BgpNeighborParameters};
 use mg_api_types_versions::v1::rdb::prefix::{Prefix4, Prefix6};
@@ -14,6 +15,8 @@ use mg_api_types_versions::v4::bgp::policy::{
 };
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 use proptest::{prelude::*, strategy::Just};
+use std::cmp::Ordering;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 // Strategy for generating valid (normalized) IPv4 prefixes
@@ -47,8 +50,11 @@ fn ipv6_prefix_with_host_bits_strategy() -> impl Strategy<Value = Ipv6Net> {
     })
 }
 
-// Strategy for generating StaticRouteKey with potentially unnormalized prefixes
-fn static_route_key_strategy() -> impl Strategy<Value = StaticRouteKey> {
+type LegacyStaticRoute = (IpNet, IpAddr, Option<u16>, u8);
+
+// Strategy for generating legacy static route fields, with host bits set as
+// older sled rows may have stored them
+fn legacy_static_route_strategy() -> impl Strategy<Value = LegacyStaticRoute> {
     (
         prop_oneof![
             ipv4_prefix_with_host_bits_strategy().prop_map(IpNet::V4),
@@ -61,14 +67,47 @@ fn static_route_key_strategy() -> impl Strategy<Value = StaticRouteKey> {
         any::<Option<u16>>(),
         any::<u8>(),
     )
-        .prop_map(|(prefix, nexthop, vlan_id, rib_priority)| {
-            StaticRouteKey {
-                prefix,
-                nexthop,
-                vlan_id,
-                rib_priority,
-            }
-        })
+}
+
+fn legacy_static_route_json(route: &LegacyStaticRoute) -> String {
+    let (prefix, nexthop, vlan_id, rib_priority) = route;
+    let vlan_id = serde_json::to_string(vlan_id).unwrap();
+    format!(
+        r#"{{"prefix":"{prefix}","nexthop":"{nexthop}","vlan_id":{vlan_id},"rib_priority":{rib_priority}}}"#
+    )
+}
+
+fn static_route_key_from_legacy(route: &LegacyStaticRoute) -> StaticRouteKey {
+    serde_json::from_str(&legacy_static_route_json(route)).unwrap()
+}
+
+fn ip_net_with_host_bits_strategy() -> impl Strategy<Value = IpNet> {
+    prop_oneof![
+        (any::<u32>(), 0u8..=32u8).prop_map(|(addr_bits, width)| {
+            IpNet::V4(Ipv4Net::new_unchecked(Ipv4Addr::from(addr_bits), width))
+        }),
+        (any::<u128>(), 0u8..=128u8).prop_map(|(addr_bits, width)| {
+            IpNet::V6(Ipv6Net::new_unchecked(Ipv6Addr::from(addr_bits), width))
+        }),
+    ]
+}
+
+fn ipv4_net_with_host(addr: u32, host: u32, width: u8) -> Ipv4Net {
+    let mask = u32::MAX.checked_shl(u32::from(32 - width)).unwrap_or(0);
+    let addr = (addr & mask) | (host & !mask);
+    Ipv4Net::new_unchecked(Ipv4Addr::from(addr), width)
+}
+
+fn ipv6_net_with_host(addr: u128, host: u128, width: u8) -> Ipv6Net {
+    let mask = u128::MAX.checked_shl(u32::from(128 - width)).unwrap_or(0);
+    let addr = (addr & mask) | (host & !mask);
+    Ipv6Net::new_unchecked(Ipv6Addr::from(addr), width)
+}
+
+fn hash_of<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 // Strategy for generating valid SocketAddr for BGP neighbor configuration
@@ -264,88 +303,46 @@ proptest! {
         );
     }
 
-    /// Property: StaticRouteKey normalization is idempotent
-    #[test]
-    fn prop_static_route_key_normalization_idempotent(route in static_route_key_strategy()) {
-        let once = StaticRouteKey {
-            prefix: match route.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..route
-        };
-
-        let twice = StaticRouteKey {
-            prefix: match once.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..once
-        };
-
-        prop_assert_eq!(
-            once, twice,
-            "Normalizing StaticRouteKey twice should be idempotent"
-        );
-    }
-
     /// Property: After normalization, prefix is a network address
     #[test]
-    fn prop_static_route_key_normalized_is_network_address(route in static_route_key_strategy()) {
-        let normalized = StaticRouteKey {
-            prefix: match route.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..route
-        };
+    fn prop_static_route_key_normalized_is_network_address(route in legacy_static_route_strategy()) {
+        let normalized = static_route_key_from_legacy(&route);
 
         prop_assert!(
-            normalized.prefix.is_network_address(),
+            normalized.prefix.net().is_network_address(),
             "Normalized StaticRouteKey should have no host bits set"
         );
     }
 
     /// Property: Normalization preserves prefix length
     #[test]
-    fn prop_static_route_key_normalization_preserves_length(route in static_route_key_strategy()) {
-        let original_length = route.prefix.width();
+    fn prop_static_route_key_normalization_preserves_length(route in legacy_static_route_strategy()) {
+        let original_length = route.0.width();
 
-        let normalized = StaticRouteKey {
-            prefix: match route.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..route
-        };
+        let normalized = static_route_key_from_legacy(&route);
 
         prop_assert_eq!(
-            original_length, normalized.prefix.width(),
+            original_length, normalized.prefix.net().width(),
             "Normalization should preserve prefix length"
         );
     }
 
     /// Property: Normalization preserves nexthop, vlan_id, and rib_priority
     #[test]
-    fn prop_static_route_key_normalization_preserves_fields(route in static_route_key_strategy()) {
-        let normalized = StaticRouteKey {
-            prefix: match route.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..route
-        };
+    fn prop_static_route_key_normalization_preserves_fields(route in legacy_static_route_strategy()) {
+        let (_, nexthop, vlan_id, rib_priority) = route;
+        let normalized = static_route_key_from_legacy(&route);
 
         prop_assert_eq!(
-            route.nexthop, normalized.nexthop,
+            nexthop, normalized.nexthop,
             "Normalization should preserve nexthop"
         );
         prop_assert_eq!(
-            route.vlan_id, normalized.vlan_id,
+            vlan_id, normalized.vlan_id,
             "Normalization should preserve vlan_id"
         );
         prop_assert_eq!(
-            route.rib_priority, normalized.rib_priority,
+            rib_priority, normalized.rib_priority,
             "Normalization should preserve rib_priority"
         );
     }
@@ -353,55 +350,47 @@ proptest! {
     /// Property: Two routes with the same normalized prefix and same fields are equal
     #[test]
     fn prop_static_route_key_deduplication(
-        addr1 in any::<u32>(),
-        addr2 in any::<u32>(),
-        length in 1u8..=31u8,
+        addr in any::<u32>(),
+        host1 in any::<u32>(),
+        flip in any::<u32>(),
+        length in 0u8..=31u8,
         nexthop in any::<u32>(),
         vlan_id in any::<Option<u16>>(),
         rib_priority in any::<u8>(),
     ) {
-        let make_normalized = |addr_bits: u32| {
-            let net = Ipv4Net::new_unchecked(Ipv4Addr::from(addr_bits), length);
-            IpNet::V4(Ipv4Net::new_unchecked(net.prefix(), length))
-        };
+        let host2 = host1 ^ (1 << (flip % u32::from(32 - length)));
+        let net1 = ipv4_net_with_host(addr, host1, length);
+        let net2 = ipv4_net_with_host(addr, host2, length);
+        prop_assert_ne!(net1, net2);
 
-        let route1 = StaticRouteKey {
-            prefix: make_normalized(addr1),
-            nexthop: IpAddr::V4(Ipv4Addr::from(nexthop)),
-            vlan_id,
-            rib_priority,
-        };
+        let nexthop = IpAddr::V4(Ipv4Addr::from(nexthop));
+        let route1 =
+            static_route_key_from_legacy(&(net1.into(), nexthop, vlan_id, rib_priority));
+        let route2 =
+            static_route_key_from_legacy(&(net2.into(), nexthop, vlan_id, rib_priority));
 
-        let route2 = StaticRouteKey {
-            prefix: make_normalized(addr2),
-            nexthop: IpAddr::V4(Ipv4Addr::from(nexthop)),
-            vlan_id,
-            rib_priority,
-        };
-
-        // If the normalized prefixes are the same, the entire routes should be equal
-        if route1.prefix == route2.prefix {
-            prop_assert_eq!(
-                route1, route2,
-                "Routes with same normalized prefix and same nexthop/vlan/priority should be equal"
-            );
-        }
+        prop_assert_eq!(
+            route1, route2,
+            "Routes with same normalized prefix and same nexthop/vlan/priority should be equal"
+        );
+        prop_assert_eq!(
+            serde_json::to_string(&route1).unwrap(),
+            serde_json::to_string(&route2).unwrap()
+        );
+        prop_assert_eq!(
+            serde_json::to_string(&route1).unwrap(),
+            legacy_static_route_json(
+                &(net1.clear_host().into(), nexthop, vlan_id, rib_priority)
+            )
+        );
     }
 
     /// Property: StaticRouteKey normalization maintains Ord ordering consistency
     /// (normalized routes can be safely used in BTreeSet)
     #[test]
-    fn prop_static_route_key_ord_consistency(route1 in static_route_key_strategy(), route2 in static_route_key_strategy()) {
-        let normalize = |r: StaticRouteKey| StaticRouteKey {
-            prefix: match r.prefix {
-                IpNet::V4(n) => IpNet::V4(Ipv4Net::new_unchecked(n.prefix(), n.width())),
-                IpNet::V6(n) => IpNet::V6(Ipv6Net::new_unchecked(n.prefix(), n.width())),
-            },
-            ..r
-        };
-
-        let norm1 = normalize(route1);
-        let norm2 = normalize(route2);
+    fn prop_static_route_key_ord_consistency(route1 in legacy_static_route_strategy(), route2 in legacy_static_route_strategy()) {
+        let norm1 = static_route_key_from_legacy(&route1);
+        let norm2 = static_route_key_from_legacy(&route2);
 
         // If two normalized routes are equal, their ordering should be Equal
         if norm1 == norm2 {
@@ -490,5 +479,79 @@ proptest! {
             deserialized.parameters.allow_export6, neighbor.parameters.allow_export6,
             "IPv6 export policy should survive serialization round-trip"
         );
+    }
+
+    #[test]
+    fn prop_rib_prefix4_ignores_host_bits(
+        addr in any::<u32>(),
+        host1 in any::<u32>(),
+        host2 in any::<u32>(),
+        width in 0u8..=32u8,
+    ) {
+        let net1 = ipv4_net_with_host(addr, host1, width);
+        let net2 = ipv4_net_with_host(addr, host2, width);
+        let p1 = RibPrefix::new(net1);
+        let p2 = RibPrefix::new(net2);
+        prop_assert_eq!(p1, p2);
+        prop_assert_eq!(p1.cmp(&p2), Ordering::Equal);
+        prop_assert_eq!(hash_of(&p1), hash_of(&p2));
+        prop_assert_eq!(p1.net(), net1.clear_host());
+        prop_assert_eq!(p1.net(), p2.net());
+
+        let f1 = RibPrefixFamily::from(net1);
+        let f2 = RibPrefixFamily::from(net2);
+        prop_assert_eq!(f1, f2);
+        prop_assert_eq!(f1.cmp(&f2), Ordering::Equal);
+        prop_assert_eq!(hash_of(&f1), hash_of(&f2));
+    }
+
+    #[test]
+    fn prop_rib_prefix6_ignores_host_bits(
+        addr in any::<u128>(),
+        host1 in any::<u128>(),
+        host2 in any::<u128>(),
+        width in 0u8..=128u8,
+    ) {
+        let net1 = ipv6_net_with_host(addr, host1, width);
+        let net2 = ipv6_net_with_host(addr, host2, width);
+        let p1 = RibPrefix::new(net1);
+        let p2 = RibPrefix::new(net2);
+        prop_assert_eq!(p1, p2);
+        prop_assert_eq!(p1.cmp(&p2), Ordering::Equal);
+        prop_assert_eq!(hash_of(&p1), hash_of(&p2));
+        prop_assert_eq!(p1.net(), net1.clear_host());
+        prop_assert_eq!(p1.net(), p2.net());
+
+        let f1 = RibPrefixFamily::from(net1);
+        let f2 = RibPrefixFamily::from(net2);
+        prop_assert_eq!(f1, f2);
+        prop_assert_eq!(f1.cmp(&f2), Ordering::Equal);
+        prop_assert_eq!(hash_of(&f1), hash_of(&f2));
+    }
+
+    #[test]
+    fn prop_rib_prefix_ord_matches_cleared_net(
+        net1 in ip_net_with_host_bits_strategy(),
+        net2 in ip_net_with_host_bits_strategy(),
+    ) {
+        let cleared1 = net1.clear_host();
+        let cleared2 = net2.clear_host();
+        let f1 = RibPrefixFamily::new(net1);
+        let f2 = RibPrefixFamily::new(net2);
+        prop_assert_eq!(f1.cmp(&f2), cleared1.cmp(&cleared2));
+        prop_assert_eq!(f1 == f2, cleared1 == cleared2);
+        prop_assert_eq!(f1.net(), cleared1);
+        if let (IpNet::V4(a), IpNet::V4(b)) = (net1, net2) {
+            prop_assert_eq!(
+                RibPrefix::new(a).cmp(&RibPrefix::new(b)),
+                a.clear_host().cmp(&b.clear_host())
+            );
+        }
+        if let (IpNet::V6(a), IpNet::V6(b)) = (net1, net2) {
+            prop_assert_eq!(
+                RibPrefix::new(a).cmp(&RibPrefix::new(b)),
+                a.clear_host().cmp(&b.clear_host())
+            );
+        }
     }
 }

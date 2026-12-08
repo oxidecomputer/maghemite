@@ -7,6 +7,7 @@
 use dropshot::HttpError;
 use mg_common::IpNetExt;
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
+use rdb::RibPrefix;
 
 /// Validate that all IPv4 prefixes have host bits unset and are valid for RIB.
 ///
@@ -18,7 +19,7 @@ use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 /// Provides helpful error messages indicating the correct normalized format.
 pub fn validate_prefixes_v4(prefixes: &[Ipv4Net]) -> Result<(), HttpError> {
     for prefix in prefixes {
-        if !prefix.is_network_address() {
+        if RibPrefix::try_new(*prefix).is_err() {
             return Err(HttpError::for_bad_request(
                 Some("InvalidPrefix".to_string()),
                 format!(
@@ -51,7 +52,7 @@ pub fn validate_prefixes_v4(prefixes: &[Ipv4Net]) -> Result<(), HttpError> {
 /// Provides helpful error messages indicating the correct normalized format.
 pub fn validate_prefixes_v6(prefixes: &[Ipv6Net]) -> Result<(), HttpError> {
     for prefix in prefixes {
-        if !prefix.is_network_address() {
+        if RibPrefix::try_new(*prefix).is_err() {
             return Err(HttpError::for_bad_request(
                 Some("InvalidPrefix".to_string()),
                 format!(

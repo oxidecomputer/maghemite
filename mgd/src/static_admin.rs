@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::admin::HandlerContext;
-use crate::validation::validate_prefixes;
+use crate::validation::{validate_prefixes_v4, validate_prefixes_v6};
 use dropshot::{
     HttpError, HttpResponseDeleted, HttpResponseOk,
     HttpResponseUpdatedNoContent, RequestContext, TypedBody,
@@ -15,7 +15,6 @@ use mg_api_types::static_routes::{
     DeleteStaticRoute6Request, StaticRoute4, StaticRoute6,
 };
 use mg_api_types::switch::SwitchIdentifiers;
-use oxnet::IpNet;
 use rdb::StaticRouteKey;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -63,17 +62,16 @@ pub async fn static_add_v4_route(
     ctx: RequestContext<Arc<HandlerContext>>,
     request: TypedBody<AddStaticRoute4Request>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-    let routes: Vec<StaticRouteKey> = request
+    let routes = request
         .into_inner()
         .routes
         .list
         .into_iter()
-        .map(static_route_key_from_v4)
-        .collect();
-
-    // Validate that all prefixes have host bits unset
-    let prefixes: Vec<IpNet> = routes.iter().map(|r| r.prefix).collect();
-    validate_prefixes(&prefixes)?;
+        .map(|route| {
+            validate_prefixes_v4(std::slice::from_ref(&route.prefix))?;
+            Ok(static_route_key_from_v4(route))
+        })
+        .collect::<Result<Vec<_>, HttpError>>()?;
 
     ctx.context()
         .db
@@ -111,7 +109,7 @@ pub async fn static_list_v4_routes(
 
     let mut static_rib: GetRibResult = BTreeMap::new();
     for srk in static_db {
-        let key = srk.prefix.to_string();
+        let key = srk.prefix.net().to_string();
         let paths = static_rib.entry(key).or_default();
         paths.insert(srk.into());
     }
@@ -123,17 +121,16 @@ pub async fn static_add_v6_route(
     ctx: RequestContext<Arc<HandlerContext>>,
     request: TypedBody<AddStaticRoute6Request>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-    let routes: Vec<StaticRouteKey> = request
+    let routes = request
         .into_inner()
         .routes
         .list
         .into_iter()
-        .map(static_route_key_from_v6)
-        .collect();
-
-    // Validate that all prefixes have host bits unset
-    let prefixes: Vec<IpNet> = routes.iter().map(|r| r.prefix).collect();
-    validate_prefixes(&prefixes)?;
+        .map(|route| {
+            validate_prefixes_v6(std::slice::from_ref(&route.prefix))?;
+            Ok(static_route_key_from_v6(route))
+        })
+        .collect::<Result<Vec<_>, HttpError>>()?;
 
     ctx.context()
         .db
@@ -171,7 +168,7 @@ pub async fn static_list_v6_routes(
 
     let mut static_rib: GetRibResult = BTreeMap::new();
     for srk in static_db {
-        let key = srk.prefix.to_string();
+        let key = srk.prefix.net().to_string();
         let paths = static_rib.entry(key).or_default();
         paths.insert(srk.into());
     }

@@ -85,6 +85,7 @@ use slog::Logger;
 use uuid::Uuid;
 
 use crate::log::rdb_log;
+use crate::rib::RibPrefixFamily;
 use crate::types::{
     MribChangeNotification, MulticastRoute, MulticastRouteKey,
     MulticastSourceProtocol, RouteOriginFilter, StaticMulticastGroupKey,
@@ -536,7 +537,7 @@ impl Mrib {
     /// skipped.
     pub(crate) fn source_specific_keys(
         &self,
-        prefixes: Option<&BTreeSet<IpNet>>,
+        prefixes: Option<&BTreeSet<RibPrefixFamily>>,
     ) -> BTreeMap<IpAddr, Vec<MulticastRouteKey>> {
         let state = lock!(self.state);
         let collect = |keys: &BTreeSet<MulticastRouteKey>| {
@@ -551,9 +552,9 @@ impl Mrib {
         };
 
         let mut grouped = BTreeMap::new();
-        let mut cover: Option<&IpNet> = None;
-        for prefix in prefixes {
-            if cover.is_some_and(|c| prefix.is_subnet_of(c)) {
+        let mut cover: Option<IpNet> = None;
+        for prefix in prefixes.iter().map(RibPrefixFamily::net) {
+            if cover.is_some_and(|c| prefix.is_subnet_of(&c)) {
                 continue;
             }
             cover = Some(prefix);
@@ -703,6 +704,12 @@ mod tests {
         assert!(mrib.get_route(&key_sg).is_some());
     }
 
+    fn prefix_set(nets: &[&str]) -> BTreeSet<RibPrefixFamily> {
+        nets.iter()
+            .map(|net| net.parse::<IpNet>().unwrap().into())
+            .collect()
+    }
+
     #[test]
     fn test_mrib_source_idx() {
         let log = init_file_logger("mrib_source_idx_test.log");
@@ -743,28 +750,21 @@ mod tests {
 
         assert_eq!(mrib.source_specific_keys(None).len(), 2);
 
-        let covering: BTreeSet<IpNet> =
-            BTreeSet::from(["10.1.0.0/16".parse().unwrap()]);
+        let covering = prefix_set(&["10.1.0.0/16"]);
         let grouped = mrib.source_specific_keys(Some(&covering));
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
 
-        let nested: BTreeSet<IpNet> = BTreeSet::from([
-            "10.0.0.0/8".parse().unwrap(),
-            "10.1.0.0/16".parse().unwrap(),
-            "10.2.2.0/24".parse().unwrap(),
-        ]);
+        let nested = prefix_set(&["10.0.0.0/8", "10.1.0.0/16", "10.2.2.0/24"]);
         let grouped = mrib.source_specific_keys(Some(&nested));
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
         assert_eq!(grouped[&IpAddr::from(other)], keys[2..]);
 
-        let unrelated: BTreeSet<IpNet> =
-            BTreeSet::from(["192.0.2.0/24".parse().unwrap()]);
+        let unrelated = prefix_set(&["192.0.2.0/24"]);
         assert!(mrib.source_specific_keys(Some(&unrelated)).is_empty());
 
-        let v6_default: BTreeSet<IpNet> =
-            BTreeSet::from(["::/0".parse().unwrap()]);
+        let v6_default = prefix_set(&["::/0"]);
         assert!(mrib.source_specific_keys(Some(&v6_default)).is_empty());
 
         let v6_source =
@@ -781,10 +781,7 @@ mod tests {
             MulticastSourceProtocol::Static,
         )]);
 
-        let mixed: BTreeSet<IpNet> = BTreeSet::from([
-            "10.1.0.0/16".parse().unwrap(),
-            "2001:db8::/32".parse().unwrap(),
-        ]);
+        let mixed = prefix_set(&["10.1.0.0/16", "2001:db8::/32"]);
         let grouped = mrib.source_specific_keys(Some(&mixed));
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
