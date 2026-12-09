@@ -9,82 +9,51 @@
 //! - `(*,G)` entries (any-source multicast)
 //! - `(S,G)` entries (source-specific multicast)
 //!
-//! ## Selection
+//! ## Installation
 //!
-//! [`Mrib::add_routes`] inserts `(*,G)` routes into `mrib_loc` without a
-//! source lookup.
-//! The multicast lower half advertises the selected group via DDM for underlay
-//! replication.
+//! [`Mrib::add_routes`] installs `(*,G)` and `(S,G)` routes into `mrib_loc`
+//! in the same step that adds them to `mrib_in`.
 //!
-//! `(S,G)` routes use the longest prefix in the unicast loc-rib that covers
-//! S (default included). A shutdown-only match still counts because unicast
-//! [bestpath] continues to select those paths.
-//!
-//! [bestpath]: crate::bestpath::bestpaths
+//! Note: there is no source reachability (RPF) check. Watchers of the MRIB read
+//! installed groups from `mrib_loc`.
 //!
 //! ```text
-//! mrib_in: configured (*,G) and (S,G) routes
-//!   |
-//!   +-- (*,G) --> mrib_in -> mrib_loc
-//!   |
-//!   +-- (S,G) --> group keys by source S
-//!   |               for each chunk of up to 64 keys:
-//!   |                 hold the IP family's loc-rib lock
-//!   |                 covering prefix for S in the loc-rib?
-//!   |                   yes: mrib_in -> mrib_loc
-//!   |                   no:  mrib_loc -= keys
-//!   |
-//!   +-- then: notify modified keys as one batch, if any
+//! (*,G) and (S,G) routes
+//!     |
+//!     v
+//! add to mrib_in -> install in mrib_loc  (one state lock for the batch)
+//!     |
+//!     v
+//! release the state lock
+//!     |
+//!     v
+//! notify watchers once if any keys changed
 //! ```
-//!
-//! The MRIB selects or withdraws `(S,G)` routes indexed by `S` according to
-//! the source's unicast reachability. Group `G` distinguishes among keys
-//! sharing a source. No RPF neighbor or incoming interface is derived.
 //!
 //! ## Updates and Notifications
 //!
-//! Static adds and removes update `mrib_in` and the source index one batch at
-//! a time. An add selects its `(*,G)` routes in the same step. `(S,G)`
-//! selection after an add rereads `mrib_in` and only selects keys still
-//! present there. Readers can see a partly updated `mrib_loc` during `(S,G)`
-//! selection.
+//! Adds and removes update both tables as one atomic batch under the
+//! state lock.
 //!
 //! Concurrent operations can notify in a different order from their updates.
 //! Notifications list changed keys. Watchers should reread the current tables.
 //!
 //! ## Lock Ordering
 //!
-//! Acquire multiple locks in this order:
-//!
-//! 1. `Db::rib4_in` or `Db::rib6_in`, when a unicast path also modifies the
-//!    loc-rib
-//! 2. `Db::rib4_loc` or `Db::rib6_loc`, held across an `(S,G)` source check
-//!    and its `mrib_loc` update
-//! 3. `Mrib::state` (`mrib_in`, `mrib_loc`, and the source index)
-//! 4. `Mrib::watchers`, taken after `Mrib::state` is released
-//!
-//! The `unicast` module keeps the RIB guards private. Unicast paths release
-//! these guards before notifying `Db::watchers` or revalidating the MRIB.
-//! For lock preconditions on method calls, see
-//! [Static Lock Capabilities for Deadlock Freedom, §4.4][lock-capabilities].
-//!
-//! [lock-capabilities]: https://homes.cs.washington.edu/~mernst/pubs/lock-capabilities-tr111001.pdf#page=10
+//! The MRIB uses `Mrib::state` and `Mrib::watchers` in separate scopes.
+//! Route updates release the state lock before notifying watchers.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
-use std::ops::RangeInclusive;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
 use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use mg_api_types::rdb::rib::AddressFamily;
 use mg_common::{lock, read_lock, write_lock};
-use oxnet::IpNet;
 use slog::Logger;
 
 use crate::log::rdb_log;
-use crate::rib::RibPrefixFamily;
 use crate::types::{MribChangeNotification, MulticastRoute, MulticastRouteKey};
 
 /// Log unit for MRIB operations.
@@ -101,30 +70,20 @@ pub type MribTable = BTreeMap<MulticastRouteKey, MulticastRoute>;
 /// The MRIB maintains two tables:
 ///
 /// - `mrib_in`: All configured multicast routes (currently static only).
-/// - `mrib_loc`: Routes that passed selection.
-///   - A `(*,G)` route is selected when it is added.
-///   - An `(S,G)` route is selected when the unicast loc-rib has a prefix
-///     that covers source S. The lookup stops at the longest prefix like
-///     this (default included), even if all its paths are marked for
-///     shutdown.
-///
-///     This is a next-hop reachability rule in the vein of
-///     [RFC 4271 §9.1.2.1][RFC 4271], and not an RPF check. We do not
-///     currently track which neighbor or interface resolved source S.
+/// - `mrib_loc`: Installed multicast routes. A route is installed when it is
+///   added, ensuring that both tables currently hold the same routes.
 ///
 /// Today, both tables hold one route per [`MulticastRouteKey`].
 ///
 /// NOTE: Dynamically learned routes may later share a key with a static one.
 /// In that case, `mrib_in` will need to track each origin's contribution and
-/// keep the rest when an origin is withdrawn. `mrib_loc` will still hold at
-/// most one selected route per key. Origin tracking does not change the route
+/// keep the rest when an origin is removed. `mrib_loc` will still hold at
+/// most one installed route per key. Origin tracking does not change the route
 /// key.
-///
-/// [RFC 4271]: https://www.rfc-editor.org/rfc/rfc4271.html#section-9.1.2.1
 #[derive(Clone)]
 pub(crate) struct Mrib {
-    /// One lock covers both tables and the source index, so selection and
-    /// removal actions do not need to order multiple locks.
+    /// One lock covers both tables, so installs and removals do not need to
+    /// order multiple locks.
     state: Arc<Mutex<MribState>>,
 
     /// Watchers notified of MRIB changes.
@@ -142,15 +101,8 @@ struct MribState {
     /// All configured multicast routes (currently static only).
     mrib_in: MribTable,
 
-    /// Selected multicast routes. See the [`Mrib`] docs for the selection
-    /// rules.
+    /// Installed multicast routes. See the [`Mrib`] docs.
     mrib_loc: MribTable,
-
-    /// Keys of the `(S,G)` routes in `mrib_in`, indexed by source address.
-    ///
-    /// A unicast prefix mutation finds the routes it affects via a range
-    /// query over the prefix's addresses, instead of scanning every route.
-    sources: BTreeMap<IpAddr, BTreeSet<MulticastRouteKey>>,
 }
 
 struct MribWatcher {
@@ -173,24 +125,6 @@ impl IdOrdItem for WatcherHandle {
     }
 
     id_upcast!();
-}
-
-/// Remove `key` from the source index.
-///
-/// A source with no remaining keys associated with it is dropped.
-fn unindex(
-    sources: &mut BTreeMap<IpAddr, BTreeSet<MulticastRouteKey>>,
-    key: &MulticastRouteKey,
-) {
-    let Some(source) = key.source() else {
-        return;
-    };
-    if let Entry::Occupied(mut e) = sources.entry(source) {
-        e.get_mut().remove(key);
-        if e.get().is_empty() {
-            e.remove();
-        }
-    }
 }
 
 /// Insert or refresh `route` in `mrib_loc`.
@@ -239,16 +173,15 @@ impl Mrib {
 
     /// Notify all watchers of MRIB changes.
     ///
-    /// [`Self::add_routes`], [`Self::remove_routes`], and
-    /// [`Self::set_source_reachable`] do not trigger notifications.
+    /// [`Self::add_routes`] and [`Self::remove_routes`] do not trigger
+    /// notifications.
     ///
     /// [`crate::Db`] calls this once per operation, with all keys that the
     /// operation modified.
     ///
-    /// Sends happen under the read lock. A watcher whose channel has closed
-    /// is logged and then removed under the write lock, matched by its `Arc`
-    /// and not its tag. A consumer that re-registers under the same tag
-    /// between the send and the removal holds a new `Arc` and is kept.
+    /// Sends and error logging happen under the read lock. Cleanup looks up
+    /// each closed watcher by tag under the write lock. It removes the entry
+    /// only if its `Arc` still matches the failed registration.
     pub(crate) fn notify(&self, n: MribChangeNotification) {
         let mut closed = Vec::new();
         for WatcherHandle(watcher) in read_lock!(self.watchers).iter() {
@@ -285,7 +218,7 @@ impl Mrib {
         Self::filter_routes(&state.mrib_in, af)
     }
 
-    /// Get the selected MRIB table, optionally filtered by address family.
+    /// Get the installed MRIB table, optionally filtered by address family.
     pub(crate) fn loc_mrib(&self, af: Option<AddressFamily>) -> MribTable {
         let state = lock!(self.state);
         Self::filter_routes(&state.mrib_loc, af)
@@ -321,59 +254,14 @@ impl Mrib {
         lock!(self.state).mrib_in.get(key).cloned()
     }
 
-    /// Get a specific multicast route from `mrib_loc` (selected routes).
+    /// Add or update a batch of multicast routes in both MRIB tables.
     ///
-    /// Returns a cloned [`MulticastRoute`], if present.
-    pub(crate) fn get_selected_route(
-        &self,
-        key: &MulticastRouteKey,
-    ) -> Option<MulticastRoute> {
-        lock!(self.state).mrib_loc.get(key).cloned()
-    }
-
-    /// Select or withdraw `(S,G)` routes according to their shared source's
-    /// reachability.
-    ///
-    /// If the source is reachable, each route in `keys` is installed or
-    /// refreshed in `mrib_loc` from its current `mrib_in` entry. Otherwise, or
-    /// if a key is no longer in `mrib_in`, the key is removed from `mrib_loc`.
-    ///
-    /// All reads and updates in the batch share one table lock.
-    ///
-    /// Returns the keys whose `mrib_loc` entry was modified.
-    pub(crate) fn set_source_reachable(
-        &self,
-        keys: &[MulticastRouteKey],
-        reachable: bool,
-    ) -> BTreeSet<MulticastRouteKey> {
-        let mut state = lock!(self.state);
-        let MribState {
-            mrib_in, mrib_loc, ..
-        } = &mut *state;
-        let mut changed = BTreeSet::new();
-        for key in keys {
-            let modified = match mrib_in.get(key) {
-                Some(route) if reachable => install(mrib_loc, route),
-                _ => mrib_loc.remove(key).is_some(),
-            };
-            if modified {
-                changed.insert(*key);
-            }
-        }
-        changed
-    }
-
-    /// Add or update a batch of multicast routes in `mrib_in`.
-    ///
-    /// The same state lock covers the whole batch here and in
-    /// [`Self::remove_routes`].
+    /// Updates to `mrib_in` and `mrib_loc` are atomic across the batch under
+    /// the state lock.
     ///
     /// An upsert of an unchanged route leaves the entry untouched. Otherwise,
     /// the upsert replaces the existing entry with the new route. If `routes`
     /// has a key more than once, the last entry wins.
-    ///
-    /// The same lock also covers `mrib_loc` updates for `(*,G)` routes.
-    /// The caller (`Db`) selects `(S,G)` routes.
     ///
     /// Returns the keys whose `mrib_in` or `mrib_loc` entry was modified.
     pub(crate) fn add_routes(
@@ -381,11 +269,7 @@ impl Mrib {
         routes: impl IntoIterator<Item = MulticastRoute>,
     ) -> BTreeSet<MulticastRouteKey> {
         let mut state = lock!(self.state);
-        let MribState {
-            mrib_in,
-            mrib_loc,
-            sources,
-        } = &mut *state;
+        let MribState { mrib_in, mrib_loc } = &mut *state;
         let mut changed = BTreeSet::new();
         for route in routes {
             let key = route.key;
@@ -398,14 +282,11 @@ impl Mrib {
                     e.into_mut()
                 }
                 Entry::Vacant(e) => {
-                    if let Some(source) = key.source() {
-                        sources.entry(source).or_default().insert(key);
-                    }
                     changed.insert(key);
                     e.insert(route)
                 }
             };
-            if key.source().is_none() && install(mrib_loc, entry) {
+            if install(mrib_loc, entry) {
                 changed.insert(key);
             }
         }
@@ -420,68 +301,16 @@ impl Mrib {
         keys: &[MulticastRouteKey],
     ) -> BTreeSet<MulticastRouteKey> {
         let mut state = lock!(self.state);
-        let MribState {
-            mrib_in,
-            mrib_loc,
-            sources,
-        } = &mut *state;
+        let MribState { mrib_in, mrib_loc } = &mut *state;
         let mut removed = BTreeSet::new();
         for key in keys {
             let removed_in = mrib_in.remove(key).is_some();
             let removed_loc = mrib_loc.remove(key).is_some();
-            if removed_in {
-                unindex(sources, key);
-            }
             if removed_in || removed_loc {
                 removed.insert(*key);
             }
         }
         removed
-    }
-
-    /// Group the `(S,G)` keys in `mrib_in` by source.
-    ///
-    /// `prefixes` selects which sources are returned:
-    ///
-    /// - `None`: every source
-    /// - `Some(prefixes)`: sources covered by any prefix in the set
-    /// - `Some` with an empty set: no sources
-    ///
-    /// Sources are found with one range query per prefix over the source
-    /// index. A prefix already covered by an earlier one in the set is
-    /// skipped.
-    pub(crate) fn source_specific_keys(
-        &self,
-        prefixes: Option<&BTreeSet<RibPrefixFamily>>,
-    ) -> BTreeMap<IpAddr, Vec<MulticastRouteKey>> {
-        let state = lock!(self.state);
-        let collect = |keys: &BTreeSet<MulticastRouteKey>| {
-            keys.iter().copied().collect::<Vec<_>>()
-        };
-        let Some(prefixes) = prefixes else {
-            return state
-                .sources
-                .iter()
-                .map(|(source, keys)| (*source, collect(keys)))
-                .collect();
-        };
-
-        let mut grouped = BTreeMap::new();
-        let mut cover: Option<IpNet> = None;
-        for prefix in prefixes.iter().map(RibPrefixFamily::net) {
-            if cover.is_some_and(|c| prefix.is_subnet_of(&c)) {
-                continue;
-            }
-            cover = Some(prefix);
-            let range: RangeInclusive<IpAddr> = match prefix {
-                IpNet::V4(p) => p.first_addr().into()..=p.last_addr().into(),
-                IpNet::V6(p) => p.first_addr().into()..=p.last_addr().into(),
-            };
-            for (source, keys) in state.sources.range(range) {
-                grouped.entry(*source).or_insert_with(|| collect(keys));
-            }
-        }
-        grouped
     }
 }
 
@@ -605,145 +434,63 @@ mod tests {
         )]);
 
         assert_eq!(mrib.full_mrib(None).len(), 2);
-        assert_eq!(mrib.loc_mrib(None).len(), 1);
+        assert_eq!(mrib.loc_mrib(None).len(), 2);
         assert!(mrib.get_route(&key).is_some());
-        assert!(mrib.get_selected_route(&key).is_some());
+        assert!(mrib.loc_mrib(None).contains_key(&key));
         assert!(mrib.get_route(&key_sg).is_some());
-        assert!(mrib.get_selected_route(&key_sg).is_none());
+        assert!(mrib.loc_mrib(None).contains_key(&key_sg));
 
         assert!(mrib.remove_routes(&[key]).contains(&key));
         assert_eq!(mrib.full_mrib(None).len(), 1);
-        assert_eq!(mrib.loc_mrib(None).len(), 0);
+        assert_eq!(mrib.loc_mrib(None).len(), 1);
         assert!(mrib.get_route(&key).is_none());
-        assert!(mrib.get_selected_route(&key).is_none());
+        assert!(!mrib.loc_mrib(None).contains_key(&key));
         assert!(mrib.get_route(&key_sg).is_some());
-    }
-
-    fn prefix_set(nets: &[&str]) -> BTreeSet<RibPrefixFamily> {
-        nets.iter()
-            .map(|net| net.parse::<IpNet>().unwrap().into())
-            .collect()
+        assert!(mrib.loc_mrib(None).contains_key(&key_sg));
     }
 
     #[test]
-    fn test_mrib_source_idx() {
-        let log = init_file_logger("mrib_source_idx_test.log");
-        let mrib = Mrib::new(log);
-
-        let shared = UnicastAddrV4::new(Ipv4Addr::new(10, 1, 1, 1))
+    fn test_mrib_loc_matches_in() {
+        let mrib = Mrib::new(init_file_logger("mrib_loc_matches_in.log"));
+        let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 1))
             .expect("valid unicast");
-        let other = UnicastAddrV4::new(Ipv4Addr::new(10, 2, 2, 2))
-            .expect("valid unicast");
-        let keys: Vec<MulticastRouteKey> =
-            [(shared, 1u8), (shared, 2), (other, 3)]
-                .into_iter()
-                .map(|(source, octet)| {
+        let keys: Vec<MulticastRouteKey> = (1u8..=4)
+            .map(|octet| {
+                if octet % 2 == 0 {
                     let group = ExternalMulticastIpv4::new(Ipv4Addr::new(
                         232, 1, 1, octet,
                     ))
                     .expect("valid mcast");
                     MulticastRouteKey::source_specific_v4(source, group)
-                })
-                .collect();
-        for key in &keys {
-            mrib.add_routes([MulticastRoute::new(
-                *key,
+                } else {
+                    let group = ExternalMulticastIp::new(
+                        Ipv4Addr::new(225, 1, 1, octet).into(),
+                    )
+                    .expect("valid mcast");
+                    MulticastRouteKey::any_source(group).expect("ASM group")
+                }
+            })
+            .collect();
+        let route = |key: MulticastRouteKey| {
+            MulticastRoute::new(
+                key,
                 underlay_group(),
                 MulticastSourceProtocol::Static,
-            )]);
-        }
-        let any_source = MulticastRouteKey::any_source(
-            ExternalMulticastIp::new("225.1.1.1".parse().unwrap())
-                .expect("valid mcast"),
-        )
-        .expect("ASM group");
-        mrib.add_routes([MulticastRoute::new(
-            any_source,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        )]);
+            )
+        };
+        let assert_match = |mrib: &Mrib| {
+            assert_eq!(mrib.full_mrib(None), mrib.loc_mrib(None));
+        };
 
-        assert_eq!(mrib.source_specific_keys(None).len(), 2);
-
-        let covering = prefix_set(&["10.1.0.0/16"]);
-        let grouped = mrib.source_specific_keys(Some(&covering));
-        assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
-
-        let nested = prefix_set(&["10.0.0.0/8", "10.1.0.0/16", "10.2.2.0/24"]);
-        let grouped = mrib.source_specific_keys(Some(&nested));
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
-        assert_eq!(grouped[&IpAddr::from(other)], keys[2..]);
-
-        let unrelated = prefix_set(&["192.0.2.0/24"]);
-        assert!(mrib.source_specific_keys(Some(&unrelated)).is_empty());
-
-        let v6_default = prefix_set(&["::/0"]);
-        assert!(mrib.source_specific_keys(Some(&v6_default)).is_empty());
-
-        let v6_source =
-            UnicastAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
-                .expect("valid unicast");
-        let v6_group = ExternalMulticastIpv6::new(Ipv6Addr::new(
-            0xff3e, 0, 0, 0, 0, 0, 0x8000, 1,
-        ))
-        .expect("valid mcast");
-        let v6_key = MulticastRouteKey::source_specific_v6(v6_source, v6_group);
-        mrib.add_routes([MulticastRoute::new(
-            v6_key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        )]);
-
-        let mixed = prefix_set(&["10.1.0.0/16", "2001:db8::/32"]);
-        let grouped = mrib.source_specific_keys(Some(&mixed));
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[&IpAddr::from(shared)], keys[..2]);
-        assert_eq!(grouped[&IpAddr::from(v6_source)], [v6_key]);
-
-        mrib.remove_routes(&keys[..1]);
-        let grouped = mrib.source_specific_keys(None);
-        assert_eq!(grouped[&IpAddr::from(shared)], keys[1..2]);
-
+        mrib.add_routes(keys.iter().copied().map(route));
+        assert_match(&mrib);
+        mrib.remove_routes(&keys[..2]);
+        assert_match(&mrib);
+        mrib.add_routes([route(keys[0])]);
+        assert_match(&mrib);
         mrib.remove_routes(&keys);
-        mrib.remove_routes(&[v6_key]);
-        assert!(mrib.source_specific_keys(None).is_empty());
-    }
-
-    #[test]
-    fn test_mrib_set_source_reachable() {
-        let log = init_file_logger("mrib_reachable_test.log");
-        let mrib = Mrib::new(log);
-
-        let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 7))
-            .expect("valid unicast");
-        let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 7, 7, 7))
-            .expect("valid mcast");
-        let key = MulticastRouteKey::source_specific_v4(source, group);
-        let route = MulticastRoute::new(
-            key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        );
-
-        mrib.add_routes([route]);
-        assert!(mrib.get_selected_route(&key).is_none());
-
-        mrib.set_source_reachable(&[key], true);
-        assert!(mrib.get_selected_route(&key).is_some());
-
-        mrib.set_source_reachable(&[key], false);
-        assert!(mrib.get_selected_route(&key).is_none());
-
-        mrib.set_source_reachable(&[key], true);
-        assert!(mrib.get_selected_route(&key).is_some());
-
-        mrib.remove_routes(&[key]);
-        assert!(mrib.source_specific_keys(None).is_empty());
-        mrib.set_source_reachable(&[key], true);
-        assert!(mrib.get_selected_route(&key).is_none());
-        assert_eq!(mrib.loc_mrib(None).len(), 0);
+        assert_match(&mrib);
+        assert!(mrib.loc_mrib(None).is_empty());
     }
 
     #[test]
@@ -786,7 +533,7 @@ mod tests {
         assert_eq!(v6_routes.len(), 2);
         let v4_routes = mrib.full_mrib(Some(AddressFamily::Ipv4));
         assert!(v4_routes.is_empty());
-        assert_eq!(mrib.loc_mrib(None).len(), 1);
+        assert_eq!(mrib.loc_mrib(None).len(), 2);
 
         let v4_key = MulticastRouteKey::any_source(
             ExternalMulticastIp::new("225.1.1.1".parse().unwrap())
@@ -804,13 +551,14 @@ mod tests {
         assert_eq!(v4_routes.len(), 1);
         assert!(v4_routes.contains_key(&v4_key));
 
-        assert_eq!(mrib.loc_mrib(None).len(), 2);
-        let v6_selected = mrib.loc_mrib(Some(AddressFamily::Ipv6));
-        assert_eq!(v6_selected.len(), 1);
-        assert!(v6_selected.contains_key(&key));
-        let v4_selected = mrib.loc_mrib(Some(AddressFamily::Ipv4));
-        assert_eq!(v4_selected.len(), 1);
-        assert!(v4_selected.contains_key(&v4_key));
+        assert_eq!(mrib.loc_mrib(None).len(), 3);
+        let v6_installed = mrib.loc_mrib(Some(AddressFamily::Ipv6));
+        assert_eq!(v6_installed.len(), 2);
+        assert!(v6_installed.contains_key(&key));
+        assert!(v6_installed.contains_key(&key_sg));
+        let v4_installed = mrib.loc_mrib(Some(AddressFamily::Ipv4));
+        assert_eq!(v4_installed.len(), 1);
+        assert!(v4_installed.contains_key(&v4_key));
 
         assert_eq!(
             mrib.remove_routes(&[key, key_sg, v4_key]),

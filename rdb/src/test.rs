@@ -111,7 +111,9 @@ impl Drop for TestDb {
 /// // Create some example static routes
 /// let routes = vec![
 ///     StaticRouteKey {
-///         prefix: "10.0.0.0/24".parse().unwrap(),
+///         prefix: rdb::RibPrefix::with_host_cleared(
+///             "10.0.0.0/24".parse().unwrap(),
+///         ),
 ///         nexthop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
 ///         vlan_id: None,
 ///         rib_priority: 0,

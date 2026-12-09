@@ -18,9 +18,7 @@ use log::mgl_log;
 use mg_common::stats::MgLowerStats as Stats;
 use platform::{Ddm, Dpd, SwitchZone};
 use rdb::Rib;
-use rdb::{
-    DEFAULT_ROUTE_PRIORITY, Db, PrefixChangeNotification, RibPrefixFamily,
-};
+use rdb::{DEFAULT_ROUTE_PRIORITY, Db, PrefixChangeNotification, RibPrefix};
 use slog::Logger;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -202,7 +200,7 @@ fn handle_change(
 pub(crate) fn sync_prefix(
     tep: Ipv6Addr,
     rib_loc: &Rib,
-    prefix: &RibPrefixFamily,
+    prefix: &RibPrefix,
     dpd: &impl Dpd,
     ddm: &impl Ddm,
     sw: &impl SwitchZone,
