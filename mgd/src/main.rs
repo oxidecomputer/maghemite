@@ -149,8 +149,9 @@ async fn run(args: RunArgs) {
         .await
         .expect("set up refresh signal handler");
 
-    let db = rdb::Db::new(&format!("{}/rdb", args.data_dir), log.clone())
-        .expect("open datastore file");
+    let db_path = format!("{}/rdb", args.data_dir);
+    let db = rdb::Db::new(&db_path, log.clone())
+        .unwrap_or_else(|e| panic!("open datastore {db_path:?}: {e}"));
     let bgp = init_bgp(&args, &log);
 
     let tep_ula = get_tunnel_endpoint_ula(&db);
@@ -195,7 +196,12 @@ async fn run(args: RunArgs) {
         };
         let ddm = mg_lower::ProductionDdm {
             client: mg_lower::new_ddm_client(&log, args.ddm_addr)
-                .expect("failed to create ddm client"),
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to create ddm client for {}: {e}",
+                        args.ddm_addr
+                    )
+                }),
         };
         let sw = mg_lower::ProductionSwitchZone {};
         Builder::new()
@@ -323,7 +329,7 @@ fn init_bgp(args: &RunArgs, log: &Logger) -> BgpContext {
         Builder::new()
             .name(listener_str.clone())
             .spawn(move || bgp_dispatcher.run::<BgpListenerTcp>())
-            .expect("failed to start {listener_str}");
+            .unwrap_or_else(|e| panic!("failed to start {listener_str}: {e}"));
     }
 
     bgp_context

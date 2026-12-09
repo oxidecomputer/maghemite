@@ -57,15 +57,17 @@ impl ServerReconciler {
         let routable_interfaces = valid_addrobjs
             .iter()
             .map(|addrobj| {
-                // SAFETY: `expect` is fine, because this is hardcoded smf
+                // SAFETY: panicking is fine, because this is hardcoded smf
                 // config. We expect it's correct or nothing will work, and
                 // so we should fail hard and fast.
-                InterfaceName::new(
-                    addrobj
-                        .split_once('/')
-                        .expect("addrobj formatted correctly")
-                        .0,
-                )
+                let (ifname, _) =
+                    addrobj.split_once('/').unwrap_or_else(|| {
+                        panic!(
+                            "addrobj {addrobj:?} must have the form \
+                             <interface>/<name>"
+                        )
+                    });
+                InterfaceName::new(ifname)
             })
             .collect();
         Self {

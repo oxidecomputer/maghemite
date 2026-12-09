@@ -181,14 +181,25 @@ async fn run() {
                 // The dendrite backend takes a socket address, while dpd
                 // configuration historically allows any hostname.
                 use std::net::ToSocketAddrs;
-                let dpd_addr = (arg.dpd_host.as_str(), arg.dpd_port)
+                let (host, port) = (arg.dpd_host.as_str(), arg.dpd_port);
+                let addrs: Vec<_> = (host, port)
                     .to_socket_addrs()
-                    .expect("resolve dpd host")
+                    .unwrap_or_else(|e| {
+                        panic!("resolve dpd host {host:?} port {port}: {e}")
+                    })
+                    .collect();
+                let dpd_addr = addrs
+                    .iter()
                     .find_map(|addr| match addr {
-                        std::net::SocketAddr::V6(v6) => Some(v6),
+                        std::net::SocketAddr::V6(v6) => Some(*v6),
                         std::net::SocketAddr::V4(_) => None,
                     })
-                    .expect("dpd host must resolve to an IPv6 address");
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "dpd host {host:?} port {port} must resolve to an IPv6 \
+                             address, got {addrs:?}"
+                        )
+                    });
                 TransitReconciler::new(db.clone(), dpd_addr, log.clone())
                     .spawn();
             }
