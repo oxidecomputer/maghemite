@@ -6,13 +6,14 @@
 //!
 //! BGP wire-format tests live in `bgp/src/proptest.rs`.
 
-use crate::rib::{RibPrefix, RibPrefixFamily};
+use crate::rib::{RibPrefix, RibPrefixV4, RibPrefixV6};
 use crate::types::StaticRouteKey;
 use mg_api_types::rdb::neighbor::{BgpNeighborInfo, BgpNeighborParameters};
 use mg_api_types_versions::v1::rdb::prefix::{Prefix4, Prefix6};
 use mg_api_types_versions::v4::bgp::policy::{
     ImportExportPolicy4, ImportExportPolicy6,
 };
+use mg_api_types_versions::v11::static_routes::{StaticRoute4, StaticRoute6};
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 use proptest::{prelude::*, strategy::Just};
 use std::cmp::Ordering;
@@ -57,16 +58,24 @@ type LegacyStaticRoute = (IpNet, IpAddr, Option<u16>, u8);
 fn legacy_static_route_strategy() -> impl Strategy<Value = LegacyStaticRoute> {
     (
         prop_oneof![
-            ipv4_prefix_with_host_bits_strategy().prop_map(IpNet::V4),
-            ipv6_prefix_with_host_bits_strategy().prop_map(IpNet::V6),
-        ],
-        prop_oneof![
-            any::<u32>().prop_map(|v| IpAddr::V4(Ipv4Addr::from(v))),
-            any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+            (
+                ipv4_prefix_with_host_bits_strategy().prop_map(IpNet::V4),
+                prop_oneof![
+                    any::<u32>().prop_map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+                    any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+                ],
+            ),
+            (
+                ipv6_prefix_with_host_bits_strategy().prop_map(IpNet::V6),
+                any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+            ),
         ],
         any::<Option<u16>>(),
         any::<u8>(),
     )
+        .prop_map(|((prefix, nexthop), vlan_id, rib_priority)| {
+            (prefix, nexthop, vlan_id, rib_priority)
+        })
 }
 
 fn legacy_static_route_json(route: &LegacyStaticRoute) -> String {
@@ -78,7 +87,15 @@ fn legacy_static_route_json(route: &LegacyStaticRoute) -> String {
 }
 
 fn static_route_key_from_legacy(route: &LegacyStaticRoute) -> StaticRouteKey {
-    serde_json::from_str(&legacy_static_route_json(route)).unwrap()
+    let json = legacy_static_route_json(route);
+    match route.0 {
+        IpNet::V4(_) => StaticRouteKey::with_host_cleared(
+            serde_json::from_str::<StaticRoute4>(&json).unwrap(),
+        ),
+        IpNet::V6(_) => StaticRouteKey::with_host_cleared(
+            serde_json::from_str::<StaticRoute6>(&json).unwrap(),
+        ),
+    }
 }
 
 fn ip_net_with_host_bits_strategy() -> impl Strategy<Value = IpNet> {
@@ -373,12 +390,11 @@ proptest! {
             route1, route2,
             "Routes with same normalized prefix and same nexthop/vlan/priority should be equal"
         );
+        let key1 = route1.sled_key().unwrap();
+        let key2 = route2.sled_key().unwrap();
+        prop_assert_eq!(&key1, &key2);
         prop_assert_eq!(
-            serde_json::to_string(&route1).unwrap(),
-            serde_json::to_string(&route2).unwrap()
-        );
-        prop_assert_eq!(
-            serde_json::to_string(&route1).unwrap(),
+            key1,
             legacy_static_route_json(
                 &(net1.clear_host().into(), nexthop, vlan_id, rib_priority)
             )
@@ -391,21 +407,24 @@ proptest! {
     fn prop_static_route_key_ord_consistency(route1 in legacy_static_route_strategy(), route2 in legacy_static_route_strategy()) {
         let norm1 = static_route_key_from_legacy(&route1);
         let norm2 = static_route_key_from_legacy(&route2);
+        prop_assert_eq!(norm1.cmp(&norm2).is_eq(), norm1 == norm2);
+    }
 
-        // If two normalized routes are equal, their ordering should be Equal
-        if norm1 == norm2 {
-            prop_assert_eq!(
-                norm1.cmp(&norm2), std::cmp::Ordering::Equal,
-                "Equal normalized routes should have Equal ordering"
-            );
-        }
-
-        // Ordering should be consistent with equality
-        if norm1 < norm2 {
-            prop_assert_ne!(norm1, norm2, "Less-than routes should not be equal");
-        }
-        if norm1 > norm2 {
-            prop_assert_ne!(norm1, norm2, "Greater-than routes should not be equal");
+    #[test]
+    fn prop_static_route_key_compares_vlan_and_priority(
+        route in legacy_static_route_strategy(),
+        vlan_id in any::<Option<u16>>(),
+        rib_priority in any::<u8>(),
+    ) {
+        let key = static_route_key_from_legacy(&route);
+        for other in [
+            StaticRouteKey { vlan_id, ..key },
+            StaticRouteKey { rib_priority, ..key },
+        ] {
+            let same = (key.vlan_id, key.rib_priority)
+                == (other.vlan_id, other.rib_priority);
+            prop_assert_eq!(key == other, same);
+            prop_assert_eq!(key.cmp(&other).is_eq(), same);
         }
     }
 
@@ -490,16 +509,16 @@ proptest! {
     ) {
         let net1 = ipv4_net_with_host(addr, host1, width);
         let net2 = ipv4_net_with_host(addr, host2, width);
-        let p1 = RibPrefix::new(net1);
-        let p2 = RibPrefix::new(net2);
+        let p1 = RibPrefixV4::with_host_cleared(net1);
+        let p2 = RibPrefixV4::with_host_cleared(net2);
         prop_assert_eq!(p1, p2);
         prop_assert_eq!(p1.cmp(&p2), Ordering::Equal);
         prop_assert_eq!(hash_of(&p1), hash_of(&p2));
         prop_assert_eq!(p1.net(), net1.clear_host());
         prop_assert_eq!(p1.net(), p2.net());
 
-        let f1 = RibPrefixFamily::from(net1);
-        let f2 = RibPrefixFamily::from(net2);
+        let f1 = RibPrefix::with_host_cleared(net1.into());
+        let f2 = RibPrefix::with_host_cleared(net2.into());
         prop_assert_eq!(f1, f2);
         prop_assert_eq!(f1.cmp(&f2), Ordering::Equal);
         prop_assert_eq!(hash_of(&f1), hash_of(&f2));
@@ -514,16 +533,16 @@ proptest! {
     ) {
         let net1 = ipv6_net_with_host(addr, host1, width);
         let net2 = ipv6_net_with_host(addr, host2, width);
-        let p1 = RibPrefix::new(net1);
-        let p2 = RibPrefix::new(net2);
+        let p1 = RibPrefixV6::with_host_cleared(net1);
+        let p2 = RibPrefixV6::with_host_cleared(net2);
         prop_assert_eq!(p1, p2);
         prop_assert_eq!(p1.cmp(&p2), Ordering::Equal);
         prop_assert_eq!(hash_of(&p1), hash_of(&p2));
         prop_assert_eq!(p1.net(), net1.clear_host());
         prop_assert_eq!(p1.net(), p2.net());
 
-        let f1 = RibPrefixFamily::from(net1);
-        let f2 = RibPrefixFamily::from(net2);
+        let f1 = RibPrefix::with_host_cleared(net1.into());
+        let f2 = RibPrefix::with_host_cleared(net2.into());
         prop_assert_eq!(f1, f2);
         prop_assert_eq!(f1.cmp(&f2), Ordering::Equal);
         prop_assert_eq!(hash_of(&f1), hash_of(&f2));
@@ -536,20 +555,22 @@ proptest! {
     ) {
         let cleared1 = net1.clear_host();
         let cleared2 = net2.clear_host();
-        let f1 = RibPrefixFamily::new(net1);
-        let f2 = RibPrefixFamily::new(net2);
+        let f1 = RibPrefix::with_host_cleared(net1);
+        let f2 = RibPrefix::with_host_cleared(net2);
         prop_assert_eq!(f1.cmp(&f2), cleared1.cmp(&cleared2));
         prop_assert_eq!(f1 == f2, cleared1 == cleared2);
         prop_assert_eq!(f1.net(), cleared1);
         if let (IpNet::V4(a), IpNet::V4(b)) = (net1, net2) {
             prop_assert_eq!(
-                RibPrefix::new(a).cmp(&RibPrefix::new(b)),
+                RibPrefixV4::with_host_cleared(a)
+                    .cmp(&RibPrefixV4::with_host_cleared(b)),
                 a.clear_host().cmp(&b.clear_host())
             );
         }
         if let (IpNet::V6(a), IpNet::V6(b)) = (net1, net2) {
             prop_assert_eq!(
-                RibPrefix::new(a).cmp(&RibPrefix::new(b)),
+                RibPrefixV6::with_host_cleared(a)
+                    .cmp(&RibPrefixV6::with_host_cleared(b)),
                 a.clear_host().cmp(&b.clear_host())
             );
         }

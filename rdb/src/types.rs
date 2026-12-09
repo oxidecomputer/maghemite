@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::error::Error;
-use crate::rib::RibPrefixFamily;
+use crate::rib::RibPrefix;
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use mg_api_types::bgp::peer::PeerId;
 #[cfg(test)]
 use mg_api_types::rdb::path::BgpPathProperties;
 use mg_api_types::rdb::path::Path;
+use mg_api_types_versions::v11;
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 
 pub use mg_api_types::mrib::*;
@@ -73,15 +74,105 @@ impl From<StaticRouteKey> for Path {
     }
 }
 
-/// A static route key whose prefix ignores host bits.
-#[derive(
-    Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Debug,
-)]
+/// A static route key whose prefix has its host bits cleared.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct StaticRouteKey {
-    pub prefix: RibPrefixFamily,
+    pub prefix: RibPrefix,
     pub nexthop: IpAddr,
     pub vlan_id: Option<u16>,
     pub rib_priority: u8,
+}
+
+/// A static route as requested or stored with its prefix not yet normalized.
+pub struct StaticRoute {
+    pub prefix: IpNet,
+    pub nexthop: IpAddr,
+    pub vlan_id: Option<u16>,
+    pub rib_priority: u8,
+}
+
+impl From<v11::static_routes::StaticRoute4> for StaticRoute {
+    fn from(route: v11::static_routes::StaticRoute4) -> Self {
+        let v11::static_routes::StaticRoute4 {
+            prefix,
+            nexthop,
+            vlan_id,
+            rib_priority,
+        } = route;
+        Self {
+            prefix: prefix.into(),
+            nexthop,
+            vlan_id,
+            rib_priority,
+        }
+    }
+}
+
+impl From<v11::static_routes::StaticRoute6> for StaticRoute {
+    fn from(route: v11::static_routes::StaticRoute6) -> Self {
+        let v11::static_routes::StaticRoute6 {
+            prefix,
+            nexthop,
+            vlan_id,
+            rib_priority,
+        } = route;
+        Self {
+            prefix: prefix.into(),
+            nexthop: nexthop.into(),
+            vlan_id,
+            rib_priority,
+        }
+    }
+}
+
+impl StaticRouteKey {
+    pub fn with_host_cleared(route: impl Into<StaticRoute>) -> Self {
+        let StaticRoute {
+            prefix,
+            nexthop,
+            vlan_id,
+            rib_priority,
+        } = route.into();
+        Self {
+            prefix: RibPrefix::with_host_cleared(prefix),
+            nexthop,
+            vlan_id,
+            rib_priority,
+        }
+    }
+
+    pub(crate) fn sled_key(&self) -> Result<String, Error> {
+        let Self {
+            prefix,
+            nexthop,
+            vlan_id,
+            rib_priority,
+        } = *self;
+
+        Ok(match (prefix, nexthop) {
+            (RibPrefix::V4(prefix), nexthop) => {
+                serde_json::to_string(&v11::static_routes::StaticRoute4 {
+                    prefix: prefix.net(),
+                    nexthop,
+                    vlan_id,
+                    rib_priority,
+                })?
+            }
+            (RibPrefix::V6(prefix), IpAddr::V6(nexthop)) => {
+                serde_json::to_string(&v11::static_routes::StaticRoute6 {
+                    prefix: prefix.net(),
+                    nexthop,
+                    vlan_id,
+                    rib_priority,
+                })?
+            }
+            (RibPrefix::V6(_), IpAddr::V4(_)) => {
+                return Err(Error::DbKey(format!(
+                    "static route {self} is not an IPv6 route with an IPv6 nexthop"
+                )));
+            }
+        })
+    }
 }
 
 impl Display for StaticRouteKey {
@@ -278,33 +369,7 @@ pub struct Policy {
 
 #[derive(Clone, Default, Debug)]
 pub struct PrefixChangeNotification {
-    pub changed: BTreeSet<RibPrefixFamily>,
-}
-
-impl From<RibPrefixFamily> for PrefixChangeNotification {
-    fn from(value: RibPrefixFamily) -> Self {
-        Self {
-            changed: BTreeSet::from([value]),
-        }
-    }
-}
-
-impl From<IpNet> for PrefixChangeNotification {
-    fn from(value: IpNet) -> Self {
-        RibPrefixFamily::from(value).into()
-    }
-}
-
-impl From<Ipv4Net> for PrefixChangeNotification {
-    fn from(value: Ipv4Net) -> Self {
-        RibPrefixFamily::from(value).into()
-    }
-}
-
-impl From<Ipv6Net> for PrefixChangeNotification {
-    fn from(value: Ipv6Net) -> Self {
-        RibPrefixFamily::from(value).into()
-    }
+    pub changed: BTreeSet<RibPrefix>,
 }
 
 impl Display for PrefixChangeNotification {

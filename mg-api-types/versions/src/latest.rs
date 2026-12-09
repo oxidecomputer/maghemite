@@ -200,7 +200,6 @@ pub mod mrib {
     pub use crate::v15::mrib::MulticastRouteKeyV6;
     pub use crate::v15::mrib::MulticastSourceError;
     pub use crate::v15::mrib::MulticastSourceProtocol;
-    pub use crate::v15::mrib::RouteOriginFilter;
     pub use crate::v15::mrib::StaticMulticastGroupKey;
     pub use crate::v15::mrib::StaticMulticastRoute;
     pub use crate::v15::mrib::UnderlayMulticastError;

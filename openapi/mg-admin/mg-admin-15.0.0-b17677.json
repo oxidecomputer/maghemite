@@ -1234,15 +1234,16 @@
         }
       }
     },
-    "/mrib/status/imported": {
+    "/mrib/status": {
       "get": {
-        "summary": "Get imported multicast routes from `mrib_in`.",
-        "operationId": "get_mrib_imported",
+        "summary": "Get multicast routes from the MRIB.",
+        "description": "Routes must match all supplied filters.\n\nThe server returns HTTP 400 for an invalid address or conflicting address families.",
+        "operationId": "get_mrib",
         "parameters": [
           {
             "in": "query",
             "name": "address_family",
-            "description": "Filter by address family.",
+            "description": "Filter by address family.\n\nAn explicit family must agree with any supplied group or source.",
             "schema": {
               "$ref": "#/components/schemas/AddressFamily"
             }
@@ -1257,80 +1258,8 @@
           },
           {
             "in": "query",
-            "name": "route_origin",
-            "description": "Filter by route origin (`static` or `dynamic`).",
-            "schema": {
-              "$ref": "#/components/schemas/RouteOriginFilter"
-            }
-          },
-          {
-            "in": "query",
             "name": "source",
-            "description": "Filter by source address.\n\nUnset matches both `(*,G)` and `(S,G)` routes.",
-            "schema": {
-              "nullable": true,
-              "type": "string",
-              "format": "ip"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "successful operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Array_of_MulticastRoute",
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/MulticastRoute"
-                  }
-                }
-              }
-            }
-          },
-          "4XX": {
-            "$ref": "#/components/responses/Error"
-          },
-          "5XX": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
-    },
-    "/mrib/status/selected": {
-      "get": {
-        "summary": "Get selected multicast routes from `mrib_loc`.",
-        "operationId": "get_mrib_selected",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "address_family",
-            "description": "Filter by address family.",
-            "schema": {
-              "$ref": "#/components/schemas/AddressFamily"
-            }
-          },
-          {
-            "in": "query",
-            "name": "group",
-            "description": "Filter by multicast group address.",
-            "schema": {
-              "$ref": "#/components/schemas/ExternalMulticastIp"
-            }
-          },
-          {
-            "in": "query",
-            "name": "route_origin",
-            "description": "Filter by route origin (`static` or `dynamic`).",
-            "schema": {
-              "$ref": "#/components/schemas/RouteOriginFilter"
-            }
-          },
-          {
-            "in": "query",
-            "name": "source",
-            "description": "Filter by source address.\n\nUnset matches both `(*,G)` and `(S,G)` routes.",
+            "description": "Filter by unicast source address.\n\nOmit to match both `(*,G)` and `(S,G)` routes.",
             "schema": {
               "nullable": true,
               "type": "string",
@@ -1640,7 +1569,8 @@
         }
       },
       "put": {
-        "summary": "Add static multicast routes.",
+        "summary": "Add or update static multicast routes.",
+        "description": "Adding a route replaces any existing route with that key, including its group ID. If the request repeats a key, the last entry wins.",
         "operationId": "static_add_mcast_route",
         "requestBody": {
           "content": {
@@ -1665,7 +1595,8 @@
         }
       },
       "delete": {
-        "summary": "Remove static multicast routes.",
+        "summary": "Remove static multicast routes by key.",
+        "description": "The request's group ID must match the route's group ID. The server returns HTTP 204 for every valid request.",
         "operationId": "static_remove_mcast_route",
         "requestBody": {
           "content": {
@@ -1692,7 +1623,8 @@
     },
     "/static/mroute/group": {
       "delete": {
-        "summary": "For any source, remove every static multicast route of a group.",
+        "summary": "Remove static multicast routes by group.",
+        "description": "Each entry matches `(*,G)` and `(S,G)` routes with the same multicast group address and group ID. The server returns HTTP 204 for every valid request.",
         "operationId": "static_remove_mcast_group",
         "requestBody": {
           "content": {
@@ -4169,7 +4101,7 @@
         "type": "object",
         "properties": {
           "groups": {
-            "description": "Groups to delete. Each covers `(*,G)` and every `(S,G)` installed under its group ID.",
+            "description": "Groups to delete. Each covers `(*,G)` and every `(S,G)` added under its group ID.",
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/StaticMulticastGroupKey"
@@ -4185,7 +4117,7 @@
         "type": "object",
         "properties": {
           "group_id": {
-            "description": "Only routes installed under this group ID are removed.",
+            "description": "Only routes added under this group ID are removed.",
             "type": "string",
             "format": "uuid"
           },
@@ -4206,12 +4138,6 @@
         "description": "Multicast route entry, consisting of a key, underlay group, and metadata.",
         "type": "object",
         "properties": {
-          "group_id": {
-            "nullable": true,
-            "description": "ID of the Nexus multicast group that installed this route.\n\nGroup-scoped removes only match routes with the same ID. A stale remove for an earlier group cannot delete a later group's routes at the same `G`.",
-            "type": "string",
-            "format": "uuid"
-          },
           "key": {
             "description": "The multicast route key `(S,G)` or `(*,G)`.",
             "allOf": [
@@ -4331,9 +4257,23 @@
         "oneOf": [
           {
             "description": "Static route configured via API.",
-            "type": "string",
-            "enum": [
-              "static"
+            "type": "object",
+            "properties": {
+              "group_id": {
+                "description": "ID of the Nexus multicast group that added this route.\n\nDeletion requests match this ID to distinguish groups that reuse a multicast address.",
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              }
+            },
+            "required": [
+              "group_id",
+              "type"
             ]
           }
         ]
@@ -5906,7 +5846,7 @@
         ]
       },
       "StaticMulticastGroupKey": {
-        "description": "A multicast group scoped to the Nexus group that owns its routes. It matches all sources for that group.",
+        "description": "A multicast group scoped to the Nexus group that added its routes. It matches all sources for that group.",
         "type": "object",
         "properties": {
           "group": {
@@ -5933,7 +5873,7 @@
         "type": "object",
         "properties": {
           "group_id": {
-            "description": "ID of the Nexus multicast group that owns this route.",
+            "description": "ID of the Nexus multicast group that added this route.",
             "type": "string",
             "format": "uuid"
           },
@@ -6505,25 +6445,6 @@
             "type": "string",
             "enum": [
               "ipv6"
-            ]
-          }
-        ]
-      },
-      "RouteOriginFilter": {
-        "description": "Filter for multicast route origin.",
-        "oneOf": [
-          {
-            "description": "Static routes only (operator configured).",
-            "type": "string",
-            "enum": [
-              "static"
-            ]
-          },
-          {
-            "description": "Dynamic routes only (learned via IGMP, MLD, etc.).",
-            "type": "string",
-            "enum": [
-              "dynamic"
             ]
           }
         ]

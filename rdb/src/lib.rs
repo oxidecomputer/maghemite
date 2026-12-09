@@ -8,8 +8,8 @@ pub mod rib;
 pub mod types;
 
 pub use db::Db;
-pub use mrib::{MribTable, MribTableExt};
-pub use rib::{Rib, RibExt, RibPrefix, RibPrefixFamily};
+pub use mrib::MribTable;
+pub use rib::{Rib, RibExt, RibPrefix, RibPrefixV4, RibPrefixV6};
 pub use types::*;
 pub mod bestpath;
 pub mod error;

@@ -692,18 +692,11 @@ impl MgAdminApi for MgAdminApiImpl {
         bgp_admin::get_ndp_interface_detail(ctx, request).await
     }
 
-    async fn get_mrib_imported(
+    async fn get_mrib(
         rqctx: RequestContext<Self::Context>,
         query: Query<MribQuery>,
     ) -> Result<HttpResponseOk<Vec<MulticastRoute>>, HttpError> {
-        mrib_admin::get_mrib_imported(rqctx, query).await
-    }
-
-    async fn get_mrib_selected(
-        rqctx: RequestContext<Self::Context>,
-        query: Query<MribQuery>,
-    ) -> Result<HttpResponseOk<Vec<MulticastRoute>>, HttpError> {
-        mrib_admin::get_mrib_selected(rqctx, query).await
+        mrib_admin::get_mrib(rqctx, query).await
     }
 
     async fn static_add_mcast_route(

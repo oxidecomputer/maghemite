@@ -7,7 +7,7 @@ use dpd_client::types::{
 };
 use mg_api_types::rdb::path::Path;
 use oxnet::{IpNet, Ipv4Net};
-use rdb::{Rib, RibPrefixFamily};
+use rdb::{Rib, RibPrefix};
 
 use crate::dendrite::get_routes_for_prefix;
 use crate::platform::test::{TestDdm, TestDpd, TestSwitchZone};
@@ -33,7 +33,7 @@ async fn sync_prefix_test() {
 
         // extra prefix should get picked up by tunnel routing
         rib.insert(
-            "4.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+            RibPrefix::with_host_cleared("4.0.0.0/24".parse().unwrap()),
             vec![Path {
                 nexthop: "3.0.0.1".parse().unwrap(),
                 nexthop_interface: None,
@@ -51,7 +51,7 @@ async fn sync_prefix_test() {
         crate::sync_prefix(
             tep,
             &rib,
-            &"4.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+            &RibPrefix::with_host_cleared("4.0.0.0/24".parse().unwrap()),
             &dpd,
             &ddm,
             &sw,
@@ -106,7 +106,7 @@ async fn sync_link_down_test() {
             crate::sync_prefix(
                 tep,
                 &rib,
-                &"3.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+                &RibPrefix::with_host_cleared("3.0.0.0/24".parse().unwrap()),
                 &dpd,
                 &ddm,
                 &sw,
@@ -241,7 +241,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
 
     // Add three initial prefixes to rib
     rib.insert(
-        "1.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+        RibPrefix::with_host_cleared("1.0.0.0/24".parse().unwrap()),
         vec![Path {
             nexthop: "1.0.0.1".parse().unwrap(),
             nexthop_interface: None,
@@ -254,7 +254,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
         .collect(),
     );
     rib.insert(
-        "2.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+        RibPrefix::with_host_cleared("2.0.0.0/24".parse().unwrap()),
         vec![Path {
             nexthop: "2.0.0.1".parse().unwrap(),
             nexthop_interface: None,
@@ -267,7 +267,7 @@ fn test_setup(tep: Ipv6Addr, dpd: &TestDpd, ddm: &TestDdm, rib: &mut Rib) {
         .collect(),
     );
     rib.insert(
-        "3.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+        RibPrefix::with_host_cleared("3.0.0.0/24".parse().unwrap()),
         vec![Path {
             nexthop: "3.0.0.1".parse().unwrap(),
             nexthop_interface: None,
@@ -375,7 +375,7 @@ async fn sync_v4_over_v6_idempotent() {
         // RIB contains one v4-over-v6 path for 5.0.0.0/24.
         let mut rib = Rib::default();
         rib.insert(
-            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+            RibPrefix::with_host_cleared("5.0.0.0/24".parse().unwrap()),
             vec![Path {
                 nexthop: "fe80::1".parse().unwrap(),
                 nexthop_interface: Some(String::from("tfportqsfp0_0")),
@@ -397,8 +397,8 @@ async fn sync_v4_over_v6_idempotent() {
         });
 
         let log = util::test::logger();
-        let prefix: RibPrefixFamily =
-            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefix =
+            RibPrefix::with_host_cleared("5.0.0.0/24".parse().unwrap());
 
         // First sync — installs the route.
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
@@ -474,8 +474,8 @@ async fn sync_v4_over_v6_removal() {
         let rib = Rib::default();
 
         let log = util::test::logger();
-        let prefix: RibPrefixFamily =
-            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefix =
+            RibPrefix::with_host_cleared("5.0.0.0/24".parse().unwrap());
 
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
             .expect("sync_prefix");
@@ -545,7 +545,7 @@ async fn sync_mixed_v4_and_v4_over_v6() {
         // RIB has matching paths for both routes.
         let mut rib = Rib::default();
         rib.insert(
-            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into(),
+            RibPrefix::with_host_cleared("5.0.0.0/24".parse().unwrap()),
             vec![
                 Path {
                     nexthop: "10.0.0.1".parse().unwrap(),
@@ -577,8 +577,8 @@ async fn sync_mixed_v4_and_v4_over_v6() {
         });
 
         let log = util::test::logger();
-        let prefix: RibPrefixFamily =
-            "5.0.0.0/24".parse::<Ipv4Net>().unwrap().into();
+        let prefix: RibPrefix =
+            RibPrefix::with_host_cleared("5.0.0.0/24".parse().unwrap());
 
         crate::sync_prefix(tep, &rib, &prefix, &dpd, &ddm, &sw, &log, &rt)
             .expect("sync_prefix");

@@ -149,7 +149,7 @@ fn prop_query_and_key_agree_on_source_errors(
     #[strategy(route_key_group_strategy())] group: ExternalMulticastIp,
 ) {
     let key = MulticastRouteKey::new(Some(source), group).map(drop);
-    let query = MribQuery::new(Some(group), Some(source), None, None).map(drop);
+    let query = MribQuery::new(Some(group), Some(source), None).map(drop);
     prop_assert_eq!(
         query,
         key.map_err(MribQueryError::Route),

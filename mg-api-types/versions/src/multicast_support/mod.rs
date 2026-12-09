@@ -8,6 +8,6 @@
 //! [`mrib`] for the validated addresses, route keys, and routes.
 //!
 //! This version adds MRIB endpoints for static multicast route management and
-//! for querying imported and selected multicast routes.
+//! for querying multicast routes in the MRIB.
 
 pub mod mrib;

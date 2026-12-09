@@ -1912,29 +1912,26 @@ pub trait MgAdminApi {
         request: Query<latest::ndp::NdpInterfaceSelector>,
     ) -> Result<HttpResponseOk<latest::ndp::NdpInterface>, HttpError>;
 
-    /// Get imported multicast routes from `mrib_in`.
+    /// Get multicast routes from the MRIB.
+    ///
+    /// Routes must match all supplied filters.
+    ///
+    /// The server returns HTTP 400 for an invalid address or conflicting
+    /// address families.
     #[endpoint {
         method = GET,
-        path = "/mrib/status/imported",
+        path = "/mrib/status",
         versions = VERSION_MULTICAST_SUPPORT..,
     }]
-    async fn get_mrib_imported(
+    async fn get_mrib(
         rqctx: RequestContext<Self::Context>,
         query: Query<latest::mrib::MribQuery>,
     ) -> Result<HttpResponseOk<Vec<latest::mrib::MulticastRoute>>, HttpError>;
 
-    /// Get selected multicast routes from `mrib_loc`.
-    #[endpoint {
-        method = GET,
-        path = "/mrib/status/selected",
-        versions = VERSION_MULTICAST_SUPPORT..,
-    }]
-    async fn get_mrib_selected(
-        rqctx: RequestContext<Self::Context>,
-        query: Query<latest::mrib::MribQuery>,
-    ) -> Result<HttpResponseOk<Vec<latest::mrib::MulticastRoute>>, HttpError>;
-
-    /// Add static multicast routes.
+    /// Add or update static multicast routes.
+    ///
+    /// Adding a route replaces any existing route with that key, including its
+    /// group ID. If the request repeats a key, the last entry wins.
     #[endpoint {
         method = PUT,
         path = "/static/mroute",
@@ -1945,7 +1942,10 @@ pub trait MgAdminApi {
         request: TypedBody<latest::mrib::MribAddStaticRequest>,
     ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
-    /// Remove static multicast routes.
+    /// Remove static multicast routes by key.
+    ///
+    /// The request's group ID must match the route's group ID. The server
+    /// returns HTTP 204 for every valid request.
     #[endpoint {
         method = DELETE,
         path = "/static/mroute",
@@ -1956,7 +1956,11 @@ pub trait MgAdminApi {
         request: TypedBody<latest::mrib::MribDeleteStaticRequest>,
     ) -> Result<HttpResponseDeleted, HttpError>;
 
-    /// For any source, remove every static multicast route of a group.
+    /// Remove static multicast routes by group.
+    ///
+    /// Each entry matches `(*,G)` and `(S,G)` routes with the same multicast
+    /// group address and group ID. The server returns HTTP 204 for every
+    /// valid request.
     #[endpoint {
         method = DELETE,
         path = "/static/mroute/group",

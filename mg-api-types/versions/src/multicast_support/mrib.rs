@@ -284,13 +284,6 @@ pub struct MulticastRoute {
     pub underlay_group: UnderlayMulticastIpv6,
     /// Protocol that originated the route.
     pub source_protocol: MulticastSourceProtocol,
-    /// ID of the Nexus multicast group that installed this route.
-    ///
-    /// Group-scoped removes only match routes with the same ID. A stale remove
-    /// for an earlier group cannot delete a later group's routes at the same
-    /// `G`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<Uuid>,
 }
 
 impl MulticastRoute {
@@ -304,19 +297,27 @@ impl MulticastRoute {
             key,
             underlay_group,
             source_protocol,
-            group_id: None,
         }
     }
 }
 
 /// Protocol that originated a multicast route entry.
+//
+// TODO: Add a route-origin filter to MRIB queries in the API version
+// introducing dynamic origins (e.g., IGMP or MLD).
 #[derive(
     Debug, Copy, Clone, Serialize, Deserialize, JsonSchema, Eq, PartialEq,
 )]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum MulticastSourceProtocol {
     /// Static route configured via API.
-    Static,
+    Static {
+        /// ID of the Nexus multicast group that added this route.
+        ///
+        /// Deletion requests match this ID to distinguish groups that reuse
+        /// a multicast address.
+        group_id: Uuid,
+    },
 }
 
 /// A static multicast route.
@@ -326,7 +327,7 @@ pub struct StaticMulticastRoute {
     pub key: MulticastRouteKey,
     /// Underlay multicast group address (`ff04::/64`).
     pub underlay_group: UnderlayMulticastIpv6,
-    /// ID of the Nexus multicast group that owns this route.
+    /// ID of the Nexus multicast group that added this route.
     pub group_id: Uuid,
 }
 
@@ -342,11 +343,11 @@ pub struct MribAddStaticRequest {
 pub struct MribDeleteStaticRequest {
     /// List of route keys to delete.
     pub keys: Vec<MulticastRouteKey>,
-    /// Only routes installed under this group ID are removed.
+    /// Only routes added under this group ID are removed.
     pub group_id: Uuid,
 }
 
-/// A multicast group scoped to the Nexus group that owns its routes. It
+/// A multicast group scoped to the Nexus group that added its routes. It
 /// matches all sources for that group.
 #[derive(
     Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash,
@@ -361,21 +362,9 @@ pub struct StaticMulticastGroupKey {
 /// Request body for deleting every static route of a multicast group.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct MribDeleteStaticGroupRequest {
-    /// Groups to delete. Each covers `(*,G)` and every `(S,G)` installed under
-    /// its group ID.
+    /// Groups to delete. Each covers `(*,G)` and every `(S,G)` added under its
+    /// group ID.
     pub groups: Vec<StaticMulticastGroupKey>,
-}
-
-/// Filter for multicast route origin.
-#[derive(
-    Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteOriginFilter {
-    /// Static routes only (operator configured).
-    Static,
-    /// Dynamic routes only (learned via IGMP, MLD, etc.).
-    Dynamic,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -393,23 +382,23 @@ pub enum MribQueryError {
 validated! {
     /// Filters for MRIB routes.
     ///
-    /// Unset filters match all routes.
+    /// An unfiltered query matches all routes, while each supplied filter
+    /// narrows the result.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
     pub struct MribQuery {
         /// Filter by multicast group address.
         #[serde(default)]
         group: Option<ExternalMulticastIp>,
-        /// Filter by source address.
+        /// Filter by unicast source address.
         ///
-        /// Unset matches both `(*,G)` and `(S,G)` routes.
+        /// Omit to match both `(*,G)` and `(S,G)` routes.
         #[serde(default)]
         source: Option<IpAddr>,
         /// Filter by address family.
+        ///
+        /// An explicit family must agree with any supplied group or source.
         #[serde(default)]
         address_family: Option<AddressFamily>,
-        /// Filter by route origin (`static` or `dynamic`).
-        #[serde(default)]
-        route_origin: Option<RouteOriginFilter>,
     }
 
     type Error = MribQueryError;

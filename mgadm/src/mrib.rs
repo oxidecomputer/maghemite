@@ -17,19 +17,9 @@ use clap::{Args, Subcommand};
 use client_common::println_nopipe;
 use mg_admin_client::Client;
 use mg_api_types::mrib::{
-    ExternalMulticastIp, MulticastRoute, RouteOriginFilter,
+    ExternalMulticastIp, MulticastRoute, MulticastSourceProtocol,
 };
 use mg_api_types::rdb::rib::AddressFamily;
-
-fn parse_route_origin(s: &str) -> Result<RouteOriginFilter, String> {
-    match s.to_lowercase().as_str() {
-        "static" => Ok(RouteOriginFilter::Static),
-        "dynamic" => Ok(RouteOriginFilter::Dynamic),
-        _ => Err(format!(
-            "invalid origin: {s} (expected 'static' or 'dynamic')"
-        )),
-    }
-}
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -39,305 +29,147 @@ pub enum Commands {
 
 #[derive(Debug, Args)]
 pub struct StatusCommand {
-    #[command(subcommand)]
-    command: StatusCmd,
-}
+    /// Address family to filter by.
+    #[arg(value_enum)]
+    address_family: Option<AddressFamily>,
 
-#[derive(Subcommand, Debug)]
-pub enum StatusCmd {
-    /// Get the mrib_in table. Contains all configured multicast routes.
-    Imported {
-        /// Address family to filter by.
-        #[arg(value_enum)]
-        address_family: Option<AddressFamily>,
+    /// Multicast group address (if omitted, matches every group).
+    #[arg(short, long, conflicts_with = "address_family")]
+    group: Option<IpAddr>,
 
-        /// Multicast group address (if omitted, lists all routes).
-        #[arg(short, long, conflicts_with = "address_family")]
-        group: Option<IpAddr>,
-
-        /// Source address (omit for any-source (*,G)).
-        #[arg(short, long, conflicts_with = "address_family")]
-        source: Option<IpAddr>,
-
-        /// Filter by route origin ("static" or "dynamic").
-        #[arg(long, value_parser = parse_route_origin)]
-        origin: Option<RouteOriginFilter>,
-    },
-
-    /// Get the mrib_loc table. Contains (*,G) routes and (S,G) routes whose
-    /// source is reachable in the unicast loc-rib.
-    Selected {
-        /// Address family to filter by.
-        #[arg(value_enum)]
-        address_family: Option<AddressFamily>,
-
-        /// Multicast group address (if omitted, lists all routes).
-        #[arg(short, long, conflicts_with = "address_family")]
-        group: Option<IpAddr>,
-
-        /// Source address (omit for any-source (*,G)).
-        #[arg(short, long, conflicts_with = "address_family")]
-        source: Option<IpAddr>,
-
-        /// Filter by route origin ("static" or "dynamic").
-        #[arg(long, value_parser = parse_route_origin)]
-        origin: Option<RouteOriginFilter>,
-    },
+    /// Source address (if omitted, matches both (*,G) and (S,G) routes).
+    #[arg(short, long, conflicts_with = "address_family")]
+    source: Option<IpAddr>,
 }
 
 pub async fn commands(command: Commands, c: Client) -> Result<()> {
-    let Commands::Status(status_cmd) = command;
-    let (selected, address_family, group, source, origin) =
-        match status_cmd.command {
-            StatusCmd::Imported {
-                address_family,
-                group,
-                source,
-                origin,
-            } => (false, address_family, group, source, origin),
-            StatusCmd::Selected {
-                address_family,
-                group,
-                source,
-                origin,
-            } => (true, address_family, group, source, origin),
-        };
+    let Commands::Status(StatusCommand {
+        address_family,
+        group,
+        source,
+    }) = command;
 
     let group = group
         .map(ExternalMulticastIp::try_from)
         .transpose()
         .context("invalid multicast group")?;
 
-    let res = if selected {
-        c.get_mrib_selected(
-            address_family.as_ref(),
-            group.as_ref(),
-            origin.as_ref(),
-            source.as_ref(),
-        )
+    let routes = c
+        .get_mrib(address_family.as_ref(), group.as_ref(), source.as_ref())
         .await
-    } else {
-        c.get_mrib_imported(
-            address_family.as_ref(),
-            group.as_ref(),
-            origin.as_ref(),
-            source.as_ref(),
-        )
-        .await
-    };
-    let routes = res.context("get MRIB routes")?.into_inner();
+        .context("get MRIB routes")?
+        .into_inner();
 
-    let filtered = group.is_some()
-        || source.is_some()
-        || address_family.is_some()
-        || origin.is_some();
-    if routes.is_empty() && filtered {
-        println_nopipe!("No multicast routes match the given filters");
-        return Ok(());
+    if routes.is_empty() {
+        let filtered =
+            group.is_some() || source.is_some() || address_family.is_some();
+        let message = if filtered {
+            "No multicast routes match the given filters"
+        } else {
+            "No multicast routes"
+        };
+        println_nopipe!("{message}");
+    } else {
+        routes.iter().for_each(print_route);
     }
-    print_routes(&routes);
     Ok(())
 }
 
-fn print_routes(routes: &[MulticastRoute]) {
-    if routes.is_empty() {
-        println_nopipe!("No multicast routes");
-        return;
-    }
-    for route in routes {
-        let source = route
-            .key
-            .source()
-            .map_or_else(|| "*".to_string(), |s| s.to_string());
+pub(crate) fn print_route(route: &MulticastRoute) {
+    let source = route
+        .key
+        .source()
+        .map_or_else(|| "*".to_string(), |s| s.to_string());
+    let origin = match route.source_protocol {
+        MulticastSourceProtocol::Static { group_id } => {
+            format!("static group_id={group_id}")
+        }
+    };
 
-        println_nopipe!(
-            "({source},{}) underlay={} protocol={:?}",
-            route.key.group(),
-            route.underlay_group,
-            route.source_protocol,
-        );
-    }
+    println_nopipe!(
+        "({source},{}) underlay={} origin={origin}",
+        route.key.group(),
+        route.underlay_group,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{Parser, error::ErrorKind};
     use std::net::{Ipv4Addr, Ipv6Addr};
 
-    // Wrapper to test subcommand parsing
-    #[derive(Parser, Debug)]
-    struct TestCli {
-        #[command(subcommand)]
-        command: Commands,
+    fn parse_status(args: &[&str]) -> Result<StatusCommand, clap::Error> {
+        let argv = ["mgadm", "--address", "::1", "mrib", "status"]
+            .into_iter()
+            .chain(args.iter().copied());
+        let crate::Commands::Mrib(Commands::Status(cmd)) =
+            crate::Cli::try_parse_from(argv)?.command
+        else {
+            unreachable!("expected mrib status");
+        };
+        Ok(cmd)
     }
 
     #[test]
-    fn test_status_imported_specific_route() {
-        let cli = TestCli::try_parse_from([
-            "test",
-            "status",
-            "imported",
-            "-g",
-            "225.1.2.3",
-        ])
-        .unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Imported { group, source, .. } => {
-                assert_eq!(
-                    group,
-                    Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3)))
-                );
-                assert_eq!(source, None);
-            }
-            _ => panic!("expected Imported"),
-        }
+    fn test_status_specific_route() {
+        let cmd = parse_status(&["-g", "225.1.2.3"]).unwrap();
+        assert_eq!(cmd.group, Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3))));
+        assert_eq!(cmd.source, None);
     }
 
     #[test]
-    fn test_status_imported_specific_route_all_flags() {
-        let cli = TestCli::try_parse_from([
-            "test",
-            "status",
-            "imported",
-            "-g",
-            "225.1.2.3",
-            "-s",
-            "10.0.0.1",
-        ])
-        .unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Imported { group, source, .. } => {
-                assert_eq!(
-                    group,
-                    Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3)))
-                );
-                assert_eq!(
-                    source,
-                    Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
-                );
-            }
-            _ => panic!("expected Imported"),
-        }
+    fn test_status_specific_route_all_flags() {
+        let cmd = parse_status(&["-g", "225.1.2.3", "-s", "10.0.0.1"]).unwrap();
+        assert_eq!(cmd.group, Some(IpAddr::V4(Ipv4Addr::new(225, 1, 2, 3))));
+        assert_eq!(cmd.source, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     }
 
     #[test]
-    fn test_status_selected_specific_route_ipv6() {
-        let cli = TestCli::try_parse_from([
-            "test",
-            "status",
-            "selected",
-            "--group",
-            "ff0e::1",
-            "--source",
-            "2001:db8::1",
-        ])
-        .unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Selected { group, source, .. } => {
-                assert_eq!(
-                    group,
-                    Some(IpAddr::V6(Ipv6Addr::new(
-                        0xff0e, 0, 0, 0, 0, 0, 0, 1
-                    )))
-                );
-                assert_eq!(
-                    source,
-                    Some(IpAddr::V6(Ipv6Addr::new(
-                        0x2001, 0xdb8, 0, 0, 0, 0, 0, 1
-                    )))
-                );
-            }
-            _ => panic!("expected Selected"),
-        }
-    }
-
-    #[test]
-    fn test_status_imported_list_with_af() {
-        let cli =
-            TestCli::try_parse_from(["test", "status", "imported", "ipv4"])
+    fn test_status_specific_route_ipv6() {
+        let cmd =
+            parse_status(&["--group", "ff0e::1", "--source", "2001:db8::1"])
                 .unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Imported {
-                group,
-                address_family,
-                ..
-            } => {
-                assert_eq!(group, None);
-                assert_eq!(address_family, Some(AddressFamily::Ipv4));
-            }
-            _ => panic!("expected Imported"),
-        }
+        assert_eq!(
+            cmd.group,
+            Some(IpAddr::V6(Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 0, 1)))
+        );
+        assert_eq!(
+            cmd.source,
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)))
+        );
     }
 
     #[test]
-    fn test_status_imported_list_with_origin() {
-        let cli = TestCli::try_parse_from([
-            "test", "status", "imported", "--origin", "dynamic",
-        ])
-        .unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Imported { group, origin, .. } => {
-                assert_eq!(group, None);
-                assert_eq!(origin, Some(RouteOriginFilter::Dynamic));
-            }
-            _ => panic!("expected Imported"),
-        }
+    fn test_status_list_with_af() {
+        let cmd = parse_status(&["ipv4"]).unwrap();
+        assert_eq!(cmd.group, None);
+        assert_eq!(cmd.address_family, Some(AddressFamily::Ipv4));
     }
 
     #[test]
-    fn test_status_selected_list_all() {
-        let cli =
-            TestCli::try_parse_from(["test", "status", "selected"]).unwrap();
-
-        let Commands::Status(cmd) = cli.command;
-        match cmd.command {
-            StatusCmd::Selected {
-                group,
-                address_family,
-                origin,
-                ..
-            } => {
-                assert_eq!(group, None);
-                assert_eq!(address_family, None);
-                assert_eq!(origin, None);
-            }
-            _ => panic!("expected Selected"),
-        }
+    fn test_status_list_all() {
+        let cmd = parse_status(&[]).unwrap();
+        assert_eq!(cmd.group, None);
+        assert_eq!(cmd.address_family, None);
+        assert_eq!(cmd.source, None);
     }
 
     #[test]
     fn test_status_filter_combinations() {
-        let parses = |table, args: &[&str]| {
-            let argv = ["test", "status", table]
-                .into_iter()
-                .chain(args.iter().copied());
-            TestCli::try_parse_from(argv).is_ok()
-        };
-        for table in ["imported", "selected"] {
-            for args in [
-                &["-g", "239.1.1.1", "ipv4"][..],
-                &["-s", "10.0.0.1", "ipv4"],
-            ] {
-                assert!(!parses(table, args), "{table} {args:?} should fail");
-            }
-            for args in [
-                &["-g", "239.1.1.1", "--origin", "dynamic"][..],
-                &["-s", "10.0.0.1"],
-                &["--origin", "static", "ipv6"],
-            ] {
-                assert!(parses(table, args), "{table} {args:?} should parse");
-            }
+        for args in [
+            &["-g", "239.1.1.1", "ipv4"][..],
+            &["-s", "10.0.0.1", "ipv4"],
+        ] {
+            let error = parse_status(args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        for args in [
+            &["-g", "239.1.1.1", "-s", "10.0.0.1"][..],
+            &["-s", "10.0.0.1"],
+            &["ipv6"],
+        ] {
+            assert!(parse_status(args).is_ok(), "{args:?} should parse");
         }
     }
 }

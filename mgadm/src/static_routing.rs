@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use client_common::println_nopipe;
 use mg_admin_client::Client;
-use mg_api_types::mrib::MulticastRoute;
 use mg_api_types::rdb::DEFAULT_RIB_PRIORITY_STATIC;
 use oxnet::{Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, Ipv6Addr};
@@ -117,26 +116,11 @@ pub async fn commands(command: Commands, client: Client) -> Result<()> {
             if routes.is_empty() {
                 println_nopipe!("No static multicast routes");
             } else {
-                print_mroutes(&routes);
+                routes.iter().for_each(crate::mrib::print_route);
             }
         }
     }
     Ok(())
-}
-
-fn print_mroutes(routes: &[MulticastRoute]) {
-    for route in routes {
-        let source = route
-            .key
-            .source()
-            .map_or_else(|| "*".to_string(), |s| s.to_string());
-
-        println_nopipe!(
-            "({source}, {}) underlay={}",
-            route.key.group(),
-            route.underlay_group,
-        );
-    }
 }
 
 #[cfg(test)]
