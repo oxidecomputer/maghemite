@@ -1159,7 +1159,7 @@ impl Db {
         }
     }
 
-    /// Apply multicast routes to the MRIB.
+    /// Add or update multicast routes in the MRIB.
     ///
     /// If multiple routes share a key then only the last one is used.
     pub fn add_mcast_routes(
@@ -1180,12 +1180,12 @@ impl Db {
         self.notify_mrib(self.mrib.add_routes(routes.into_values()));
     }
 
-    /// Remove multicast routes from both `mrib_in` and `mrib_loc`.
+    /// Remove multicast routes from the MRIB.
     pub fn remove_mcast_routes(&self, keys: &[MulticastRouteKey]) {
         self.notify_mrib(self.mrib.remove_routes(keys));
     }
 
-    /// Get a multicast route from `mrib_in`.
+    /// Get a multicast route from the MRIB.
     pub fn get_mcast_route(
         &self,
         key: &MulticastRouteKey,
@@ -1193,18 +1193,11 @@ impl Db {
         self.mrib.get_route(key)
     }
 
-    /// Get the MRIB input table, optionally filtered by address family.
+    /// Get the MRIB route table, optionally filtered by address family.
     ///
     /// `None` includes both address families.
-    pub fn full_mrib(&self, af: Option<AddressFamily>) -> MribTable {
-        self.mrib.full_mrib(af)
-    }
-
-    /// Get the installed MRIB table, optionally filtered by address family.
-    ///
-    /// `None` includes both address families.
-    pub fn loc_mrib(&self, af: Option<AddressFamily>) -> MribTable {
-        self.mrib.loc_mrib(af)
+    pub fn get_mcast_routes(&self, af: Option<AddressFamily>) -> MribTable {
+        self.mrib.get_routes(af)
     }
 
     /// Register a watcher for MRIB changes.
@@ -1874,8 +1867,8 @@ mod test {
             MulticastSourceProtocol::Static,
         )]);
         assert!(
-            db.loc_mrib(None).contains_key(&key),
-            "(S,G) without a unicast route to its source is installed"
+            db.get_mcast_routes(None).contains_key(&key),
+            "(S,G) without a unicast route to its source is added"
         );
 
         let (tx, rx) = mpsc::channel();
@@ -1895,16 +1888,15 @@ mod test {
         db.remove_static_routes(&[covering]).unwrap();
 
         assert!(rx.try_recv().is_err(), "unicast changes notified the MRIB");
-        assert!(db.loc_mrib(None).contains_key(&key));
+        assert!(db.get_mcast_routes(None).contains_key(&key));
 
         db.remove_mcast_routes(&[key]);
-        let n = rx.try_recv().expect("removing an installed route notifies");
+        let n = rx.try_recv().expect("removing a route notifies");
         assert!(n.changed.contains(&key));
-        assert!(db.full_mrib(None).is_empty());
-        assert!(db.loc_mrib(None).is_empty());
+        assert!(db.get_mcast_routes(None).is_empty());
     }
 
-    /// Replaying an unchanged static route leaves `mrib_in` as is, without
+    /// Replaying an unchanged static route leaves the MRIB as is, without
     /// notifying watchers.
     #[test]
     fn test_mrib_static_replay_is_unchanged() {
@@ -1927,11 +1919,11 @@ mod test {
         db.add_mcast_routes([route]);
 
         assert!(
-            db.loc_mrib(None).contains_key(&key),
-            "(S,G) was not installed"
+            db.get_mcast_routes(None).contains_key(&key),
+            "(S,G) was not added"
         );
 
-        let before = db.get_mcast_route(&key).expect("route in mrib_in");
+        let before = db.get_mcast_route(&key).expect("route in the MRIB");
 
         let (tx, rx) = mpsc::channel();
         db.watch_mrib("test".to_string(), tx);
@@ -1960,8 +1952,8 @@ mod test {
             "unchanged replay with a duplicate key notified a watcher"
         );
 
-        let after = db.get_mcast_route(&key).expect("route in mrib_in");
-        assert_eq!(after, before, "unchanged replay changed mrib_in");
+        let after = db.get_mcast_route(&key).expect("route in the MRIB");
+        assert_eq!(after, before, "unchanged replay changed the MRIB");
 
         db.remove_mcast_routes(&[key]);
     }
@@ -1984,7 +1976,7 @@ mod test {
             MulticastSourceProtocol::Static,
         );
         db.add_mcast_routes([route.clone()]);
-        assert_eq!(db.loc_mrib(None).get(&key), Some(&route));
+        assert_eq!(db.get_mcast_route(&key), Some(route.clone()));
 
         let (tx, rx) = mpsc::channel();
         db.watch_mrib("test".to_string(), tx);
@@ -1998,11 +1990,10 @@ mod test {
         };
         db.add_mcast_routes([replacement.clone()]);
 
-        let after = db.get_mcast_route(&key).expect("route in mrib_in");
+        let after = db.get_mcast_route(&key).expect("route in the MRIB");
         assert_eq!(after, replacement);
-        assert_eq!(db.loc_mrib(None).get(&key), Some(&after));
         assert_eq!(
-            db.full_mrib(None).into_values().collect::<Vec<_>>(),
+            db.get_mcast_routes(None).into_values().collect::<Vec<_>>(),
             vec![after]
         );
 
@@ -2013,8 +2004,6 @@ mod test {
         db.remove_mcast_routes(&[key]);
     }
 
-    /// `(*,G)` and `(S,G)` routes both install into `mrib_loc` when adding routes,
-    /// even with no unicast route to the source.
     #[test]
     fn test_mrib_any_source_vs_source_specific() {
         let log = init_file_logger("mrib_asm_ssm.log");
@@ -2034,12 +2023,8 @@ mod test {
         db.add_mcast_routes([star_g_route]);
 
         assert!(
-            db.loc_mrib(None).contains_key(&star_g_key),
-            "(*,G) should be in mrib_loc"
-        );
-        assert!(
             db.get_mcast_route(&star_g_key).is_some(),
-            "(*,G) should also be in mrib_in"
+            "(*,G) should be in the MRIB"
         );
 
         let ssm_group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 1, 1, 1))
@@ -2057,11 +2042,7 @@ mod test {
 
         assert!(
             db.get_mcast_route(&sg_key).is_some(),
-            "(S,G) should be in mrib_in"
-        );
-        assert!(
-            db.loc_mrib(None).contains_key(&sg_key),
-            "(S,G) should be in mrib_loc"
+            "(S,G) should be in the MRIB"
         );
 
         let v6_group = ExternalMulticastIp::new("ff0e::5555".parse().unwrap())
@@ -2077,8 +2058,8 @@ mod test {
         db.add_mcast_routes([v6_star_g_route]);
 
         assert!(
-            db.loc_mrib(None).contains_key(&v6_star_g_key),
-            "IPv6 (*,G) should be installed"
+            db.get_mcast_route(&v6_star_g_key).is_some(),
+            "IPv6 (*,G) should be in the MRIB"
         );
 
         let v6_ssm_group = ExternalMulticastIpv6::new(Ipv6Addr::new(
@@ -2101,11 +2082,7 @@ mod test {
 
         assert!(
             db.get_mcast_route(&v6_sg_key).is_some(),
-            "IPv6 (S,G) should be in mrib_in"
-        );
-        assert!(
-            db.loc_mrib(None).contains_key(&v6_sg_key),
-            "IPv6 (S,G) should be in mrib_loc"
+            "IPv6 (S,G) should be in the MRIB"
         );
 
         db.remove_mcast_routes(&[star_g_key, sg_key, v6_star_g_key, v6_sg_key]);
@@ -2156,15 +2133,8 @@ mod test {
                 .collect();
             assert!(
                 configured.iter().all(|&c| c) || configured.iter().all(|&c| !c),
-                "batches interleaved in mrib_in: {configured:?}"
+                "batches interleaved in the MRIB: {configured:?}"
             );
-            for key in &keys {
-                assert_eq!(
-                    db.loc_mrib(None).contains_key(key),
-                    db.get_mcast_route(key).is_some(),
-                    "mrib_loc disagrees with mrib_in for {key}"
-                );
-            }
 
             db.remove_mcast_routes(&keys);
         }
@@ -2209,7 +2179,7 @@ mod test {
         let n = rx.try_recv().expect("add notifies");
         assert_eq!(n.changed, keys.iter().copied().collect());
         assert!(rx.try_recv().is_err(), "one notification per add");
-        assert_eq!(db.loc_mrib(None).len(), keys.len());
+        assert_eq!(db.get_mcast_routes(None).len(), keys.len());
 
         db.remove_mcast_routes(&keys);
         let n = rx.try_recv().expect("remove notifies");
