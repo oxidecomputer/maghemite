@@ -163,11 +163,11 @@ rev = "7bdb93d99511f236a13ba7a67a7371f7a4743a7d"
 
 [workspace.dependencies.dpd-client]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
+rev = "ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 
 [workspace.dependencies.dpd-types-versions]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "b6baf126a257dc913146fbd4e08623cde530f1f0"
+rev = "ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 
 # XXX remove when oxnet#110 lands in a release
 [patch.crates-io]
