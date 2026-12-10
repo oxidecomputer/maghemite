@@ -1538,7 +1538,9 @@ dependencies = [
 name = "ddm-protocol"
 version = "0.1.0"
 dependencies = [
+ "dpd-types-versions",
  "expectorate",
+ "mg-api-types-versions",
  "oxnet",
  "schemars 0.8.22",
  "serde",
