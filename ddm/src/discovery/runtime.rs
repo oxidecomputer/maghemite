@@ -28,6 +28,7 @@ const DDM_MADDR: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xdd);
 const DDM_PORT: u16 = 0xddd;
 const SOLICIT: u8 = 1;
 const ADVERTISE: u8 = 1 << 1;
+const MCAST_CAPABLE: u8 = 1 << 2;
 /// Advertisements waiting for the neighbor thread. A peer advertises about
 /// once per solicit interval and any one advertisement refreshes the neighbor,
 /// so a short queue suffices; listeners drop advertisements when it is full
@@ -69,7 +70,7 @@ impl DiscoveryPacket {
     fn new_advertisement(hostname: String, kind: RouterKind) -> Self {
         Self {
             version: Version::V2 as u8,
-            flags: ADVERTISE,
+            flags: ADVERTISE | MCAST_CAPABLE,
             hostname,
             kind,
         }
@@ -81,6 +82,10 @@ impl DiscoveryPacket {
 
     fn is_advertisement(&self) -> bool {
         (self.flags & ADVERTISE) != 0
+    }
+
+    fn is_mcast_capable(&self) -> bool {
+        (self.flags & MCAST_CAPABLE) != 0
     }
 }
 
@@ -353,6 +358,7 @@ fn handle_msg(
         }) else {
             return;
         };
+        let version = version.with_multicast(msg.is_mcast_capable());
         let sender = PeerIdentity {
             addr: *source_ip,
             hostname: msg.hostname,
@@ -516,4 +522,63 @@ fn advertise(
     let n = ctx.uc_socket.send_to(data.as_slice(), &sa)?;
     stats.advertisements_sent.fetch_add(1, Ordering::Relaxed);
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multicast_capability_upgrades_to_v4() {
+        for version in [Version::V2, Version::V3, Version::V4] {
+            assert_eq!(version.with_multicast(true), Version::V4);
+            assert_eq!(version.with_multicast(false), version);
+        }
+    }
+
+    #[test]
+    fn unknown_version_bytes_are_rejected() {
+        for byte in [0u8, 1, 5, 255] {
+            assert!(Version::try_from(byte).is_err(), "version byte {byte}");
+        }
+        for (byte, version) in
+            [(2u8, Version::V2), (3, Version::V3), (4, Version::V4)]
+        {
+            assert_eq!(Version::try_from(byte).unwrap(), version);
+        }
+    }
+
+    #[test]
+    fn only_the_multicast_flag_signals_capability() {
+        let packet = |flags| DiscoveryPacket {
+            version: Version::V2 as u8,
+            flags,
+            kind: RouterKind::Server,
+            hostname: "router".into(),
+        };
+        assert!(packet(MCAST_CAPABLE).is_mcast_capable());
+        assert!(packet(ADVERTISE | MCAST_CAPABLE).is_mcast_capable());
+        assert!(!packet(ADVERTISE).is_mcast_capable());
+        assert!(!packet(SOLICIT | ADVERTISE).is_mcast_capable());
+        assert!(!packet(1 << 3).is_mcast_capable());
+    }
+
+    #[test]
+    fn only_advertisements_convey_multicast_capability() {
+        let solicitation = DiscoveryPacket::new_solicitation(
+            "router".into(),
+            RouterKind::Server,
+        );
+        assert_eq!(solicitation.version, Version::V2 as u8);
+        assert_eq!(solicitation.flags, SOLICIT);
+
+        let advertisement = DiscoveryPacket::new_advertisement(
+            "router".into(),
+            RouterKind::Transit,
+        );
+        assert_eq!(advertisement.version, Version::V2 as u8);
+        assert_eq!(advertisement.flags, ADVERTISE | MCAST_CAPABLE);
+        assert!(!solicitation.is_mcast_capable());
+        assert!(advertisement.is_mcast_capable());
+    }
 }

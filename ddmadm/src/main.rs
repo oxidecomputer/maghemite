@@ -83,6 +83,18 @@ enum SubCommand {
     /// Withdraw tunnel endpoints from a transit router.
     TunnelWithdraw(TunnelEndpoint),
 
+    /// Get the multicast groups a DDM router knows about.
+    MulticastImported,
+
+    /// Get the multicast groups a DDM router has originated.
+    MulticastOriginated,
+
+    /// Advertise a multicast group from a DDM router.
+    MulticastAdvertise(MulticastDestinationArgs),
+
+    /// Withdraw a multicast group from a DDM router.
+    MulticastWithdraw(MulticastDestinationArgs),
+
     /// Sync prefix information from peers.
     Sync,
 
@@ -113,6 +125,29 @@ struct TunnelEndpoint {
 
     #[arg(short, long)]
     pub metric: u64,
+}
+
+#[derive(Debug, Parser)]
+struct MulticastDestinationArgs {
+    #[arg(short = 'g', long)]
+    pub group: types::ExternalMulticastIp,
+
+    #[arg(short = 'u', long)]
+    pub underlay_group: types::UnderlayMulticastIpv6,
+
+    #[arg(short, long)]
+    pub source: Option<IpAddr>,
+}
+
+impl TryFrom<MulticastDestinationArgs> for types::MulticastDestination {
+    type Error = types::MulticastRouteError;
+
+    fn try_from(args: MulticastDestinationArgs) -> Result<Self, Self::Error> {
+        Ok(types::MulticastDestination {
+            key: types::MulticastRouteKey::new(args.source, args.group)?,
+            underlay_group: args.underlay_group,
+        })
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -328,6 +363,71 @@ async fn run() -> Result<()> {
                 }])
                 .await?;
         }
+        SubCommand::MulticastImported => {
+            let msg = client.get_multicast_groups().await?;
+            let mut routes: Vec<_> = msg.into_inner().into_iter().collect();
+            routes.sort_by_key(|route| {
+                (destination_sort_key(&route.destination), route.nexthop)
+            });
+            let mut tw = TabWriter::new(stdout());
+            writeln!(
+                &mut tw,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                "Group".dimmed(),
+                "Source".dimmed(),
+                "Underlay Group".dimmed(),
+                "Next Hop".dimmed(),
+                "Interface".dimmed(),
+                "Path".dimmed(),
+            )?;
+            for route in &routes {
+                writeln!(
+                    &mut tw,
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    route.destination.key.group(),
+                    source_col(route.destination.key.source()),
+                    route.destination.underlay_group,
+                    route.nexthop,
+                    route.ifname,
+                    route.path.join(" "),
+                )?;
+            }
+            tw.flush()?;
+        }
+        SubCommand::MulticastOriginated => {
+            let msg = client.get_originated_multicast_groups().await?;
+            let mut destinations: Vec<_> =
+                msg.into_inner().into_iter().collect();
+            destinations.sort_by_key(destination_sort_key);
+            let mut tw = TabWriter::new(stdout());
+            writeln!(
+                &mut tw,
+                "{}\t{}\t{}",
+                "Group".dimmed(),
+                "Source".dimmed(),
+                "Underlay Group".dimmed(),
+            )?;
+            for destination in &destinations {
+                writeln!(
+                    &mut tw,
+                    "{}\t{}\t{}",
+                    destination.key.group(),
+                    source_col(destination.key.source()),
+                    destination.underlay_group,
+                )?;
+            }
+            tw.flush()?;
+        }
+        SubCommand::MulticastAdvertise(args) => {
+            client
+                .advertise_multicast_groups(&vec![args.try_into()?])
+                .await?;
+        }
+        SubCommand::MulticastWithdraw(args) => {
+            client
+                .withdraw_multicast_groups(&vec![args.try_into()?])
+                .await?;
+        }
         SubCommand::Sync => {
             client.sync().await?;
         }
@@ -347,6 +447,19 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn destination_sort_key(
+    destination: &types::MulticastDestination,
+) -> (types::MulticastRouteKey, types::UnderlayMulticastIpv6) {
+    (destination.key, destination.underlay_group)
+}
+
+fn source_col(source: Option<IpAddr>) -> String {
+    match source {
+        Some(s) => s.to_string(),
+        None => String::from("(*,G)"),
+    }
 }
 
 /// Session metrics shown by `peer-stats`, in display order.

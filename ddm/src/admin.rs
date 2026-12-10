@@ -18,10 +18,10 @@ use ddm_api::ddm_admin_api_mod;
 use ddm_api_types::admin::{
     EnableStatsRequest, ExpirePathParams, PrefixMap, StatsProducer,
 };
-use ddm_api_types::db::{PeerInfo, RouterKind, TunnelRoute};
+use ddm_api_types::db::{MulticastRoute, PeerInfo, RouterKind, TunnelRoute};
 use ddm_api_types::exchange::PathVector;
 use ddm_api_types::external_peers::ExternalPeers;
-use ddm_api_types::net::TunnelOrigin;
+use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
 use ddm_api_types_versions::v4;
 use dropshot::ApiDescription;
 use dropshot::ApiDescriptionBuildErrors;
@@ -428,6 +428,60 @@ impl DdmAdminApi for DdmAdminApiImpl {
         ctx.stats
             .originated_tunnel_endpoints
             .store(ctx.db.originated_tunnel_count() as u64, Ordering::Relaxed);
+
+        Ok(HttpResponseUpdatedNoContent())
+    }
+
+    async fn get_originated_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<MulticastDestination>>, HttpError> {
+        let ctx = lock!(ctx.context());
+        Ok(HttpResponseOk(ctx.db.originated_mcast()))
+    }
+
+    async fn get_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<MulticastRoute>>, HttpError> {
+        let ctx = lock!(ctx.context());
+        Ok(HttpResponseOk(ctx.db.imported_mcast()))
+    }
+
+    async fn advertise_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<MulticastDestination>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let ctx = lock!(ctx.context());
+        let groups = request.into_inner();
+        slog::info!(ctx.log, "advertise multicast groups";
+            "count" => groups.len());
+        ctx.db.originate_mcast(&groups);
+
+        for e in ctx.event_channels() {
+            e.send(Event::Admin(AdminEvent::Announce(PrefixSet::Multicast(
+                groups.clone(),
+            ))))
+            .map_err(AdminError::from)?;
+        }
+
+        Ok(HttpResponseUpdatedNoContent())
+    }
+
+    async fn withdraw_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<MulticastDestination>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let ctx = lock!(ctx.context());
+        let groups = request.into_inner();
+        slog::info!(ctx.log, "withdraw multicast groups";
+            "count" => groups.len());
+        ctx.db.withdraw_mcast(&groups);
+
+        for e in ctx.event_channels() {
+            e.send(Event::Admin(AdminEvent::Withdraw(PrefixSet::Multicast(
+                groups.clone(),
+            ))))
+            .map_err(AdminError::from)?;
+        }
 
         Ok(HttpResponseUpdatedNoContent())
     }

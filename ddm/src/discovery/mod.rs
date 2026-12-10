@@ -104,11 +104,27 @@ mod runtime;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::handler;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, num_enum::TryFromPrimitive)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    num_enum::TryFromPrimitive,
+)]
 #[repr(u8)]
 pub enum Version {
     V2 = 2,
     V3 = 3,
+    V4 = 4,
+}
+
+impl Version {
+    pub(crate) fn with_multicast(self, mcast_capable: bool) -> Self {
+        if mcast_capable { Version::V4 } else { self }
+    }
 }
 
 #[derive(Error, Debug)]

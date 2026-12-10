@@ -56,6 +56,23 @@ impl Update {
             && tunnel.as_ref().is_none_or(v3::TunnelUpdate::is_empty)
             && multicast.as_ref().is_none_or(MulticastUpdate::is_empty)
     }
+
+    pub fn withdrawals_only(self) -> Self {
+        Self {
+            underlay: self
+                .underlay
+                .map(|u| v3::UnderlayUpdate::withdraw(u.withdraw))
+                .filter(|u| !u.withdraw.is_empty()),
+            tunnel: self
+                .tunnel
+                .map(|t| v3::TunnelUpdate::withdraw(t.withdraw))
+                .filter(|t| !t.withdraw.is_empty()),
+            multicast: self
+                .multicast
+                .map(|m| MulticastUpdate::withdraw(m.withdraw))
+                .filter(|m| !m.withdraw.is_empty()),
+        }
+    }
 }
 
 impl From<v3::UnderlayUpdate> for Update {
@@ -141,6 +158,18 @@ impl MulticastUpdate {
                 .iter()
                 .map(|pv| pv.with_path_element(element.clone()))
                 .collect(),
+        }
+    }
+
+    pub fn break_loops(&self, router_id: &str) -> Self {
+        Self {
+            announce: self
+                .announce
+                .iter()
+                .filter(|pv| !pv.path.iter().any(|id| id == router_id))
+                .cloned()
+                .collect(),
+            withdraw: self.withdraw.clone(),
         }
     }
 }
@@ -320,6 +349,82 @@ mod tests {
             v2.tunnel.unwrap().announce,
             crate::v2::TunnelUpdate::from(tunnel_update()).announce,
         );
+    }
+
+    #[test]
+    fn withdrawals_only_remove_empty_sections() {
+        let withdraw_pv = MulticastPathVector {
+            destination: mcast_destination("233.252.0.2", "ff04::2"),
+            path: vec![],
+        };
+        let underlay_withdraw = v3::PathVector {
+            destination: "fd00:1::/64".parse().unwrap(),
+            path: vec!["router-1".into()],
+        };
+
+        for withdraw in [HashSet::new(), HashSet::from([withdraw_pv])] {
+            let update = Update {
+                underlay: Some(v3::UnderlayUpdate {
+                    withdraw: HashSet::from([underlay_withdraw.clone()]),
+                    ..underlay_update()
+                }),
+                tunnel: Some(tunnel_update()),
+                multicast: Some(MulticastUpdate {
+                    withdraw: withdraw.clone(),
+                    ..multicast_update()
+                }),
+            };
+
+            let stripped = update.withdrawals_only();
+            let underlay = stripped.underlay.unwrap();
+            assert!(underlay.announce.is_empty());
+            assert_eq!(
+                underlay.withdraw,
+                HashSet::from([underlay_withdraw.clone()])
+            );
+            assert!(stripped.tunnel.is_none());
+            if withdraw.is_empty() {
+                assert!(stripped.multicast.is_none());
+            } else {
+                let multicast = stripped.multicast.unwrap();
+                assert!(multicast.announce.is_empty());
+                assert_eq!(multicast.withdraw, withdraw);
+            }
+        }
+    }
+
+    #[test]
+    fn announcement_only_update_has_no_withdrawals() {
+        let update = Update {
+            underlay: Some(underlay_update()),
+            tunnel: Some(tunnel_update()),
+            multicast: Some(multicast_update()),
+        };
+        assert!(update.withdrawals_only().is_empty());
+    }
+
+    #[test]
+    fn break_loops_drops_looped_announcements() {
+        let clean = MulticastPathVector {
+            destination: mcast_destination("233.252.0.1", "ff04::1"),
+            path: vec!["router-1".into(), "router-2".into()],
+        };
+        let looped = MulticastPathVector {
+            destination: mcast_destination("233.252.0.2", "ff04::2"),
+            path: vec!["router-1".into(), "local".into()],
+        };
+        let withdrawn = MulticastPathVector {
+            destination: mcast_destination("233.252.0.3", "ff04::3"),
+            path: vec!["local".into()],
+        };
+        let update = MulticastUpdate {
+            announce: HashSet::from([clean.clone(), looped]),
+            withdraw: HashSet::from([withdrawn.clone()]),
+        };
+
+        let sans_loops = update.break_loops("local");
+        assert_eq!(sans_loops.announce, HashSet::from([clean]));
+        assert_eq!(sans_loops.withdraw, HashSet::from([withdrawn]));
     }
 
     fn v3_pull_response() -> v3::PullResponse {
