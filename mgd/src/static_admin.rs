@@ -110,8 +110,15 @@ pub async fn static_remove_v4_route(
     ctx: RequestContext<Arc<HandlerContext>>,
     request: TypedBody<DeleteStaticRoute4Request>,
 ) -> Result<HttpResponseDeleted, HttpError> {
-    StaticRoutesToRemove::from(request.into_inner().routes.list)
-        .remove(&ctx.context().db)
+    let routes = request.into_inner().routes.list;
+    for route in routes.iter().filter(|r| !r.prefix.is_network_address()) {
+        slog::warn!(
+            ctx.log,
+            "skipping static route removal with host bits set";
+            "prefix" => %route.prefix
+        );
+    }
+    StaticRoutesToRemove::from(routes).remove(&ctx.context().db)
 }
 
 pub async fn static_list_v4_routes(
@@ -145,8 +152,15 @@ pub async fn static_remove_v6_route(
     ctx: RequestContext<Arc<HandlerContext>>,
     request: TypedBody<DeleteStaticRoute6Request>,
 ) -> Result<HttpResponseDeleted, HttpError> {
-    StaticRoutesToRemove::from(request.into_inner().routes.list)
-        .remove(&ctx.context().db)
+    let routes = request.into_inner().routes.list;
+    for route in routes.iter().filter(|r| !r.prefix.is_network_address()) {
+        slog::warn!(
+            ctx.log,
+            "skipping static route removal with host bits set";
+            "prefix" => %route.prefix
+        );
+    }
+    StaticRoutesToRemove::from(routes).remove(&ctx.context().db)
 }
 
 pub async fn static_list_v6_routes(
