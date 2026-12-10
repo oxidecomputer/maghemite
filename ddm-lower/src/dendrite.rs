@@ -6,11 +6,9 @@
 
 use crate::{InterfaceName, Route};
 use dpd_client::Error as ProgenitorError;
-use dpd_client::types::error::ConversionError;
-use dpd_client::types::{
-    Ipv6Route, Ipv6RouteUpdate, LinkId, PortId, Qsfp, Rear,
-};
+use dpd_client::types::{Ipv6Route, Ipv6RouteUpdate, LinkId, PortId};
 use dpd_client::{Client, ClientState};
+use mg_common::tfport::{self, TfportError};
 use slog::Logger;
 use slog::{error, info, o};
 use slog_error_chain::SlogInlineError;
@@ -21,21 +19,11 @@ const DDM_DPD_TAG: &str = "ddmd";
 
 #[derive(thiserror::Error, Debug, SlogInlineError)]
 pub enum Error {
-    #[error("invalid port prefix: expected tfportrear or tfportqsfp, got {0}")]
-    InvalidPortPrefix(InterfaceName),
-    #[error("invalid rear port name {port_name} for interface {ifname}")]
-    InvalidRearPortName {
+    #[error("failed to resolve switch port and link for interface {ifname}")]
+    Tfport {
         ifname: InterfaceName,
-        port_name: String,
         #[source]
-        err: ConversionError,
-    },
-    #[error("invalid front port name {port_name} for interface {ifname}")]
-    InvalidFrontPortName {
-        ifname: InterfaceName,
-        port_name: String,
-        #[source]
-        err: ConversionError,
+        err: TfportError,
     },
     #[error("failed to list routes from dendrite")]
     ListRoutes {
@@ -111,8 +99,8 @@ impl DendriteBackend {
     /// be used by the reconciler for statistics and external reporting.
     pub async fn add_underlay_routes(&self, routes: Vec<Route>) {
         for r in routes {
-            let port_id = match port_id_for_ifname(&r.ifname) {
-                Ok(port_id) => port_id,
+            let (port_id, link_id) = match port_link_for_ifname(&r.ifname) {
+                Ok(port_link) => port_link,
                 Err(error) => {
                     error!(
                         self.log,
@@ -127,9 +115,6 @@ impl DendriteBackend {
                 self.log,
                 "[{}] adding route {} -> {}", r.ifname, r.dest, r.gw,
             );
-
-            // TODO breakout considerations
-            let link_id = LinkId(0);
 
             let target = Ipv6Route {
                 tag: DDM_DPD_TAG.into(),
@@ -221,56 +206,30 @@ impl DendriteBackend {
     }
 }
 
-/// Map a tfport interface name (`tfport{rear,qsfp}{N}_0`) to the dendrite
-/// switch port it fronts.
+/// Map an untagged tfport interface name (`tfport{rear,qsfp}{N}_{L}`) to the
+/// dendrite switch port and link it fronts. A VLAN interface
+/// (`tfportqsfp0_0.100`) is rejected.
 //
-// TODO this is gross, use link type properties rather than futzing
-// around with strings.
+// TODO: resolve the port from link properties (the tfport's ASIC port, joined
+// against dpd's tfport info) beyond just parsing the interface name.
 // See https://github.com/oxidecomputer/maghemite/issues/1033
 //
 // The error size comes from the ProgenitorError variants on `Error`; this
 // internal helper isn't worth boxing over.
 #[allow(clippy::result_large_err)]
-fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
-    if let Some(egress_port_num) = ifname
-        .as_str()
-        .strip_prefix("tfportrear")
-        .and_then(|x| x.strip_suffix("_0"))
-        .map(|x| x.trim())
-        .and_then(|x| x.parse::<u8>().ok())
-    {
-        let port_name = format!("rear{}", egress_port_num);
-        match Rear::try_from(&port_name) {
-            Ok(rear) => Ok(PortId::Rear(rear)),
-            Err(err) => Err(Error::InvalidRearPortName {
-                ifname: ifname.clone(),
-                port_name,
-                err,
-            }),
+fn port_link_for_ifname(
+    ifname: &InterfaceName,
+) -> Result<(PortId, LinkId), Error> {
+    tfport::port_link_from_untagged_ifname(ifname.as_str()).map_err(|err| {
+        Error::Tfport {
+            ifname: ifname.clone(),
+            err,
         }
-    } else if let Some(egress_port_num) = ifname
-        .as_str()
-        .strip_prefix("tfportqsfp")
-        .and_then(|x| x.strip_suffix("_0"))
-        .map(|x| x.trim())
-        .and_then(|x| x.parse::<u8>().ok())
-    {
-        let port_name = format!("qsfp{}", egress_port_num);
-        match Qsfp::try_from(&port_name) {
-            Ok(qsfp) => Ok(PortId::Qsfp(qsfp)),
-            Err(err) => Err(Error::InvalidFrontPortName {
-                ifname: ifname.clone(),
-                port_name,
-                err,
-            }),
-        }
-    } else {
-        Err(Error::InvalidPortPrefix(ifname.clone()))
-    }
+    })
 }
 
 /// Map a dendrite switch port and link back to the tfport interface name that
-/// fronts it, the inverse of [`port_id_for_ifname`].
+/// fronts it, the inverse of [`port_link_for_ifname`].
 //
 // This must agree with `tfport_name` in dendrite's tfportd, which is what
 // actually names these devices.
@@ -279,9 +238,116 @@ fn ifname_for_port_link(port_id: &PortId, link_id: &LinkId) -> InterfaceName {
 }
 
 #[cfg(test)]
-mod test {
-    use super::*;
+mod tests {
+    use super::{
+        DendriteBackend, Error, ifname_for_port_link, port_link_for_ifname,
+    };
+    use crate::{InterfaceName, Route};
+    use dpd_client::types::{Ipv6RouteUpdate, LinkId, PortId};
+    use dropshot::{
+        ApiDescription, ConfigDropshot, HttpError, HttpResponseOk,
+        HttpResponseUpdatedNoContent, RequestContext, ServerBuilder,
+        UntypedBody, endpoint,
+    };
+    use mg_common::tfport::TfportError;
     use pretty_assertions::assert_eq;
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[endpoint {
+        method = PUT,
+        path = "/route/ipv6",
+    }]
+    async fn store_ipv6_route(
+        rqctx: RequestContext<Mutex<Vec<Ipv6RouteUpdate>>>,
+        body: UntypedBody,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        let update = serde_json::from_slice(body.as_bytes())
+            .map_err(|err| HttpError::for_bad_request(None, err.to_string()))?;
+        rqctx.context().lock().unwrap().push(update);
+        Ok(HttpResponseUpdatedNoContent())
+    }
+
+    #[endpoint {
+        method = GET,
+        path = "/route/ipv6",
+    }]
+    async fn list_ipv6_routes(
+        rqctx: RequestContext<Mutex<Vec<Ipv6RouteUpdate>>>,
+    ) -> Result<HttpResponseOk<serde_json::Value>, HttpError> {
+        let items: Vec<_> = rqctx
+            .context()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|u| serde_json::json!({ "cidr": u.cidr, "targets": [u.target] }))
+            .collect();
+        Ok(HttpResponseOk(
+            serde_json::json!({ "items": items, "next_page": null }),
+        ))
+    }
+
+    #[tokio::test]
+    async fn listed_underlay_routes_match_installed() {
+        let mut api = ApiDescription::new();
+        api.register(store_ipv6_route).unwrap();
+        api.register(list_ipv6_routes).unwrap();
+        let log = util::test::logger();
+        let server = ServerBuilder::new(api, Mutex::default(), log.clone())
+            .config(ConfigDropshot {
+                bind_address: "[::1]:0".parse().unwrap(),
+                ..Default::default()
+            })
+            .start()
+            .unwrap();
+        let SocketAddr::V6(addr) = server.local_addr() else {
+            panic!("expected an IPv6 listener");
+        };
+        let backend = DendriteBackend::new(addr, &log);
+        let dest = "fd00:1::/64".parse().unwrap();
+        let gw = "fe80::1".parse().unwrap();
+        let desired: HashSet<Route> = [
+            (dest, "tfportqsfp7_3"),
+            ("fd00:2::/64".parse().unwrap(), "tfportqsfp7_0"),
+            ("fd00:3::/64".parse().unwrap(), "tfportrear2_0"),
+        ]
+        .into_iter()
+        .map(|(dest, name)| Route {
+            dest,
+            gw,
+            ifname: ifname(name),
+        })
+        .collect();
+        let mut routes = vec![Route {
+            dest: "fd00:4::/64".parse().unwrap(),
+            gw,
+            ifname: ifname("tfportqsfp7_3.100"),
+        }];
+        routes.extend(desired.iter().cloned());
+        timeout(Duration::from_secs(30), backend.add_underlay_routes(routes))
+            .await
+            .expect("installing underlay routes timed out");
+        {
+            let updates = server.app_private().lock().unwrap();
+            assert_eq!(updates.len(), desired.len(), "{updates:?}");
+            let update = updates.iter().find(|u| u.cidr == dest).unwrap();
+            assert_eq!(update.target.port_id.to_string(), "qsfp7");
+            assert_eq!(update.target.link_id, LinkId(3));
+            assert_eq!(update.target.vlan_id, None);
+        }
+
+        let current =
+            timeout(Duration::from_secs(30), backend.list_underlay_routes())
+                .await
+                .expect("listing underlay routes timed out")
+                .unwrap();
+        server.close().await.unwrap();
+
+        assert_eq!(current, desired);
+    }
 
     fn ifname(s: &str) -> InterfaceName {
         InterfaceName::new(s)
@@ -289,76 +355,42 @@ mod test {
 
     #[test]
     fn test_ifname_for_port_link() {
-        for name in ["tfportrear0_0", "tfportrear31_0", "tfportqsfp7_0"] {
-            let port_id = port_id_for_ifname(&ifname(name)).unwrap();
-            assert_eq!(
-                ifname_for_port_link(&port_id, &LinkId(0)),
-                ifname(name),
-                "{name}"
-            );
-        }
-
-        // Links other than 0 are reported as dendrite sees them, even though
-        // we only ever install routes on link 0 today.
+        let rear = PortId::Rear("rear0".parse().unwrap());
         assert_eq!(
-            ifname_for_port_link(
-                &port_id_for_ifname(&ifname("tfportqsfp1_0")).unwrap(),
-                &LinkId(2),
-            ),
-            ifname("tfportqsfp1_2"),
+            ifname_for_port_link(&rear, &LinkId(0)),
+            ifname("tfportrear0_0")
+        );
+        let qsfp = PortId::Qsfp("qsfp7".parse().unwrap());
+        assert_eq!(
+            ifname_for_port_link(&qsfp, &LinkId(3)),
+            ifname("tfportqsfp7_3")
         );
     }
 
     #[test]
-    fn test_port_id_for_ifname() {
-        assert_eq!(
-            port_id_for_ifname(&ifname("tfportrear0_0"))
-                .unwrap()
-                .to_string(),
-            "rear0"
-        );
-        assert_eq!(
-            port_id_for_ifname(&ifname("tfportrear31_0"))
-                .unwrap()
-                .to_string(),
-            "rear31"
-        );
-        assert_eq!(
-            port_id_for_ifname(&ifname("tfportqsfp7_0"))
-                .unwrap()
-                .to_string(),
-            "qsfp7"
-        );
-
+    fn test_port_link_for_ifname_errors() {
         // A port number that parses as u8 but is out of range for the switch
-        // is a port-name error, not a prefix error.
+        // fails when building the `dpd` port name.
         assert!(matches!(
-            port_id_for_ifname(&ifname("tfportrear255_0")),
-            Err(Error::InvalidRearPortName { .. })
+            port_link_for_ifname(&ifname("tfportrear255_0")),
+            Err(Error::Tfport {
+                err: TfportError::InvalidRearPortName { .. },
+                ..
+            })
         ));
         assert!(matches!(
-            port_id_for_ifname(&ifname("tfportqsfp255_0")),
-            Err(Error::InvalidFrontPortName { .. })
+            port_link_for_ifname(&ifname("tfportqsfp255_0")),
+            Err(Error::Tfport {
+                err: TfportError::InvalidQsfpPortName { .. },
+                ..
+            })
         ));
-
-        // Everything else falls through to the prefix error, including
-        // non-numeric and out-of-u8 port numbers and missing/other link
-        // suffixes.
-        for bad in [
-            "igb0",
-            "tfport0_0",
-            "tfportrear0",
-            "tfportrearX_0",
-            "tfportrear0_1",
-            "tfportrear300_0",
-        ] {
-            assert!(
-                matches!(
-                    port_id_for_ifname(&ifname(bad)),
-                    Err(Error::InvalidPortPrefix(_))
-                ),
-                "{bad}"
-            );
-        }
+        assert!(matches!(
+            port_link_for_ifname(&ifname("tfportqsfp0_0.100")),
+            Err(Error::Tfport {
+                err: TfportError::Tagged { vlan: 100, .. },
+                ..
+            })
+        ));
     }
 }
