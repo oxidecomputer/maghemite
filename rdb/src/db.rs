@@ -823,7 +823,20 @@ impl Db {
 
                 let key_str = String::from_utf8_lossy(&key);
                 match serde_json::from_str::<T>(&key_str) {
-                    Ok(item) => Some(StaticRouteKey::with_host_cleared(item)),
+                    Ok(item) => {
+                        let route: StaticRoute = item.into();
+                        if !route.prefix.is_network_address() {
+                            rdb_log!(
+                                self,
+                                error,
+                                "skipping static route entry {key_str:?} \
+                                 with host bits set";
+                                "unit" => UNIT_PERSISTENT
+                            );
+                            return None;
+                        }
+                        Some(StaticRouteKey::with_host_cleared(route))
+                    }
                     Err(e) => {
                         rdb_log!(
                             self,
