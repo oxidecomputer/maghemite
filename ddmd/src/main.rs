@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use anyhow::Context;
 use camino::Utf8PathBuf;
 use clap::{ArgGroup, Parser};
 use ddm::admin::{ApiHandlerContext, RouterStats, Tunables};
@@ -143,11 +144,11 @@ struct Arg {
     admin_port_file: Option<Utf8PathBuf>,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     oxide_tokio_rt::run(run())
 }
 
-async fn run() {
+async fn run() -> anyhow::Result<()> {
     let arg = Arg::parse();
 
     let log = init_logger();
@@ -155,13 +156,13 @@ async fn run() {
     let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(1);
     handle_signals(sig_rx, log.clone())
         .await
-        .expect("set up refresh signal handler");
+        .context("set up refresh signal handler")?;
 
     let db = Db::new();
 
     let rt = Arc::new(tokio::runtime::Handle::current());
     let hostname = hostname::get()
-        .expect("failed to get hostname")
+        .context("get hostname")?
         .to_string_lossy()
         .to_string();
 
@@ -170,7 +171,7 @@ async fn run() {
         None => hostname.clone(),
     };
 
-    let sms = start_state_machines(&arg, &db, &router_id, &rt, &log);
+    let sms = start_state_machines(&arg, &db, &router_id, &rt, &log)?;
 
     #[cfg(all(feature = "backend", target_os = "illumos"))]
     if !arg.api_only {
@@ -184,9 +185,9 @@ async fn run() {
                 let (host, port) = (arg.dpd_host.as_str(), arg.dpd_port);
                 let addrs: Vec<_> = (host, port)
                     .to_socket_addrs()
-                    .unwrap_or_else(|e| {
-                        panic!("resolve dpd host {host:?} port {port}: {e}")
-                    })
+                    .with_context(|| {
+                        format!("resolve dpd host {host:?} port {port}")
+                    })?
                     .collect();
                 let dpd_addr = addrs
                     .iter()
@@ -194,12 +195,12 @@ async fn run() {
                         std::net::SocketAddr::V6(v6) => Some(*v6),
                         std::net::SocketAddr::V4(_) => None,
                     })
-                    .unwrap_or_else(|| {
-                        panic!(
+                    .with_context(|| {
+                        format!(
                             "dpd host {host:?} port {port} must resolve to an IPv6 \
                              address, got {addrs:?}"
                         )
-                    });
+                    })?;
                 TransitReconciler::new(db.clone(), dpd_addr, log.clone())
                     .spawn();
             }
@@ -208,7 +209,7 @@ async fn run() {
                     db.clone(),
                     log.clone(),
                     arg.addresses.as_slice(),
-                )
+                )?
                 .spawn();
             }
         }
@@ -272,9 +273,11 @@ async fn run() {
         context,
         log.clone(),
     )
-    .expect("started ddmd admin API server");
+    .map_err(anyhow::Error::msg)
+    .context("start ddmd admin API server")?;
 
     std::thread::park();
+    Ok(())
 }
 
 /// Build, wire, and start the per-address routing state machines.
@@ -291,9 +294,9 @@ fn start_state_machines(
     router_id: &str,
     rt: &Arc<tokio::runtime::Handle>,
     log: &Logger,
-) -> Vec<StateMachine> {
+) -> anyhow::Result<Vec<StateMachine>> {
     if arg.api_only {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut sms = Vec::new();
@@ -356,10 +359,12 @@ fn start_state_machines(
     }
 
     for sm in &mut sms {
-        sm.run().unwrap();
+        sm.run().with_context(|| {
+            format!("start state machine for {}", sm.ctx.config.aobj_name)
+        })?;
     }
 
-    sms
+    Ok(sms)
 }
 
 /// Non-illumos variant: the routing state machine depends on illumos
@@ -372,8 +377,8 @@ fn start_state_machines(
     _hostname: &str,
     _rt: &Arc<tokio::runtime::Handle>,
     _log: &Logger,
-) -> Vec<StateMachine> {
-    Vec::new()
+) -> anyhow::Result<Vec<StateMachine>> {
+    Ok(Vec::new())
 }
 
 pub(crate) fn init_logger() -> Logger {
