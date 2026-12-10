@@ -42,6 +42,9 @@ mod smf;
 ))]
 struct Arg {
     /// Address objects to route over.
+    ///
+    /// On transit routers, `ddmd` uses these address objects to identify the
+    /// rear links it owns for underlay multicast membership.
     #[arg(short, long = "addr", name = "addr")]
     addresses: Vec<String>,
 
@@ -201,8 +204,13 @@ async fn run() -> anyhow::Result<()> {
                              address, got {addrs:?}"
                         )
                     })?;
-                TransitReconciler::new(db.clone(), dpd_addr, log.clone())
-                    .spawn();
+                TransitReconciler::new(
+                    db.clone(),
+                    dpd_addr,
+                    log.clone(),
+                    arg.addresses.as_slice(),
+                )
+                .spawn();
             }
             RouterKind::Server => {
                 ServerReconciler::new(

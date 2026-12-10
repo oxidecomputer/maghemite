@@ -1555,6 +1555,11 @@ dependencies = [
  "ddm-api-types",
  "derive_more 2.1.1",
  "dpd-client",
+ "dpd-types-versions",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "libnet",
  "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
@@ -1564,9 +1569,11 @@ dependencies = [
  "reqwest 0.13.5",
  "schemars 0.8.22",
  "serde",
+ "serde_json",
  "slog",
  "slog-error-chain",
  "thiserror 2.0.21",
+ "tokio",
  "util",
 ]
 
@@ -4251,6 +4258,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "util",
+ "uuid",
 ]
 
 [[package]]
@@ -4271,6 +4279,8 @@ dependencies = [
  "client-common",
  "ddm-admin-client",
  "ddm-api-types-versions",
+ "dpd-client",
+ "dpd-types-versions",
  "oxnet",
  "rand 0.10.4",
  "serde_json",

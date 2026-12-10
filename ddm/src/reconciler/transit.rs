@@ -6,12 +6,13 @@
 //! dendrite. See [`crate::reconciler`] for the overall design.
 
 use crate::db::Db;
+use crate::reconciler::mcast::McastReconciler;
 use crate::reconciler::{
     RECONCILE_INTERVAL, ReconcilerTrigger, desired_underlay,
 };
-use crate::{dbg, err, inf};
-use ddm_lower::Route;
+use crate::{dbg, err, inf, wrn};
 use ddm_lower::dendrite::DendriteBackend;
+use ddm_lower::{InterfaceName, Route};
 use slog::Logger;
 use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
@@ -26,19 +27,52 @@ const LOG_TAG: &str = "transit_reconciler";
 pub struct TransitReconciler {
     db: Db,
     backend: DendriteBackend,
+    dpd_addr: SocketAddrV6,
+    session_links: Vec<InterfaceName>,
     log: Logger,
 }
 
 impl TransitReconciler {
-    pub fn new(db: Db, dpd_addr: SocketAddrV6, log: Logger) -> Self {
+    pub fn new(
+        db: Db,
+        dpd_addr: SocketAddrV6,
+        log: Logger,
+        configured_addrobjs: &[String],
+    ) -> Self {
+        let session_links = configured_addrobjs
+            .iter()
+            .filter_map(|addrobj| {
+                let Some((ifname, _)) = addrobj.split_once('/') else {
+                    wrn!(
+                        log,
+                        LOG_TAG,
+                        "omitting addrobj {addrobj:?} from multicast session \
+                         links because it has no '/'"
+                    );
+                    return None;
+                };
+                Some(InterfaceName::new(ifname))
+            })
+            .collect();
         Self {
             db,
             backend: DendriteBackend::new(dpd_addr, &log),
+            dpd_addr,
+            session_links,
             log,
         }
     }
 
+    /// Spawn the unicast and multicast reconcilers as separate tasks, so a
+    /// slow pass in one doesn't hold up the other.
     pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+        let mcast = McastReconciler::new(
+            self.db.clone(),
+            self.dpd_addr,
+            self.session_links.clone(),
+            &self.log,
+        );
+        tokio::spawn(mcast.run());
         tokio::spawn(self.run())
     }
 
