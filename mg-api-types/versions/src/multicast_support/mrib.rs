@@ -301,6 +301,26 @@ impl MulticastRoute {
     }
 }
 
+impl fmt::Display for MulticastRoute {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} underlay={} origin={}",
+            self.key, self.underlay_group, self.source_protocol
+        )
+    }
+}
+
+impl fmt::Display for MulticastSourceProtocol {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static { group_id } => {
+                write!(f, "static group_id={group_id}")
+            }
+        }
+    }
+}
+
 /// Protocol that originated a multicast route entry.
 //
 // TODO: Add a route-origin filter to MRIB queries in the API version

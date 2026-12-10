@@ -16,9 +16,7 @@ use clap::{Args, Subcommand};
 
 use client_common::println_nopipe;
 use mg_admin_client::Client;
-use mg_api_types::mrib::{
-    ExternalMulticastIp, MulticastRoute, MulticastSourceProtocol,
-};
+use mg_api_types::mrib::{ExternalMulticastIp, MulticastRoute};
 use mg_api_types::rdb::rib::AddressFamily;
 
 #[derive(Subcommand, Debug)]
@@ -76,21 +74,7 @@ pub async fn commands(command: Commands, c: Client) -> Result<()> {
 }
 
 pub(crate) fn print_route(route: &MulticastRoute) {
-    let source = route
-        .key
-        .source()
-        .map_or_else(|| "*".to_string(), |s| s.to_string());
-    let origin = match route.source_protocol {
-        MulticastSourceProtocol::Static { group_id } => {
-            format!("static group_id={group_id}")
-        }
-    };
-
-    println_nopipe!(
-        "({source},{}) underlay={} origin={origin}",
-        route.key.group(),
-        route.underlay_group,
-    );
+    println_nopipe!("{route}");
 }
 
 #[cfg(test)]
