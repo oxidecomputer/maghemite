@@ -19,6 +19,7 @@ use ddm::sm::{SmContext, StateMachine};
 use ddm_api_types::DEFAULT_ADMIN_PORT;
 use ddm_api_types::db::RouterKind;
 use mg_common::lock;
+use mg_common::net::AddrObj;
 use signal::handle_signals;
 use slog::{Drain, Logger, error};
 #[cfg(all(feature = "backend", target_os = "illumos"))]
@@ -43,7 +44,7 @@ mod smf;
 struct Arg {
     /// Address objects to route over.
     #[arg(short, long = "addr", name = "addr")]
-    addresses: Vec<String>,
+    addresses: Vec<AddrObj>,
 
     /// How long to wait between solicitations (milliseconds).
     #[arg(long, default_value_t = millis_u64(SOLICIT_INTERVAL))]
@@ -209,7 +210,7 @@ async fn run() -> anyhow::Result<()> {
                     db.clone(),
                     log.clone(),
                     arg.addresses.as_slice(),
-                )?
+                )
                 .spawn();
             }
         }
@@ -319,8 +320,7 @@ fn start_state_machines(
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
             exchange_port: arg.exchange_port,
-            aobj_name: name.clone(),
-            if_name: String::new(),
+            addrobj_name: name.clone(),
             if_index: 0,
             kind: arg.kind,
             addr: Ipv6Addr::UNSPECIFIED,
@@ -353,14 +353,14 @@ fn start_state_machines(
         // dont give a state machine an event sender to itself.
         sm.ctx.event_channels = event_channels
             .iter()
-            .filter(|(name, _)| **name != sm.ctx.config.aobj_name)
+            .filter(|(name, _)| **name != sm.ctx.config.addrobj_name)
             .map(|(name, tx)| (name.clone(), tx.clone()))
             .collect();
     }
 
     for sm in &mut sms {
         sm.run().with_context(|| {
-            format!("start state machine for {}", sm.ctx.config.aobj_name)
+            format!("start state machine for {}", sm.ctx.config.addrobj_name)
         })?;
     }
 
@@ -410,4 +410,40 @@ pub fn get_styles() -> clap::builder::Styles {
         .error(anstyle::Style::new().bold().fg_color(Some(
             anstyle::Color::Rgb(anstyle::RgbColor(232, 104, 134)),
         )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_zone_addresses() {
+        let names: Vec<_> = (0..32)
+            .map(|port| format!("tfportrear{port}_0/ll"))
+            .collect();
+        let args = ["ddmd", "--kind", "transit", "--dendrite"]
+            .into_iter()
+            .chain(names.iter().flat_map(|name| ["-a", name.as_str()]));
+        let arg = Arg::try_parse_from(args).unwrap();
+        let parsed: Vec<_> =
+            arg.addresses.into_iter().map(String::from).collect();
+        assert_eq!(parsed, names);
+    }
+
+    #[test]
+    fn global_zone_addresses() {
+        for (a, b) in [("cxgbe0/ll", "cxgbe1/ll"), ("net0/ll", "net1/ll")] {
+            let arg = Arg::try_parse_from(["ddmd", "-a", a, "-a", b]).unwrap();
+            let parsed: Vec<_> =
+                arg.addresses.into_iter().map(String::from).collect();
+            assert_eq!(parsed, [a, b]);
+        }
+    }
+
+    #[test]
+    fn bad_addr_rejected_at_startup() {
+        let err = Arg::try_parse_from(["ddmd", "-a", "net0/ll", "-a", "net1/"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
 }

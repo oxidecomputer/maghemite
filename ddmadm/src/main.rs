@@ -12,6 +12,7 @@ use ddm_api_types_versions::latest::external_peers::ExternalPeers;
 use ddm_api_types_versions::latest::net as types;
 use mg_common::cli::oxide_cli_style;
 use mg_common::format_duration_human;
+use mg_common::net::AddrObj;
 use oximeter::types::{
     Datum, FieldValue, ProducerResults, ProducerResultsItem,
 };
@@ -88,7 +89,7 @@ enum SubCommand {
 
     /// Set external peers as a list of address objects.
     SetExternalPeers {
-        addr_obj: Vec<String>,
+        addr_obj: Vec<AddrObj>,
     },
 
     // Get external peers
@@ -118,7 +119,7 @@ struct TunnelEndpoint {
 #[derive(Debug, Parser)]
 struct PeerStats {
     /// Address object of the session to show. None shows every session.
-    addrobj: Option<String>,
+    addrobj: Option<AddrObj>,
 
     /// Oximeter producer ID. If not set, it is fetched from the router.
     #[arg(long)]
@@ -334,7 +335,10 @@ async fn run() -> Result<()> {
         SubCommand::SetExternalPeers { addr_obj } => {
             client
                 .set_external_peers(&ExternalPeers {
-                    address_objects: addr_obj.iter().cloned().collect(),
+                    address_objects: addr_obj
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
                 })
                 .await?;
         }
@@ -435,7 +439,8 @@ async fn peer_stats(client: &Client, args: PeerStats) -> Result<()> {
     }
 
     if let Some(addrobj) = &args.addrobj {
-        sessions.retain(|name, _| name == addrobj);
+        let addrobj = addrobj.to_string();
+        sessions.retain(|name, _| *name == addrobj);
         if sessions.is_empty() {
             return Err(anyhow!("no session on address object {addrobj}"));
         }

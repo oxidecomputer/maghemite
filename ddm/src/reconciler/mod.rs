@@ -14,7 +14,7 @@
 //! reconciler handles them; transits keep tunnel routes in the RIB for
 //! redistribution.
 
-use ddm_lower::{InterfaceName, Route};
+use ddm_lower::Route;
 use derive_more::Display;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -45,7 +45,7 @@ pub(crate) fn desired_underlay(
         .map(|r| Route {
             dest: r.destination.clear_host(),
             gw: r.nexthop,
-            ifname: InterfaceName::new(r.ifname.clone()),
+            ifname: r.ifname.clone(),
         })
         .collect()
 }
@@ -73,7 +73,7 @@ mod test {
             data.imported.insert(crate::db::Route {
                 destination: "fd00:1::/64".parse().unwrap(),
                 nexthop: "fe80::1".parse().unwrap(),
-                ifname: "cxgbe0".to_string(),
+                ifname: "cxgbe0".parse().unwrap(),
                 path,
             });
         }
@@ -82,7 +82,7 @@ mod test {
         let expected = HashSet::from([Route {
             dest: "fd00:1::/64".parse().unwrap(),
             gw: "fe80::1".parse().unwrap(),
-            ifname: InterfaceName::new("cxgbe0"),
+            ifname: "cxgbe0".parse().unwrap(),
         }]);
         assert_eq!(desired, expected);
     }
@@ -94,7 +94,7 @@ mod test {
             data.imported.insert(crate::db::Route {
                 destination: dest.parse().unwrap(),
                 nexthop: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
-                ifname: "vioif1".to_string(),
+                ifname: "vioif1".parse().unwrap(),
                 path: vec!["a".to_string()],
             });
         }
@@ -102,7 +102,7 @@ mod test {
         let expected = HashSet::from([Route {
             dest: "fd80:252f:7f85:13f0::/64".parse().unwrap(),
             gw: "fe80::aa40:25ff:fe4d:1204".parse().unwrap(),
-            ifname: InterfaceName::new("vioif1"),
+            ifname: "vioif1".parse().unwrap(),
         }]);
         assert_eq!(desired_underlay(&data.imported), expected);
     }

@@ -69,6 +69,7 @@ impl State for Init {
         event: Receiver<Event>,
     ) -> (Option<Box<dyn State>>, Receiver<Event>) {
         self.ctx.iface.transition(FsmState::Init);
+        let name = self.ctx.config.addrobj_name.to_string();
         loop {
             // Check for shutdown or new peers
             while let Ok(e) = event.try_recv() {
@@ -77,29 +78,27 @@ impl State for Init {
                         return (None, event);
                     }
                     Event::Admin(AdminEvent::NewExternalPeer {
-                        aobj_name,
+                        addrobj_name,
                         tx,
                     }) => {
-                        self.ctx.event_channels.insert(aobj_name, tx);
+                        self.ctx.event_channels.insert(addrobj_name, tx);
                     }
                     _ => {
                         wrn!(
                             self.log,
-                            self.ctx.config.aobj_name,
+                            self.ctx.config.addrobj_name,
                             "event unhandled in init state: {e:?}"
                         );
                     }
                 }
             }
-            let info = match get_ipaddr_info(&self.ctx.config.aobj_name) {
+            let info = match get_ipaddr_info(&name) {
                 Ok(info) => info,
                 Err(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "failed to get IPv6 address for interface {}: {}",
-                        &self.ctx.config.aobj_name,
-                        e
+                        self.ctx.config.addrobj_name,
+                        "failed to get IPv6 address: {e}"
                     );
                     sleep(self.ctx.config.ip_addr_wait);
                     continue;
@@ -110,23 +109,19 @@ impl State for Init {
                 IpAddr::V4(_) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "specified address {} is not IPv6",
-                        &self.ctx.config.aobj_name
+                        self.ctx.config.addrobj_name,
+                        "address is not IPv6"
                     );
                     sleep(self.ctx.config.ip_addr_wait);
                     continue;
                 }
             };
-            self.ctx.config.if_name.clone_from(&info.ifname);
             self.ctx.config.if_index = info.index as u32;
             self.ctx.config.addr = addr;
-            self.ctx
-                .iface
-                .set_if_info(info.index as u32, info.ifname.clone());
+            self.ctx.iface.set_if_info(info.index as u32);
             inf!(
                 self.log,
-                self.ctx.config.if_name,
+                self.ctx.config.addrobj_name,
                 "sm initialized with addr {} on if {} index {}",
                 &addr,
                 &info.ifname,
@@ -146,7 +141,7 @@ impl State for Init {
                 Err(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "failed to start discovery handler: {e}",
                     );
                     sleep(self.ctx.config.solicit_interval);
@@ -188,9 +183,8 @@ impl State for Solicit {
                 Err(e) => {
                     err!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "solicit event recv: {}",
-                        e
+                        self.ctx.config.addrobj_name,
+                        "solicit event recv: {e}"
                     );
                     continue;
                 }
@@ -199,7 +193,7 @@ impl State for Solicit {
                 Event::Discovery(DiscoveryEvent::Advertise(peer)) => {
                     dbg!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "transition solicit -> exchange"
                     );
                     return (
@@ -215,7 +209,7 @@ impl State for Solicit {
                 Event::Discovery(DiscoveryEvent::SolicitFail) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "exiting solicit state due to failed solicit",
                     );
                     return (
@@ -226,8 +220,11 @@ impl State for Solicit {
                         event,
                     );
                 }
-                Event::Admin(AdminEvent::NewExternalPeer { aobj_name, tx }) => {
-                    self.ctx.event_channels.insert(aobj_name, tx);
+                Event::Admin(AdminEvent::NewExternalPeer {
+                    addrobj_name,
+                    tx,
+                }) => {
+                    self.ctx.event_channels.insert(addrobj_name, tx);
                 }
                 Event::Admin(AdminEvent::Shutdown) => {
                     if let Some(x) = self.ctx.discovery_stop.as_mut() {
@@ -238,17 +235,15 @@ impl State for Solicit {
                 Event::Admin(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "admin event in solicit state: {:?}",
-                        e
+                        self.ctx.config.addrobj_name,
+                        "admin event in solicit state: {e:?}"
                     );
                 }
                 Event::Peer(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "peer event in solicit state: {:?}",
-                        e
+                        self.ctx.config.addrobj_name,
+                        "peer event in solicit state: {e:?}"
                     );
                 }
             }
@@ -272,7 +267,7 @@ impl Exchange {
         let rt = self.ctx.rt.clone();
         let log = self.log.clone();
         let interval = self.ctx.config.solicit_interval;
-        let if_name = self.ctx.config.if_name.clone();
+        let addrobj_name = self.ctx.config.addrobj_name.clone();
         let ctx = self.ctx.clone();
 
         spawn(move || {
@@ -280,7 +275,7 @@ impl Exchange {
                 crate::exchange::pull(&ctx, &peer, rt.clone(), stop.clone())
             {
                 sleep(interval);
-                wrn!(log, if_name, "exchange pull: {}", e);
+                wrn!(log, addrobj_name, "exchange pull: {e}");
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -291,7 +286,7 @@ impl Exchange {
     fn wait_for_exchange_server_to_start(&self) {
         inf!(
             self.log,
-            self.ctx.config.if_name,
+            self.ctx.config.addrobj_name,
             "waiting for exchange server to start"
         );
         let interval = 250; // TODO as parameter
@@ -305,12 +300,12 @@ impl Exchange {
                 Err(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "exchange server not started: {e}",
                     );
                     inf!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "retrying in {interval} ms",
                     );
                     sleep(Duration::from_millis(interval))
@@ -330,7 +325,7 @@ impl Exchange {
         if let Err(e) = initial_pull.join() {
             err!(
                 self.log,
-                self.ctx.config.if_name,
+                self.ctx.config.addrobj_name,
                 "failed to join initial pull thread: {e:?}",
             );
         }
@@ -347,7 +342,7 @@ impl Exchange {
 
         dbg!(
             self.log,
-            self.ctx.config.if_name,
+            self.ctx.config.addrobj_name,
             "redistributing expire to {} peers",
             self.ctx.event_channels.len()
         );
@@ -355,10 +350,14 @@ impl Exchange {
         // Only send withdraws for expirations that result in a total loss
         // of reachability to a destination for the given path.
         let imported = self.ctx.db.imported();
-        dbg!(self.log, self.ctx.config.if_name, "imported: {imported:#?}");
         dbg!(
             self.log,
-            self.ctx.config.if_name,
+            self.ctx.config.addrobj_name,
+            "imported: {imported:#?}"
+        );
+        dbg!(
+            self.log,
+            self.ctx.config.addrobj_name,
             "to_remove: {to_remove:#?}"
         );
         to_remove.retain(|x| {
@@ -368,7 +367,7 @@ impl Exchange {
         });
         dbg!(
             self.log,
-            self.ctx.config.if_name,
+            self.ctx.config.addrobj_name,
             "to_remove (retained): {to_remove:#?}"
         );
 
@@ -426,10 +425,14 @@ impl State for Exchange {
                 Err(e) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "exchange handler start: {e}",
                     );
-                    inf!(self.log, self.ctx.config.if_name, "retrying in 1 s",);
+                    inf!(
+                        self.log,
+                        self.ctx.config.addrobj_name,
+                        "retrying in 1 s",
+                    );
                     sleep(Duration::from_secs(1));
                     continue;
                 }
@@ -449,7 +452,7 @@ impl State for Exchange {
             self.ctx.first_run = false;
             crate::sm::send(
                 Event::Admin(AdminEvent::NewExternalPeer {
-                    aobj_name: self.ctx.config.aobj_name.clone(),
+                    addrobj_name: self.ctx.config.addrobj_name.clone(),
                     tx: self.ctx.tx.clone(),
                 }),
                 &mut self.ctx.event_channels,
@@ -462,9 +465,8 @@ impl State for Exchange {
                 Err(e) => {
                     err!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "exchange event recv: {}",
-                        e
+                        self.ctx.config.addrobj_name,
+                        "exchange event recv: {e}"
                     );
                     continue;
                 }
@@ -491,10 +493,14 @@ impl State for Exchange {
                         continue;
                     };
 
-                    err!(self.log, self.ctx.config.if_name, "announce: {}", e,);
+                    err!(
+                        self.log,
+                        self.ctx.config.addrobj_name,
+                        "announce: {e}",
+                    );
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "expiring peer {} due to failed announce",
                         self.peer,
                     );
@@ -529,13 +535,12 @@ impl State for Exchange {
 
                     err!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "announce tunnel: {}",
-                        e,
+                        self.ctx.config.addrobj_name,
+                        "announce tunnel: {e}",
                     );
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "expiring peer {} due to failed tunnel announce",
                         self.peer,
                     );
@@ -574,10 +579,14 @@ impl State for Exchange {
                         continue;
                     };
 
-                    err!(self.log, self.ctx.config.if_name, "withdraw: {}", e,);
+                    err!(
+                        self.log,
+                        self.ctx.config.addrobj_name,
+                        "withdraw: {e}",
+                    );
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "expiring peer {} due to failed withdraw",
                         self.peer,
                     );
@@ -613,13 +622,12 @@ impl State for Exchange {
 
                     err!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "withdraw tunnel: {}",
-                        e,
+                        self.ctx.config.addrobj_name,
+                        "withdraw tunnel: {e}",
                     );
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "expiring peer {} due to failed tunnel withdraw",
                         self.peer,
                     );
@@ -644,9 +652,8 @@ impl State for Exchange {
 
                     inf!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "administratively expiring peer {}",
-                        peer,
+                        self.ctx.config.addrobj_name,
+                        "administratively expiring peer {peer}",
                     );
                     self.expire_peer(
                         &exchange_thread,
@@ -671,13 +678,15 @@ impl State for Exchange {
                     ) {
                         err!(
                             self.log,
-                            self.ctx.config.if_name,
-                            "exchange pull: {}",
-                            e
+                            self.ctx.config.addrobj_name,
+                            "exchange pull: {e}"
                         );
                     }
                 }
-                Event::Admin(AdminEvent::NewExternalPeer { aobj_name, tx }) => {
+                Event::Admin(AdminEvent::NewExternalPeer {
+                    addrobj_name,
+                    tx,
+                }) => {
                     // Send the new peer only the routes learned from our own
                     // peer. Every sibling does the same, so together they send
                     // one copy of the imported table rather than one each.
@@ -705,7 +714,7 @@ impl State for Exchange {
                         })))
                         .is_ok()
                     {
-                        self.ctx.event_channels.insert(aobj_name, tx);
+                        self.ctx.event_channels.insert(addrobj_name, tx);
                     }
                 }
                 Event::Admin(AdminEvent::Shutdown) => {
@@ -722,10 +731,9 @@ impl State for Exchange {
                 Event::Peer(PeerEvent::Push(update)) => {
                     inf!(
                         self.log,
-                        self.ctx.config.if_name,
-                        "push to {}: {:#?}",
+                        self.ctx.config.addrobj_name,
+                        "push to {}: {update:#?}",
                         self.peer,
-                        update,
                     );
 
                     let Some(push) = update.underlay else {
@@ -744,13 +752,12 @@ impl State for Exchange {
                     {
                         err!(
                             self.log,
-                            self.ctx.config.if_name,
-                            "announce: {}",
-                            e,
+                            self.ctx.config.addrobj_name,
+                            "announce: {e}",
                         );
                         wrn!(
                             self.log,
-                            self.ctx.config.if_name,
+                            self.ctx.config.addrobj_name,
                             "expiring peer {} due to failed announce",
                             self.peer,
                         );
@@ -779,13 +786,12 @@ impl State for Exchange {
                     {
                         err!(
                             self.log,
-                            self.ctx.config.if_name,
-                            "withdraw: {}",
-                            e,
+                            self.ctx.config.addrobj_name,
+                            "withdraw: {e}",
                         );
                         wrn!(
                             self.log,
-                            self.ctx.config.if_name,
+                            self.ctx.config.addrobj_name,
                             "expiring peer {} due to failed withdraw",
                             self.peer,
                         );
@@ -806,7 +812,7 @@ impl State for Exchange {
                 Event::Peer(PeerEvent::Redistribute(mut update)) => {
                     dbg!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "redistributing update to {} peers",
                         self.ctx.event_channels.len()
                     );
@@ -821,17 +827,15 @@ impl State for Exchange {
                         for x in announce_loop {
                             wrn!(
                                 self.log,
-                                self.ctx.config.if_name,
-                                "loop detected: dropping announcement: {:?}",
-                                x,
+                                self.ctx.config.addrobj_name,
+                                "loop detected: dropping announcement: {x:?}",
                             )
                         }
                         for x in withdraw_loop {
                             wrn!(
                                 self.log,
-                                self.ctx.config.if_name,
-                                "loop detected: dropping withdraw {:?}",
-                                x,
+                                self.ctx.config.addrobj_name,
+                                "loop detected: dropping withdraw {x:?}",
                             )
                         }
 
@@ -845,7 +849,7 @@ impl State for Exchange {
                 Event::Discovery(DiscoveryEvent::SolicitFail) => {
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "expiring peer {} due to failed solicit",
                         self.peer,
                     );
@@ -874,7 +878,7 @@ impl State for Exchange {
                     // announcement.
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "discovered peer changed to {peer}, expiring peer {}",
                         self.peer,
                     );
@@ -895,7 +899,7 @@ impl State for Exchange {
                     // Our peer has expired. Return to Solicit.
                     wrn!(
                         self.log,
-                        self.ctx.config.if_name,
+                        self.ctx.config.addrobj_name,
                         "peer {} expired by discovery subsystem",
                         self.peer,
                     );

@@ -37,10 +37,11 @@ use dropshot::RequestContext;
 use dropshot::TypedBody;
 use iddqd::IdOrdMap;
 use mg_common::lock;
+use mg_common::net::{AddrObj, AddrObjError};
 use oxnet::Ipv6Net;
 use slog::{Logger, error, info, o, warn};
 use slog_error_chain::InlineErrorChain;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -95,7 +96,10 @@ enum AdminError {
     UnsupportedRouterKind(RouterKind),
 
     #[error("address object {0} is in use by a non-external peer")]
-    AddressObjectInUse(String),
+    AddressObjectInUse(AddrObj),
+
+    #[error("invalid address object")]
+    InvalidAddressObject(#[from] AddrObjError),
 
     #[error("stats are not enabled")]
     StatsDisabled,
@@ -120,7 +124,8 @@ impl From<AdminError> for HttpError {
         let msg = InlineErrorChain::new(&e).to_string();
         match e {
             AdminError::UnsupportedRouterKind(_)
-            | AdminError::AddressObjectInUse(_) => {
+            | AdminError::AddressObjectInUse(_)
+            | AdminError::InvalidAddressObject(_) => {
                 Self::for_bad_request(None, msg)
             }
             AdminError::StatsDisabled => {
@@ -245,7 +250,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 .iter()
                 .map(|sm| {
                     (
-                        sm.config.aobj_name.clone(),
+                        sm.config.addrobj_name.to_string(),
                         sm.iface.snapshot().peer_info(),
                     )
                 })
@@ -506,7 +511,13 @@ impl DdmAdminApi for DdmAdminApiImpl {
         let mut ctx = lock!(ctx.context());
         ctx.require_router_kind(RouterKind::Transit)?;
 
-        let rq = request.into_inner();
+        let requested = request
+            .into_inner()
+            .address_objects
+            .into_iter()
+            .map(AddrObj::try_from)
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(AdminError::from)?;
 
         // State machines are identified by address object name, so an
         // external peer must not reuse one belonging to a static peer.
@@ -514,26 +525,26 @@ impl DdmAdminApi for DdmAdminApiImpl {
             .peers
             .iter()
             .filter(|p| !p.iface.snapshot().external)
-            .map(|p| &p.config.aobj_name)
-            .find(|aobj| rq.address_objects.contains(*aobj))
+            .map(|p| &p.config.addrobj_name)
+            .find(|aobj| requested.contains(*aobj))
         {
             return Err(AdminError::AddressObjectInUse(aobj.clone()).into());
         }
 
         let current = ctx.db.get_external_peers();
-        let to_create = rq.address_objects.difference(&current);
-        let to_remove = current.difference(&rq.address_objects);
+        let to_create = requested.difference(&current);
+        let to_remove = current.difference(&requested);
 
         info!(ctx.log, "peer change request";
-            "requested" => ?rq.address_objects,
+            "requested" => ?requested,
             "to_create" => ?to_create,
             "to_remove" => ?to_remove,
             "current" => ?current,
         );
-        ctx.db.set_external_peers(rq.address_objects.clone());
+        ctx.db.set_external_peers(requested.clone());
 
-        for addr_obj in to_create.into_iter() {
-            if ctx.peers.get(addr_obj.as_str()).is_some() {
+        for addr_obj in to_create {
+            if ctx.peers.get(addr_obj).is_some() {
                 // this should not be possible given we still hold the ctx lock
                 error!(
                     ctx.log,
@@ -551,9 +562,8 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 ip_addr_wait: ctx.tunables.ip_addr_wait,
                 exchange_timeout: ctx.tunables.exchange_timeout,
                 exchange_port: ctx.tunables.exchange_tcp_port,
-                aobj_name: addr_obj.clone(),
-                if_name: String::default(), // initialized in state machine
-                if_index: 0,                // initialized in state machine
+                addrobj_name: addr_obj.clone(),
+                if_index: 0, // initialized in state machine
                 // External peers are only a thing for transit routers.
                 kind: RouterKind::Transit,
                 addr: Ipv6Addr::UNSPECIFIED,
@@ -566,7 +576,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 event_channels: ctx
                     .peers
                     .iter()
-                    .map(|p| (p.config.aobj_name.clone(), p.tx.clone()))
+                    .map(|p| (p.config.addrobj_name.clone(), p.tx.clone()))
                     .collect(),
                 tx: tx.clone(),
                 log: ctx.log.clone(),
@@ -587,11 +597,9 @@ impl DdmAdminApi for DdmAdminApiImpl {
             ctx.peers.insert_overwrite(sm_ctx);
         }
 
-        for aobj in to_remove.into_iter() {
-            let Some(p) = ctx
-                .peers
-                .get(aobj.as_str())
-                .filter(|p| p.iface.snapshot().external)
+        for aobj in to_remove {
+            let Some(p) =
+                ctx.peers.get(aobj).filter(|p| p.iface.snapshot().external)
             else {
                 warn!(
                     ctx.log,
@@ -601,7 +609,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
             };
             let _ = p.tx.send(Event::Admin(AdminEvent::Shutdown));
             info!(ctx.log, "removing external peer for address object {aobj}");
-            ctx.peers.remove(aobj.as_str());
+            ctx.peers.remove(aobj);
         }
 
         Ok(HttpResponseUpdatedNoContent())
@@ -614,7 +622,12 @@ impl DdmAdminApi for DdmAdminApiImpl {
         ctx.require_router_kind(RouterKind::Transit)?;
 
         Ok(HttpResponseOk(ExternalPeers {
-            address_objects: ctx.db.get_external_peers(),
+            address_objects: ctx
+                .db
+                .get_external_peers()
+                .into_iter()
+                .map(String::from)
+                .collect(),
         }))
     }
 }

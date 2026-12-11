@@ -5,9 +5,8 @@
 use ddm_api_types::db::TunnelRoute;
 use ddm_api_types::net::TunnelOrigin;
 use ddm_protocol::v3::PathVector;
+use mg_common::net::{AddrObj, InterfaceName};
 use oxnet::{IpNet, Ipv6Net};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv6Addr;
 use tokio::sync::watch;
@@ -54,7 +53,7 @@ pub struct Db {
 pub struct DbData {
     pub imported: HashSet<Route>,
     pub imported_tunnel: HashSet<TunnelRoute>,
-    pub external_peers: BTreeSet<String>,
+    pub external_peers: BTreeSet<AddrObj>,
     pub originated: HashSet<Ipv6Net>,
     pub originated_tunnel: HashSet<TunnelOrigin>,
 }
@@ -226,11 +225,11 @@ impl Db {
         (removed, tnl_removed)
     }
 
-    pub fn get_external_peers(&self) -> BTreeSet<String> {
+    pub fn get_external_peers(&self) -> BTreeSet<AddrObj> {
         self.data.borrow().external_peers.clone()
     }
 
-    pub fn set_external_peers(&mut self, value: BTreeSet<String>) {
+    pub fn set_external_peers(&mut self, value: BTreeSet<AddrObj>) {
         self.data.send_modify(|d| d.external_peers = value);
     }
 }
@@ -241,13 +240,11 @@ impl Default for Db {
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Route {
     pub destination: Ipv6Net,
     pub nexthop: Ipv6Addr,
-    pub ifname: String,
+    pub ifname: InterfaceName,
     pub path: Vec<String>,
 }
 

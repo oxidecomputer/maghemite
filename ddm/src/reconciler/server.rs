@@ -11,15 +11,17 @@ use crate::reconciler::{
 };
 use crate::{dbg, err, inf};
 use ddm_api_types::net::TunnelOrigin;
+use ddm_lower::Route;
 use ddm_lower::illumos::IllumosBackend;
-use ddm_lower::{InterfaceName, Route};
+use mg_common::net::AddrObj;
 use slog::{Logger, o};
 use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::time::MissedTickBehavior;
 
-/// Tag used in log entries where the state machines use an interface name.
+/// Tag used in log entries where the state machines use an address object
+/// name.
 /// Also used as the pseudo interface name for OPTE tunnel route operations.
 const LOG_TAG: &str = "server_reconciler";
 
@@ -53,29 +55,16 @@ pub struct ServerReconciler {
 }
 
 impl ServerReconciler {
-    /// Fails if an address object isn't of the form `<interface>/<name>`.
-    pub fn new(
-        db: Db,
-        log: Logger,
-        valid_addrobjs: &[String],
-    ) -> anyhow::Result<Self> {
+    pub fn new(db: Db, log: Logger, valid_addrobjs: &[AddrObj]) -> Self {
         let routable_interfaces = valid_addrobjs
             .iter()
-            .map(|addrobj| {
-                let (ifname, _) = addrobj.split_once('/').ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "addrobj {addrobj:?} must have the form \
-                         <interface>/<name>"
-                    )
-                })?;
-                Ok(InterfaceName::new(ifname))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Self {
+            .map(|addrobj| addrobj.interface().clone())
+            .collect();
+        Self {
             backend: Arc::new(IllumosBackend::new(&log, routable_interfaces)),
             db,
             log,
-        })
+        }
     }
 
     pub fn spawn(self) -> tokio::task::JoinHandle<()> {

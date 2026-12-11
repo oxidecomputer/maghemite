@@ -248,7 +248,7 @@ fn send_update_common(
                 }
                 err!(
                     log,
-                    config.if_name,
+                    config.addrobj_name,
                     "peer request to {} failed with status {}",
                     uri,
                     status,
@@ -259,7 +259,7 @@ fn send_update_common(
             Ok(Err(e)) => {
                 err!(
                     log,
-                    config.if_name,
+                    config.addrobj_name,
                     "peer request error to {}: {}",
                     uri,
                     e,
@@ -270,7 +270,7 @@ fn send_update_common(
             Err(e) => {
                 err!(
                     log,
-                    config.if_name,
+                    config.addrobj_name,
                     "peer request timeout to {}: {}",
                     uri,
                     e,
@@ -311,7 +311,7 @@ pub fn handler(
         "unit" => UNIT_EXCHANGE_SERVER,
     ));
 
-    inf!(log, ctx.config.if_name, "exchange: listening on {}", sa);
+    inf!(log, ctx.config.addrobj_name, "exchange: listening on {sa}",);
 
     let log = log.clone();
 
@@ -329,12 +329,12 @@ pub fn handler(
         match server.start().await {
             Ok(_) => wrn!(
                 log,
-                ctx.config.if_name,
+                ctx.config.addrobj_name,
                 "exchange: unexpected server exit"
             ),
             Err(e) => err!(
                 log,
-                ctx.config.if_name,
+                ctx.config.addrobj_name,
                 "exchange: server start error {:?}",
                 e
             ),
@@ -506,7 +506,7 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     {
         wrn!(
             ctx.log,
-            ctx.config.if_name,
+            ctx.config.addrobj_name,
             "failed to send update to SM: {e:?}"
         );
     }
@@ -565,7 +565,7 @@ fn handle_underlay_update(
         import.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.if_name.clone(),
+            ifname: ctx.config.addrobj_name.interface().clone(),
             path: prefix.path.clone(),
         });
     }
@@ -576,7 +576,7 @@ fn handle_underlay_update(
         withdraw.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.if_name.clone(),
+            ifname: ctx.config.addrobj_name.interface().clone(),
             path: prefix.path.clone(),
         });
     }
