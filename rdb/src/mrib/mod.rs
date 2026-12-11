@@ -247,18 +247,60 @@ impl Mrib {
         group_id: Uuid,
         keys: &[MulticastRouteKey],
     ) -> BTreeSet<MulticastRouteKey> {
-        let mut table = lock!(self.routes);
-        let mut removed = BTreeSet::new();
-        for key in keys {
-            if let Entry::Occupied(e) = table.entry(*key)
-                && e.get().source_protocol
-                    == (MulticastSourceProtocol::Static { group_id })
-            {
-                e.remove();
-                removed.insert(*key);
-            }
-        }
-        removed
+        // Record each removal under the lock keeping the batch atomic and
+        // then log after the guard drops.
+        let removals: Vec<(MulticastRouteKey, Result<(), Option<Uuid>>)> = {
+            let mut table = lock!(self.routes);
+            keys.iter()
+                .map(|key| {
+                    let removal = match table.entry(*key) {
+                        Entry::Occupied(e) => {
+                            let MulticastSourceProtocol::Static {
+                                group_id: owner,
+                            } = e.get().source_protocol;
+                            if owner == group_id {
+                                e.remove();
+                                Ok(())
+                            } else {
+                                Err(Some(owner))
+                            }
+                        }
+                        Entry::Vacant(_) => Err(None),
+                    };
+                    (*key, removal)
+                })
+                .collect()
+        };
+
+        removals
+            .into_iter()
+            .filter_map(|(key, removal)| match removal {
+                Ok(()) => Some(key),
+                Err(None) => {
+                    rdb_log!(
+                        self,
+                        debug,
+                        "static multicast route {key} not found for group \
+                         {group_id}";
+                        "key" => key.to_string(),
+                        "group_id" => group_id.to_string()
+                    );
+                    None
+                }
+                Err(Some(owner)) => {
+                    rdb_log!(
+                        self,
+                        warn,
+                        "static multicast route {key} belongs to group \
+                         {owner}, not {group_id}";
+                        "key" => key.to_string(),
+                        "group_id" => group_id.to_string(),
+                        "owner_group_id" => owner.to_string()
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Remove each group's routes that were added under the group's ID.
@@ -268,22 +310,34 @@ impl Mrib {
         &self,
         groups: &[StaticMulticastGroupKey],
     ) -> BTreeSet<MulticastRouteKey> {
-        let groups: HashSet<StaticMulticastGroupKey> =
+        let mut unmatched: HashSet<StaticMulticastGroupKey> =
             groups.iter().copied().collect();
+        let groups = unmatched.clone();
         let mut removed = BTreeSet::new();
         lock!(self.routes).retain(|key, route| {
-            let in_group = matches!(
-                route.source_protocol,
-                MulticastSourceProtocol::Static { group_id }
-                    if groups.contains(&StaticMulticastGroupKey {
-                        group: key.group(),
-                        group_id,
-                    })
-            );
+            let MulticastSourceProtocol::Static { group_id } =
+                route.source_protocol;
+            let group = StaticMulticastGroupKey {
+                group: key.group(),
+                group_id,
+            };
+            let in_group = groups.contains(&group);
             if in_group {
+                unmatched.remove(&group);
                 removed.insert(*key);
             }
             !in_group
+        });
+        unmatched.iter().for_each(|group| {
+            rdb_log!(
+                self,
+                debug,
+                "no static multicast routes found for group {} ({})",
+                group.group,
+                group.group_id;
+                "group" => group.group.to_string(),
+                "group_id" => group.group_id.to_string()
+            )
         });
         removed
     }
