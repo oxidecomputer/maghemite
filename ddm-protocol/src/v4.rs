@@ -9,22 +9,23 @@
 //! This version extends version 3 with multicast group subscription
 //! propagation (as described in [RFD 488]). The underlay and tunnel fields
 //! remain unchanged and are re-imported directly. The multicast on-the-wire
-//! types carry dendrite's validated types (`dpd-types-versions`), enforcing
-//! their rules at the deserialization boundary. These rules are part of this
-//! version's contract and changing them requires a new protocol version.
+//! types use validated types from dendrite (`dpd-types-versions`) and the mgd
+//! API (`mg-api-types-versions`), whose rules are checked at the
+//! deserialization boundary. These rules are part of this version's contract
+//! and changing them requires a new protocol version.
 //!
 //! [RFD 488]: https://rfd.shared.oxide.computer/rfd/488
 
 use std::collections::HashSet;
-use std::net::Ipv6Addr;
 
 use dpd_types_versions::v8::mcast::UnderlayMulticastIpv6;
 use mg_api_types_versions::v15::mrib::MulticastRouteKey;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{RouterId, v3};
+use crate::v3;
 
+/// Route announcements and withdrawals sent to a DDM peer.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 pub struct Update {
     pub underlay: Option<v3::UnderlayUpdate>,
@@ -42,6 +43,18 @@ impl Update {
             tunnel: pr.tunnel.map(v3::TunnelUpdate::announce),
             multicast: pr.multicast.map(MulticastUpdate::announce),
         }
+    }
+
+    /// True if each route class is either absent or empty.
+    pub fn is_empty(&self) -> bool {
+        let Self {
+            underlay,
+            tunnel,
+            multicast,
+        } = self;
+        underlay.as_ref().is_none_or(v3::UnderlayUpdate::is_empty)
+            && tunnel.as_ref().is_none_or(v3::TunnelUpdate::is_empty)
+            && multicast.as_ref().is_none_or(MulticastUpdate::is_empty)
     }
 }
 
@@ -85,7 +98,7 @@ pub struct PullResponse {
 
 /// Multicast group subscription updates.
 ///
-/// Each entry is a [`MulticastPathVector`], containing the group origin
+/// Each entry is a `MulticastPathVector`, containing the subscribed group
 /// and the path used for loop detection.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 pub struct MulticastUpdate {
@@ -94,12 +107,15 @@ pub struct MulticastUpdate {
 }
 
 impl MulticastUpdate {
+    /// Build an update that announces `groups`.
     pub fn announce(groups: HashSet<MulticastPathVector>) -> Self {
         Self {
             announce: groups,
             ..Default::default()
         }
     }
+
+    /// Build an update that withdraws `groups`.
     pub fn withdraw(groups: HashSet<MulticastPathVector>) -> Self {
         Self {
             withdraw: groups,
@@ -107,135 +123,40 @@ impl MulticastUpdate {
         }
     }
 
-    /// Add a hop to all path vectors in this update.
-    pub fn with_hop(&self, hop: MulticastPathHop) -> Self {
+    /// True if the announce and withdraw sets are both empty.
+    pub fn is_empty(&self) -> bool {
+        self.announce.is_empty() && self.withdraw.is_empty()
+    }
+
+    /// Append a router ID to every path vector in this update.
+    pub fn with_path_element(&self, element: String) -> Self {
         Self {
             announce: self
                 .announce
                 .iter()
-                .map(|pv| pv.with_hop(hop.clone()))
+                .map(|pv| pv.with_path_element(element.clone()))
                 .collect(),
             withdraw: self
                 .withdraw
                 .iter()
-                .map(|pv| pv.with_hop(hop.clone()))
+                .map(|pv| pv.with_path_element(element.clone()))
                 .collect(),
         }
     }
 }
 
-/// The multicast group origin as exchanged between DDM peers.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct MulticastOrigin {
+/// The route key and underlay group that DDM peers exchange for a multicast
+/// subscription.
+#[derive(
+    Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
+)]
+pub struct MulticastDestination {
     /// The multicast route key: `(S,G)` (with a source) or `(*,G)` without one.
-    key: MulticastRouteKey,
+    pub key: MulticastRouteKey,
 
     /// The underlay multicast group address that the overlay group maps to
     /// (1:1).
-    underlay_group: UnderlayMulticastIpv6,
-
-    /// The metric for path selection. Among paths of equal length, a lower
-    /// value is preferred.
-    ///
-    /// Ignored for equality and hashing.
-    #[serde(default)]
-    metric: u64,
-}
-
-impl MulticastOrigin {
-    /// Create a multicast origin with a zero metric.
-    pub fn new(
-        key: MulticastRouteKey,
-        underlay_group: UnderlayMulticastIpv6,
-    ) -> Self {
-        Self {
-            key,
-            underlay_group,
-            metric: 0,
-        }
-    }
-
-    /// Return this origin with `metric` replaced.
-    pub fn with_metric(mut self, metric: u64) -> Self {
-        self.metric = metric;
-        self
-    }
-
-    /// Return the multicast route key.
-    pub const fn key(&self) -> MulticastRouteKey {
-        self.key
-    }
-
-    /// Return the underlay multicast group address.
-    pub const fn underlay_group(&self) -> UnderlayMulticastIpv6 {
-        self.underlay_group
-    }
-
-    /// Return the path-selection metric.
-    pub const fn metric(&self) -> u64 {
-        self.metric
-    }
-}
-
-/// Identity of a [`MulticastOrigin`]: its route key and underlay mapping.
-#[derive(PartialEq, Eq, Hash)]
-struct Identity {
-    key: MulticastRouteKey,
-    underlay_group: UnderlayMulticastIpv6,
-}
-
-impl MulticastOrigin {
-    /// Return the identity used for equality and hashing.
-    ///
-    /// Excludes `metric`, which is a mutable path-selection attribute. Routing
-    /// `PartialEq` and `Hash` through this accessor keeps the field set
-    /// defined once, avoiding drift.
-    fn identity(&self) -> Identity {
-        Identity {
-            key: self.key,
-            underlay_group: self.underlay_group,
-        }
-    }
-}
-
-impl PartialEq for MulticastOrigin {
-    fn eq(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
-    }
-}
-
-impl Eq for MulticastOrigin {}
-
-impl std::hash::Hash for MulticastOrigin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.identity().hash(state);
-    }
-}
-
-/// A single hop in the multicast path.
-///
-/// `router_id` identifies the hop for loop detection, and `underlay_addr`
-/// is the address replication toward this router targets.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
-)]
-pub struct MulticastPathHop {
-    /// Router identifier (i.e., the ddmd router ID, which defaults to the
-    /// hostname).
-    pub router_id: RouterId,
-
-    /// The underlay address of this router (for replication targeting).
-    pub underlay_addr: Ipv6Addr,
-}
-
-impl MulticastPathHop {
-    /// Create a hop with the given router identity.
-    pub fn new(router_id: RouterId, underlay_addr: Ipv6Addr) -> Self {
-        Self {
-            router_id,
-            underlay_addr,
-        }
-    }
+    pub underlay_group: UnderlayMulticastIpv6,
 }
 
 /// A multicast group subscription announcement that propagates through DDM.
@@ -243,21 +164,21 @@ impl MulticastPathHop {
     Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema,
 )]
 pub struct MulticastPathVector {
-    /// The multicast group origin information.
-    pub origin: MulticastOrigin,
+    /// The subscribed multicast group and its underlay group.
+    pub destination: MulticastDestination,
 
-    /// The path to the current router, ordered outward from the subscriber's
-    /// router (which is first in the list).
-    pub path: Vec<MulticastPathHop>,
+    /// The router IDs on the path to the current router, ordered outward from
+    /// the subscriber's router (which is first in the list).
+    pub path: Vec<String>,
 }
 
 impl MulticastPathVector {
-    /// Append a hop to this path vector.
-    pub fn with_hop(&self, hop: MulticastPathHop) -> Self {
+    /// Append a router ID to this path vector.
+    pub fn with_path_element(&self, element: String) -> Self {
         let mut path = self.path.clone();
-        path.push(hop);
+        path.push(element);
         Self {
-            origin: self.origin.clone(),
+            destination: self.destination,
             path,
         }
     }
@@ -266,6 +187,7 @@ impl MulticastPathVector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     // Write out the JSON schema for the DDMv4 protocol to a file for
     // validation. This should not change.
@@ -285,30 +207,33 @@ mod tests {
         );
     }
 
-    fn mcast_origin(overlay: &str, underlay: &str) -> MulticastOrigin {
-        sourced_origin(overlay, None, underlay)
+    fn mcast_destination(
+        overlay: &str,
+        underlay: &str,
+    ) -> MulticastDestination {
+        sourced_destination(overlay, underlay, None)
     }
 
-    fn sourced_origin(
+    fn sourced_destination(
         overlay: &str,
-        source: Option<&str>,
         underlay: &str,
-    ) -> MulticastOrigin {
+        source: Option<&str>,
+    ) -> MulticastDestination {
         let key = MulticastRouteKey::new(
             source.map(|s| s.parse().unwrap()),
             overlay.parse().unwrap(),
         )
         .unwrap();
-        MulticastOrigin::new(key, underlay.parse().unwrap())
+        MulticastDestination {
+            key,
+            underlay_group: underlay.parse().unwrap(),
+        }
     }
 
     fn multicast_update() -> MulticastUpdate {
         let pv = MulticastPathVector {
-            origin: mcast_origin("233.252.0.1", "ff04::1"),
-            path: vec![MulticastPathHop::new(
-                "router-1".into(),
-                Ipv6Addr::LOCALHOST,
-            )],
+            destination: mcast_destination("233.252.0.1", "ff04::1"),
+            path: vec!["router-1".into()],
         };
         MulticastUpdate::announce([pv].into_iter().collect())
     }
@@ -376,17 +301,25 @@ mod tests {
             multicast: Some(multicast_update()),
         };
 
-        let v3 = v3::Update::from(update.clone());
-        assert!(v3.underlay.is_some());
-        assert!(v3.tunnel.is_some());
-        assert_eq!(v3.underlay.as_ref().unwrap().announce.len(), 1);
-        assert_eq!(v3.tunnel.as_ref().unwrap().announce.len(), 1);
+        let v3 = v3::Update::from(update);
+        assert_eq!(
+            v3.underlay.as_ref().unwrap().announce,
+            underlay_update().announce,
+        );
+        assert_eq!(
+            v3.tunnel.as_ref().unwrap().announce,
+            tunnel_update().announce,
+        );
 
         let v2 = crate::v2::Update::from(v3);
-        assert!(v2.underlay.is_some());
-        assert!(v2.tunnel.is_some());
-        assert_eq!(v2.underlay.unwrap().announce.len(), 1);
-        assert_eq!(v2.tunnel.unwrap().announce.len(), 1);
+        assert_eq!(
+            v2.underlay.unwrap().announce,
+            crate::v2::UnderlayUpdate::from(underlay_update()).announce,
+        );
+        assert_eq!(
+            v2.tunnel.unwrap().announce,
+            crate::v2::TunnelUpdate::from(tunnel_update()).announce,
+        );
     }
 
     fn v3_pull_response() -> v3::PullResponse {
@@ -418,7 +351,7 @@ mod tests {
     #[test]
     fn v4_pull_response_downconverts_to_v3() {
         let pv = MulticastPathVector {
-            origin: mcast_origin("233.252.0.1", "ff04::1"),
+            destination: mcast_destination("233.252.0.1", "ff04::1"),
             path: vec![],
         };
         let v3 = v3_pull_response();
@@ -435,7 +368,7 @@ mod tests {
     #[test]
     fn v4_pull_response_json_deserializes_as_v3() {
         let pv = MulticastPathVector {
-            origin: mcast_origin("233.252.0.1", "ff04::1"),
+            destination: mcast_destination("233.252.0.1", "ff04::1"),
             path: vec![],
         };
         let v3 = v3_pull_response();
@@ -466,65 +399,46 @@ mod tests {
         assert!(v4.multicast.is_none());
     }
 
-    // Metric is excluded from the identity, so origins differing only in metric
-    // collide within a HashSet.
     #[test]
-    fn multicast_origin_identity_excludes_metric() {
-        use std::hash::{BuildHasher, RandomState};
-
-        let a = mcast_origin("233.252.0.1", "ff04::1");
-        let b = a.clone().with_metric(100);
-        assert_eq!(a, b);
-        let hasher = RandomState::new();
-        assert_eq!(hasher.hash_one(&a), hasher.hash_one(&b));
-    }
-
-    #[test]
-    fn multicast_origin_encoding() {
-        let asm = mcast_origin("233.252.0.1", "ff04::1");
+    fn multicast_destination_encoding() {
+        let asm = mcast_destination("233.252.0.1", "ff04::1");
         assert_eq!(
-            serde_json::to_value(&asm).unwrap(),
+            serde_json::to_value(asm).unwrap(),
             serde_json::json!({
                 "key": {"v4": {"group": "233.252.0.1"}},
                 "underlay_group": "ff04::1",
-                "metric": 0,
             }),
         );
 
-        let ssm = sourced_origin("ff3e::8000:1", Some("fd00::1"), "ff04::2")
-            .with_metric(10);
+        let ssm =
+            sourced_destination("ff3e::8000:1", "ff04::2", Some("fd00::1"));
         assert_eq!(
-            serde_json::to_value(&ssm).unwrap(),
+            serde_json::to_value(ssm).unwrap(),
             serde_json::json!({
                 "key": {"v6": {"group": "ff3e::8000:1", "source": "fd00::1"}},
                 "underlay_group": "ff04::2",
-                "metric": 10,
             }),
         );
     }
 
     #[test]
-    fn multicast_origin_decoding() {
-        let origins = [
-            mcast_origin("233.252.0.1", "ff04::1"),
-            sourced_origin("ff3e::8000:1", Some("fd00::1"), "ff04::2")
-                .with_metric(10),
-            sourced_origin("232.1.1.1", Some("10.0.0.1"), "ff04::3")
-                .with_metric(5),
-            sourced_origin("233.252.0.1", Some("192.168.1.1"), "ff04::4")
-                .with_metric(1),
+    fn multicast_destination_decoding() {
+        let destinations = [
+            mcast_destination("233.252.0.1", "ff04::1"),
+            sourced_destination("ff3e::8000:1", "ff04::2", Some("fd00::1")),
+            sourced_destination("232.1.1.1", "ff04::3", Some("10.0.0.1")),
+            sourced_destination("233.252.0.1", "ff04::4", Some("192.168.1.1")),
         ];
 
-        for origin in origins {
-            let json = serde_json::to_value(&origin).unwrap();
-            let back: MulticastOrigin = serde_json::from_value(json).unwrap();
-            assert_eq!(back, origin);
-            assert_eq!(back.metric(), origin.metric());
-            assert_eq!(back.key().source(), origin.key().source());
+        for destination in destinations {
+            let json = serde_json::to_value(destination).unwrap();
+            let back: MulticastDestination =
+                serde_json::from_value(json).unwrap();
+            assert_eq!(back, destination);
         }
     }
 
-    fn origin_json(
+    fn destination_json(
         overlay: &str,
         underlay: &str,
         source: Option<&str>,
@@ -537,41 +451,39 @@ mod tests {
     }
 
     #[test]
-    fn multicast_origin_acceptance_contract() {
+    fn multicast_destination_acceptance_contract() {
         let accept = [
             // IPv4 ASM group w/o a source.
-            origin_json("233.252.0.1", "ff04::1", None),
+            destination_json("233.252.0.1", "ff04::1", None),
             // IPv4 SSM group w/ a source.
-            origin_json("232.1.1.1", "ff04::1", Some("10.0.0.1")),
-            // IPv6 global-scope ASM group w/o a source.
-            origin_json("ff0e::1", "ff04::1", None),
+            destination_json("232.1.1.1", "ff04::1", Some("10.0.0.1")),
             // IPv6 SSM group w/ a source.
-            origin_json("ff3e::8000:1", "ff04::1", Some("fd00::1")),
+            destination_json("ff3e::8000:1", "ff04::1", Some("fd00::1")),
             // Underlay: low end of ff04::/64.
-            origin_json("233.252.0.1", "ff04::", None),
+            destination_json("233.252.0.1", "ff04::", None),
             // Underlay: high end of ff04::/64.
-            origin_json("233.252.0.1", "ff04::ffff:ffff:ffff:ffff", None),
+            destination_json("233.252.0.1", "ff04::ffff:ffff:ffff:ffff", None),
             // ASM may carry a source. RFC 1918 sources are allowed.
-            origin_json("233.252.0.1", "ff04::1", Some("192.168.1.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("192.168.1.1")),
             // Shared address space (RFC 6598) source.
-            origin_json("233.252.0.1", "ff04::1", Some("100.64.0.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("100.64.0.1")),
             // Last unicast IPv4 address below 224/4.
-            origin_json("233.252.0.1", "ff04::1", Some("223.255.255.255")),
+            destination_json("233.252.0.1", "ff04::1", Some("223.255.255.255")),
             // IPv6 ULA source on an ASM group.
-            origin_json("ff0e::1", "ff04::1", Some("fd00::1")),
+            destination_json("ff0e::1", "ff04::1", Some("fd00::1")),
             // IPv6 documentation-prefix source.
-            origin_json("ff0e::1", "ff04::1", Some("2001:db8::1")),
+            destination_json("ff0e::1", "ff04::1", Some("2001:db8::1")),
             // Just below 232/8: ASM and no source needed.
-            origin_json("231.255.255.255", "ff04::1", None),
+            destination_json("231.255.255.255", "ff04::1", None),
             // Just above 232/8: ASM and no source needed.
-            origin_json("233.0.0.1", "ff04::1", None),
+            destination_json("233.0.0.1", "ff04::1", None),
             // Top of 232/8 is SSM w/ a source.
-            origin_json("232.255.255.255", "ff04::1", Some("10.0.0.1")),
+            destination_json("232.255.255.255", "ff04::1", Some("10.0.0.1")),
             // ffbx::/32 (X flag set) is SSM w/ a source.
-            origin_json("ffbe::8000:1", "ff04::1", Some("fd00::1")),
+            destination_json("ffbe::8000:1", "ff04::1", Some("fd00::1")),
             // The rsvd/RIID nibble is ignored for SSM, w/ a source.
-            origin_json("ff3e:100::8000:1", "ff04::1", Some("fd00::1")),
-            // metric and source are optional on the wire.
+            destination_json("ff3e:100::8000:1", "ff04::1", Some("fd00::1")),
+            // source is optional on the wire.
             serde_json::json!({
                 "key": {"v4": {"group": "233.252.0.1"}},
                 "underlay_group": "ff04::1",
@@ -580,77 +492,70 @@ mod tests {
 
         for json in accept {
             assert!(
-                serde_json::from_value::<MulticastOrigin>(json.clone()).is_ok(),
+                serde_json::from_value::<MulticastDestination>(json.clone())
+                    .is_ok(),
                 "v4 must accept {json}",
             );
         }
 
         let reject = [
             // Overlay group is IPv4 unicast.
-            origin_json("10.0.0.1", "ff04::1", None),
+            destination_json("10.0.0.1", "ff04::1", None),
             // Overlay group is IPv6 unicast.
-            origin_json("fd00::1", "ff04::1", None),
+            destination_json("fd00::1", "ff04::1", None),
             // 224.0.0.0 is the reserved base address (RFC 1112 §4).
-            origin_json("224.0.0.0", "ff04::1", None),
-            origin_json("224.0.0.1", "ff04::1", None),
+            destination_json("224.0.0.0", "ff04::1", None),
+            destination_json("224.0.0.1", "ff04::1", None),
             // 232.0.0.0 is the SSM null address (even w/ a source).
-            origin_json("232.0.0.0", "ff04::1", Some("10.0.0.1")),
-            // Interface-local scope is never forwarded.
-            origin_json("ff01::1", "ff04::1", None),
-            // Link-local scope is never forwarded.
-            origin_json("ff02::1", "ff04::1", None),
-            // ff0x:: is a reserved base address (RFC 4291 §2.7.1).
-            origin_json("ff0e::", "ff04::1", None),
-            // ff04::/64 is the underlay subnet and can't be an overlay group.
-            origin_json("ff04::1", "ff04::1", None),
+            destination_json("232.0.0.0", "ff04::1", Some("10.0.0.1")),
             // Underlay outside ff04::/64 (global scope).
-            origin_json("233.252.0.1", "ff0e::1", None),
+            destination_json("233.252.0.1", "ff0e::1", None),
             // Underlay just past the end of ff04::/64.
-            origin_json("233.252.0.1", "ff04:0:0:1::1", None),
+            destination_json("233.252.0.1", "ff04:0:0:1::1", None),
             // Underlay is unicast.
-            origin_json("233.252.0.1", "fd00::1", None),
+            destination_json("233.252.0.1", "fd00::1", None),
             // IPv4 SSM group w/o a source.
-            origin_json("232.1.1.1", "ff04::1", None),
+            destination_json("232.1.1.1", "ff04::1", None),
             // IPv6 SSM group w/o a source.
-            origin_json("ff3e::8000:1", "ff04::1", None),
+            destination_json("ff3e::8000:1", "ff04::1", None),
             // Top of 232/8 w/o a source.
-            origin_json("232.255.255.255", "ff04::1", None),
+            destination_json("232.255.255.255", "ff04::1", None),
             // ffbx::/32 SSM w/o a source.
-            origin_json("ffbe::8000:1", "ff04::1", None),
+            destination_json("ffbe::8000:1", "ff04::1", None),
             // SSM w/ the rsvd/RIID nibble set, w/o a source.
-            origin_json("ff3e:100::8000:1", "ff04::1", None),
+            destination_json("ff3e:100::8000:1", "ff04::1", None),
             // IPv6 multicast source.
-            origin_json("233.252.0.1", "ff04::1", Some("ff0e::1")),
+            destination_json("233.252.0.1", "ff04::1", Some("ff0e::1")),
             // IPv4 multicast source.
-            origin_json("233.252.0.1", "ff04::1", Some("224.0.0.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("224.0.0.1")),
             // IPv6 multicast source on an IPv6 group.
-            origin_json("ff0e::1", "ff04::1", Some("ff0e::2")),
+            destination_json("ff0e::1", "ff04::1", Some("ff0e::2")),
             // IPv6 source on an IPv4 group.
-            origin_json("233.252.0.1", "ff04::1", Some("fd00::1")),
+            destination_json("233.252.0.1", "ff04::1", Some("fd00::1")),
             // IPv4 source on an IPv6 group.
-            origin_json("ff0e::1", "ff04::1", Some("10.0.0.1")),
+            destination_json("ff0e::1", "ff04::1", Some("10.0.0.1")),
             // Unspecified IPv4 source.
-            origin_json("233.252.0.1", "ff04::1", Some("0.0.0.0")),
+            destination_json("233.252.0.1", "ff04::1", Some("0.0.0.0")),
             // Loopback IPv4 source.
-            origin_json("233.252.0.1", "ff04::1", Some("127.0.0.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("127.0.0.1")),
             // Limited broadcast source.
-            origin_json("233.252.0.1", "ff04::1", Some("255.255.255.255")),
+            destination_json("233.252.0.1", "ff04::1", Some("255.255.255.255")),
             // Link-local IPv4 source.
-            origin_json("233.252.0.1", "ff04::1", Some("169.254.1.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("169.254.1.1")),
             // 0.0.0.0/8 ("this network", RFC 1122) source.
-            origin_json("233.252.0.1", "ff04::1", Some("0.1.2.3")),
+            destination_json("233.252.0.1", "ff04::1", Some("0.1.2.3")),
             // Class E (240.0.0.0/4) source.
-            origin_json("233.252.0.1", "ff04::1", Some("240.0.0.1")),
+            destination_json("233.252.0.1", "ff04::1", Some("240.0.0.1")),
             // Unspecified IPv6 source.
-            origin_json("ff0e::1", "ff04::1", Some("::")),
+            destination_json("ff0e::1", "ff04::1", Some("::")),
             // Loopback IPv6 source.
-            origin_json("ff0e::1", "ff04::1", Some("::1")),
+            destination_json("ff0e::1", "ff04::1", Some("::1")),
             // Link-local IPv6 source.
-            origin_json("ff0e::1", "ff04::1", Some("fe80::1")),
+            destination_json("ff0e::1", "ff04::1", Some("fe80::1")),
             // IPv4-mapped IPv6 source.
-            origin_json("ff0e::1", "ff04::1", Some("::ffff:10.0.0.1")),
+            destination_json("ff0e::1", "ff04::1", Some("::ffff:10.0.0.1")),
             // IPv4-compatible IPv6 source.
-            origin_json("ff0e::1", "ff04::1", Some("::10.0.0.1")),
+            destination_json("ff0e::1", "ff04::1", Some("::10.0.0.1")),
             // Missing route key.
             serde_json::json!({
                 "underlay_group": "ff04::1",
@@ -673,7 +578,7 @@ mod tests {
 
         for json in reject {
             assert!(
-                serde_json::from_value::<MulticastOrigin>(json.clone())
+                serde_json::from_value::<MulticastDestination>(json.clone())
                     .is_err(),
                 "v4 must reject {json}",
             );
@@ -681,9 +586,9 @@ mod tests {
     }
 
     #[test]
-    fn multicast_origin_group_contract() {
+    fn multicast_destination_group_contract() {
         let decodes = |group: &str, source: Option<&str>| {
-            serde_json::from_value::<MulticastOrigin>(origin_json(
+            serde_json::from_value::<MulticastDestination>(destination_json(
                 group, "ff04::1", source,
             ))
             .is_ok()

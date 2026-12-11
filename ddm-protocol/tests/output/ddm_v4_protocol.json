@@ -78,8 +78,8 @@
         "version": "0.1.0"
       }
     },
-    "MulticastOrigin": {
-      "description": "The multicast group origin as exchanged between DDM peers.",
+    "MulticastDestination": {
+      "description": "The route key and underlay group that DDM peers exchange for a multicast subscription.",
       "type": "object",
       "required": [
         "key",
@@ -94,13 +94,6 @@
             }
           ]
         },
-        "metric": {
-          "description": "The metric for path selection. Among paths of equal length, a lower value is preferred.\n\nIgnored for equality and hashing.",
-          "default": 0,
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0.0
-        },
         "underlay_group": {
           "description": "The underlay multicast group address that the overlay group maps to (1:1).",
           "allOf": [
@@ -111,46 +104,27 @@
         }
       }
     },
-    "MulticastPathHop": {
-      "description": "A single hop in the multicast path.\n\n`router_id` identifies the hop for loop detection, and `underlay_addr` is the address replication toward this router targets.",
-      "type": "object",
-      "required": [
-        "router_id",
-        "underlay_addr"
-      ],
-      "properties": {
-        "router_id": {
-          "description": "Router identifier (i.e., the ddmd router ID, which defaults to the hostname).",
-          "type": "string"
-        },
-        "underlay_addr": {
-          "description": "The underlay address of this router (for replication targeting).",
-          "type": "string",
-          "format": "ipv6"
-        }
-      }
-    },
     "MulticastPathVector": {
       "description": "A multicast group subscription announcement that propagates through DDM.",
       "type": "object",
       "required": [
-        "origin",
+        "destination",
         "path"
       ],
       "properties": {
-        "origin": {
-          "description": "The multicast group origin information.",
+        "destination": {
+          "description": "The subscribed multicast group and its underlay group.",
           "allOf": [
             {
-              "$ref": "#/definitions/MulticastOrigin"
+              "$ref": "#/definitions/MulticastDestination"
             }
           ]
         },
         "path": {
-          "description": "The path to the current router, ordered outward from the subscriber's router (which is first in the list).",
+          "description": "The router IDs on the path to the current router, ordered outward from the subscriber's router (which is first in the list).",
           "type": "array",
           "items": {
-            "$ref": "#/definitions/MulticastPathHop"
+            "type": "string"
           }
         }
       }
@@ -243,7 +217,7 @@
       }
     },
     "MulticastUpdate": {
-      "description": "Multicast group subscription updates.\n\nEach entry is a [`MulticastPathVector`], containing the group origin and the path used for loop detection.",
+      "description": "Multicast group subscription updates.\n\nEach entry is a `MulticastPathVector`, containing the subscribed group and the path used for loop detection.",
       "type": "object",
       "required": [
         "announce",
@@ -410,6 +384,7 @@
       "format": "ipv6"
     },
     "Update": {
+      "description": "Route announcements and withdrawals sent to a DDM peer.",
       "type": "object",
       "properties": {
         "multicast": {
