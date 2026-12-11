@@ -14,7 +14,7 @@ pub fn init_file_logger(filename: &str) -> Logger {
         .create(true)
         .append(true)
         .open(filename)
-        .expect("build logger");
+        .unwrap_or_else(|e| panic!("open log file {filename:?}: {e}"));
     build_logger(file)
 }
 
