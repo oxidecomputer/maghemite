@@ -53,26 +53,29 @@ pub struct ServerReconciler {
 }
 
 impl ServerReconciler {
-    pub fn new(db: Db, log: Logger, valid_addrobjs: &[String]) -> Self {
+    /// Fails if an address object isn't of the form `<interface>/<name>`.
+    pub fn new(
+        db: Db,
+        log: Logger,
+        valid_addrobjs: &[String],
+    ) -> anyhow::Result<Self> {
         let routable_interfaces = valid_addrobjs
             .iter()
             .map(|addrobj| {
-                // SAFETY: `expect` is fine, because this is hardcoded smf
-                // config. We expect it's correct or nothing will work, and
-                // so we should fail hard and fast.
-                InterfaceName::new(
-                    addrobj
-                        .split_once('/')
-                        .expect("addrobj formatted correctly")
-                        .0,
-                )
+                let (ifname, _) = addrobj.split_once('/').ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "addrobj {addrobj:?} must have the form \
+                         <interface>/<name>"
+                    )
+                })?;
+                Ok(InterfaceName::new(ifname))
             })
-            .collect();
-        Self {
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
             backend: Arc::new(IllumosBackend::new(&log, routable_interfaces)),
             db,
             log,
-        }
+        })
     }
 
     pub fn spawn(self) -> tokio::task::JoinHandle<()> {

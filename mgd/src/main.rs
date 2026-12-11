@@ -6,6 +6,7 @@ use crate::admin::HandlerContext;
 use crate::bfd_admin::BfdContext;
 use crate::bgp_admin::BgpContext;
 use crate::log::dlog;
+use anyhow::Context;
 use bgp::connection::tcp::{BgpConnectionTcp, BgpListenerTcp};
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
@@ -133,26 +134,27 @@ struct RunArgs {
     bgp_dispatcher_addr: SocketAddr,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     match args.command {
         Commands::Run(run_args) => oxide_tokio_rt::run(run(run_args)),
     }
 }
 
-async fn run(args: RunArgs) {
+async fn run(args: RunArgs) -> anyhow::Result<()> {
     let log = init_logger();
 
     let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(1);
     handle_signals(sig_rx, log.clone())
         .await
-        .expect("set up refresh signal handler");
+        .context("set up refresh signal handler")?;
 
-    let db = rdb::Db::new(&format!("{}/rdb", args.data_dir), log.clone())
-        .expect("open datastore file");
-    let bgp = init_bgp(&args, &log);
+    let db_path = format!("{}/rdb", args.data_dir);
+    let db = rdb::Db::new(&db_path, log.clone())
+        .with_context(|| format!("open datastore {db_path:?}"))?;
+    let bgp = init_bgp(&args, &log)?;
 
-    let tep_ula = get_tunnel_endpoint_ula(&db);
+    let tep_ula = get_tunnel_endpoint_ula(&db)?;
     let bfd = BfdContext::new(log.clone());
 
     let context = Arc::new(HandlerContext {
@@ -191,11 +193,15 @@ async fn run(args: RunArgs) {
         let stats = context.mg_lower_stats.clone();
         let dpd = mg_lower::ProductionDpd {
             client: mg_lower::new_dpd_client(&log, args.dendrite_addr)
-                .expect("failed to create dpd client"),
+                .with_context(|| {
+                    format!("create dpd client for {}", args.dendrite_addr)
+                })?,
         };
         let ddm = mg_lower::ProductionDdm {
             client: mg_lower::new_ddm_client(&log, args.ddm_addr)
-                .expect("failed to create ddm client"),
+                .with_context(|| {
+                    format!("create ddm client for {}", args.ddm_addr)
+                })?,
         };
         let sw = mg_lower::ProductionSwitchZone {};
         Builder::new()
@@ -203,27 +209,27 @@ async fn run(args: RunArgs) {
             .spawn(move || {
                 mg_lower::run(ctx.tep, db, log, stats, rt, &dpd, &ddm, &sw);
             })
-            .expect("failed to start mg-lower");
+            .context("start mg-lower thread")?;
     }
 
     start_bgp_routers(
         context.clone(),
         db.get_bgp_routers()
-            .expect("get BGP routers from datastore"),
+            .context("get BGP routers from datastore")?,
         db.get_bgp_neighbors()
-            .expect("get BGP neighbors from data store"),
+            .context("get BGP neighbors from datastore")?,
         db.get_unnumbered_bgp_neighbors()
-            .expect("get BGP unnumbered neighbors from data store"),
-    );
+            .context("get BGP unnumbered neighbors from datastore")?,
+    )?;
 
     start_bfd_sessions(
         context.clone(),
         db.get_bfd_neighbors()
-            .expect("get BFD neighbors from data store"),
-    );
+            .context("get BFD neighbors from datastore")?,
+    )?;
 
     let hostname = hostname::get()
-        .expect("failed to get hostname")
+        .context("get hostname")?
         .to_string_lossy()
         .to_string();
 
@@ -258,8 +264,10 @@ async fn run(args: RunArgs) {
         args.admin_port_file,
         context.clone(),
     )
-    .expect("start API server");
-    j.await.expect("API server quit unexpectedly");
+    .map_err(anyhow::Error::msg)
+    .context("start admin API server")?;
+    j.await.context("admin API server task failed")?;
+    Ok(())
 }
 
 fn detect_switch_slot(
@@ -300,7 +308,7 @@ fn detect_switch_slot(
     rt.spawn(task());
 }
 
-fn init_bgp(args: &RunArgs, log: &Logger) -> BgpContext {
+fn init_bgp(args: &RunArgs, log: &Logger) -> anyhow::Result<BgpContext> {
     let sessions = Arc::new(Mutex::new(bgp::router::SessionMap::new()));
 
     // Create BgpContext first to get access to unnumbered_manager
@@ -321,10 +329,10 @@ fn init_bgp(args: &RunArgs, log: &Logger) -> BgpContext {
         Builder::new()
             .name(listener_str.clone())
             .spawn(move || bgp_dispatcher.run::<BgpListenerTcp>())
-            .expect("failed to start {listener_str}");
+            .with_context(|| format!("start {listener_str} thread"))?;
     }
 
-    bgp_context
+    Ok(bgp_context)
 }
 
 fn start_bgp_routers(
@@ -332,7 +340,7 @@ fn start_bgp_routers(
     routers: BTreeMap<u32, BgpRouterInfo>,
     neighbors: Vec<BgpNeighborInfo>,
     uneighbors: Vec<BgpUnnumberedNeighborInfo>,
-) {
+) -> anyhow::Result<()> {
     dlog!(context.log, info, "starting bgp routers: {routers:#?}");
     let mut guard = context.bgp.router.lock().expect("lock bgp routers");
     for (asn, info) in routers {
@@ -346,7 +354,7 @@ fn start_bgp_routers(
             },
             &mut guard,
         )
-        .unwrap_or_else(|_| panic!("add BGP router {asn} {info:#?}"));
+        .with_context(|| format!("add BGP router {asn} {info:#?}"))?;
     }
     drop(guard);
 
@@ -419,7 +427,7 @@ fn start_bgp_routers(
             },
             true,
         )
-        .unwrap_or_else(|_| panic!("add BGP neighbor {nbr:#?}"));
+        .with_context(|| format!("add BGP neighbor {nbr:#?}"))?;
     }
 
     for nbr in uneighbors {
@@ -492,24 +500,30 @@ fn start_bgp_routers(
             },
             true,
         )
-        .unwrap_or_else(|_| panic!("add BGP unnumbered neighbor {nbr:#?}"));
+        .with_context(|| format!("add BGP unnumbered neighbor {nbr:#?}"))?;
     }
+    Ok(())
 }
 
 fn start_bfd_sessions(
     context: Arc<HandlerContext>,
     configs: Vec<BfdPeerConfig>,
-) {
+) -> anyhow::Result<()> {
     dlog!(context.log, info, "starting bfd sessions: {configs:#?}");
     for config in configs {
+        let peer = config.peer;
         bfd_admin::add_peer(context.clone(), config)
-            .unwrap_or_else(|e| panic!("failed to add bfd peer {e}"));
+            .with_context(|| format!("add BFD peer {peer}"))?;
     }
+    Ok(())
 }
 
-fn get_tunnel_endpoint_ula(db: &rdb::Db) -> Ipv6Addr {
-    if let Some(addr) = db.get_tep_addr().unwrap() {
-        return addr;
+fn get_tunnel_endpoint_ula(db: &rdb::Db) -> anyhow::Result<Ipv6Addr> {
+    if let Some(addr) = db
+        .get_tep_addr()
+        .context("get tunnel endpoint from datastore")?
+    {
+        return Ok(addr);
     }
 
     // creat the randomized ULA fdxx:xxxx:xxxx:xxxx::1 as a tunnel endpoint
@@ -519,7 +533,9 @@ fn get_tunnel_endpoint_ula(db: &rdb::Db) -> Ipv6Addr {
         0xfd, r[0], r[1], r[2], r[3], r[4], r[5], r[6], 0, 0, 0, 0, 0, 0, 0, 1,
     ]);
 
-    db.set_tep_addr(tep_ula).unwrap();
+    db.set_tep_addr(tep_ula).with_context(|| {
+        format!("save tunnel endpoint {tep_ula} to datastore")
+    })?;
 
-    tep_ula
+    Ok(tep_ula)
 }
