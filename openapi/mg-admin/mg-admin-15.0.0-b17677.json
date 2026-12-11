@@ -6,7 +6,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "14.0.0"
+    "version": "15.0.0"
   },
   "paths": {
     "/bfd/peers": {
@@ -1234,6 +1234,63 @@
         }
       }
     },
+    "/mrib/status": {
+      "get": {
+        "summary": "Get multicast routes from the MRIB.",
+        "description": "Routes must match all supplied filters.\n\nThe server returns HTTP 400 for an invalid address or conflicting address families.",
+        "operationId": "get_mrib",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "address_family",
+            "description": "Filter by address family.\n\nAn explicit family must agree with any supplied group or source.",
+            "schema": {
+              "$ref": "#/components/schemas/AddressFamily"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "description": "Filter by multicast group address.",
+            "schema": {
+              "$ref": "#/components/schemas/ExternalMulticastIp"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "description": "Filter by unicast source address.\n\nOmit to match both `(*,G)` and `(S,G)` routes.",
+            "schema": {
+              "nullable": true,
+              "type": "string",
+              "format": "ip"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Array_of_MulticastRoute",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MulticastRoute"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/ndp/interface": {
       "get": {
         "operationId": "get_ndp_interface_detail",
@@ -1474,6 +1531,114 @@
                 }
               }
             }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/static/mroute": {
+      "get": {
+        "summary": "List all configured static multicast routes.",
+        "operationId": "static_list_mcast_routes",
+        "responses": {
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Array_of_MulticastRoute",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MulticastRoute"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "summary": "Add or update static multicast routes.",
+        "description": "Adding a route replaces any existing route with that key, including its group ID. If the request repeats a key, the last entry wins.",
+        "operationId": "static_add_mcast_route",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MribAddStaticRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "resource updated"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove static multicast routes by key.",
+        "description": "The request's group ID must match the route's group ID. The server returns HTTP 204 for every valid request.",
+        "operationId": "static_remove_mcast_route",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MribDeleteStaticRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "successful deletion"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/static/mroute/group": {
+      "delete": {
+        "summary": "Remove static multicast routes by group.",
+        "description": "Each entry matches `(*,G)` and `(S,G)` routes with the same multicast group address and group ID. The server returns HTTP 204 for every valid request.",
+        "operationId": "static_remove_mcast_group",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MribDeleteStaticGroupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "successful deletion"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -3145,6 +3310,21 @@
           "asn"
         ]
       },
+      "ExternalMulticastIp": {
+        "description": "A validated IP address for a customer-visible overlay multicast group.\n\nThe overlay multicast group is the address guests can send to and join, e.g. `233.252.0.1` or `ff0e::1`, and spans both address families. Its rack-internal underlay mapping is validated separately via `UnderlayMulticastIpv6`, with a 1:1 mapping between the two.\n\nEncoded as an IP address string.\n\nRequests are rejected if the address is not multicast, uses a reserved, interface-local, or link-local IPv6 scope, falls within the IPv4 local network control block (`224.0.0.0/24`) or the `ff04::/64` underlay subnet, is a reserved base or SSM null address, or contains malformed prefix-based or embedded-RP flags.",
+        "type": "string",
+        "format": "ip"
+      },
+      "ExternalMulticastIpv4": {
+        "description": "A validated IPv4 address for an external multicast group.",
+        "type": "string",
+        "format": "ipv4"
+      },
+      "ExternalMulticastIpv6": {
+        "description": "A validated IPv6 address for an external multicast group.",
+        "type": "string",
+        "format": "ipv6"
+      },
       "FsmEventCategory": {
         "description": "Category of FSM event for filtering and display purposes",
         "type": "string",
@@ -3896,6 +4076,204 @@
             "required": [
               "afi_safi",
               "withdrawn"
+            ]
+          }
+        ]
+      },
+      "MribAddStaticRequest": {
+        "description": "Request body for adding static multicast routes to the MRIB.",
+        "type": "object",
+        "properties": {
+          "routes": {
+            "description": "List of static multicast routes to add.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaticMulticastRoute"
+            }
+          }
+        },
+        "required": [
+          "routes"
+        ]
+      },
+      "MribDeleteStaticGroupRequest": {
+        "description": "Request body for deleting every static route of a multicast group.",
+        "type": "object",
+        "properties": {
+          "groups": {
+            "description": "Groups to delete. Each covers `(*,G)` and every `(S,G)` added under its group ID.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StaticMulticastGroupKey"
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ]
+      },
+      "MribDeleteStaticRequest": {
+        "description": "Request body for deleting static multicast routes from the MRIB.",
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "description": "Only routes added under this group ID are removed.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "keys": {
+            "description": "List of route keys to delete.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MulticastRouteKey"
+            }
+          }
+        },
+        "required": [
+          "group_id",
+          "keys"
+        ]
+      },
+      "MulticastRoute": {
+        "description": "Multicast route entry, consisting of a key, underlay group, and metadata.",
+        "type": "object",
+        "properties": {
+          "key": {
+            "description": "The multicast route key `(S,G)` or `(*,G)`.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MulticastRouteKey"
+              }
+            ]
+          },
+          "source_protocol": {
+            "description": "Protocol that originated the route.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MulticastSourceProtocol"
+              }
+            ]
+          },
+          "underlay_group": {
+            "description": "Underlay multicast group address within the `ff04::/64` subnet allocated by Omicron for rack-internal multicast traffic.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnderlayMulticastIpv6"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "source_protocol",
+          "underlay_group"
+        ]
+      },
+      "MulticastRouteKey": {
+        "description": "Multicast route key: (Source, Group) when a source is set, or (*, Group) without one (i.e., any-source multicast).\n\nThe source and group must share an IP address family.",
+        "oneOf": [
+          {
+            "description": "An IPv4 route key.",
+            "type": "object",
+            "properties": {
+              "v4": {
+                "$ref": "#/components/schemas/MulticastRouteKeyV4"
+              }
+            },
+            "required": [
+              "v4"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "description": "An IPv6 route key.",
+            "type": "object",
+            "properties": {
+              "v6": {
+                "$ref": "#/components/schemas/MulticastRouteKeyV6"
+              }
+            },
+            "required": [
+              "v6"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "MulticastRouteKeyV4": {
+        "description": "IPv4 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Multicast group address.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalMulticastIpv4"
+              }
+            ]
+          },
+          "source": {
+            "nullable": true,
+            "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnicastAddrV4"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group"
+        ]
+      },
+      "MulticastRouteKeyV6": {
+        "description": "IPv6 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Multicast group address.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalMulticastIpv6"
+              }
+            ]
+          },
+          "source": {
+            "nullable": true,
+            "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnicastAddrV6"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group"
+        ]
+      },
+      "MulticastSourceProtocol": {
+        "description": "Protocol that originated a multicast route entry.",
+        "oneOf": [
+          {
+            "description": "Static route configured via API.",
+            "type": "object",
+            "properties": {
+              "group_id": {
+                "description": "ID of the Nexus multicast group that added this route.\n\nDeletion requests match this ID to distinguish groups that reuse a multicast address.",
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "static"
+                ]
+              }
+            },
+            "required": [
+              "group_id",
+              "type"
             ]
           }
         ]
@@ -5467,6 +5845,61 @@
           "code"
         ]
       },
+      "StaticMulticastGroupKey": {
+        "description": "A multicast group scoped to the Nexus group that added its routes. It matches all sources for that group.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Overlay multicast group address.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalMulticastIp"
+              }
+            ]
+          },
+          "group_id": {
+            "description": "ID of the Nexus multicast group.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "group",
+          "group_id"
+        ]
+      },
+      "StaticMulticastRoute": {
+        "description": "A static multicast route.",
+        "type": "object",
+        "properties": {
+          "group_id": {
+            "description": "ID of the Nexus multicast group that added this route.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "key": {
+            "description": "The multicast route key `(S,G)` or `(*,G)`.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MulticastRouteKey"
+              }
+            ]
+          },
+          "underlay_group": {
+            "description": "Underlay multicast group address (`ff04::/64`).",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnderlayMulticastIpv6"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group_id",
+          "key",
+          "underlay_group"
+        ]
+      },
       "StaticRoute4": {
         "type": "object",
         "properties": {
@@ -5579,6 +6012,21 @@
             "minimum": 0
           }
         }
+      },
+      "UnderlayMulticastIpv6": {
+        "description": "A validated underlay multicast IPv6 address.\n\nUnderlay multicast addresses must be within the subnet allocated by Omicron for rack-internal multicast traffic (ff04::/64). This is a subset of the admin-local scope (ff04::/16) defined in RFC 4291.",
+        "type": "string",
+        "format": "ipv6"
+      },
+      "UnicastAddrV4": {
+        "description": "A validated IPv4 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv4 excludes loopback, broadcast (RFC 919 §7), the unspecified address, link-local (RFC 3927), `0.0.0.0/8` (RFC 1122 §3.2.1.3), and `240.0.0.0/4` (RFC 6890). Private ranges (RFC 1918) are allowed because overlay guests can use them.",
+        "type": "string",
+        "format": "ipv4"
+      },
+      "UnicastAddrV6": {
+        "description": "A validated IPv6 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv6 excludes loopback, the unspecified address, link-local (RFC 4291 §2.5.6), and the IPv4-mapped (RFC 4291 §2.5.5.2) and IPv4-compatible (RFC 4291 §2.5.5.1) forms. ULA (`fc00::/7`, RFC 4193) is allowed because overlay guests can use it.",
+        "type": "string",
+        "format": "ipv6"
       },
       "UnnumberedBgpPeerConfig": {
         "type": "object",

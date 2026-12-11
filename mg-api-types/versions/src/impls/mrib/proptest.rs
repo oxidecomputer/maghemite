@@ -17,8 +17,8 @@ use test_strategy::proptest;
 
 use crate::latest::mrib::{
     ExternalMulticastIp, ExternalMulticastIpFamily, ExternalMulticastIpv4,
-    ExternalMulticastIpv6, MulticastRouteError, MulticastRouteKey,
-    UnicastAddrV4, UnicastAddrV6,
+    ExternalMulticastIpv6, MribQuery, MribQueryError, MulticastRouteError,
+    MulticastRouteKey, UnicastAddrV4, UnicastAddrV6,
 };
 
 /// Property: `MulticastRouteKey::new` rebuilds a key from its accessors, and
@@ -139,4 +139,22 @@ fn prop_key_construction_matches_spec(
     };
     let decoded = serde_json::from_value::<MulticastRouteKey>(json.clone());
     prop_assert_eq!(decoded.ok(), got.ok(), "{}", json);
+}
+
+/// Property: `MribQuery::new` and `MulticastRouteKey::new` return the same
+/// error for the same source and group (in the same order)
+#[proptest]
+fn prop_query_and_key_agree_on_source_errors(
+    #[strategy(route_key_source_candidate_strategy())] source: IpAddr,
+    #[strategy(route_key_group_strategy())] group: ExternalMulticastIp,
+) {
+    let key = MulticastRouteKey::new(Some(source), group).map(drop);
+    let query = MribQuery::new(Some(group), Some(source), None).map(drop);
+    prop_assert_eq!(
+        query,
+        key.map_err(MribQueryError::Route),
+        "({},{})",
+        source,
+        group
+    );
 }
