@@ -963,7 +963,7 @@ dependencies = [
 [[package]]
 name = "common"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=247502812015b409d33240b836d5bf242817453d#247502812015b409d33240b836d5bf242817453d"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=ec3d83e5c6b59a8938efc0835be51e88fb6cc406#ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1147,12 +1147,6 @@ checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
 ]
-
-[[package]]
-name = "crc8"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b31d2174830f395fd7e413c2f8a119252de36356982f805f495269331e97559e"
 
 [[package]]
 name = "critical-section"
@@ -1826,16 +1820,17 @@ dependencies = [
 [[package]]
 name = "dpd-client"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=247502812015b409d33240b836d5bf242817453d#247502812015b409d33240b836d5bf242817453d"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=ec3d83e5c6b59a8938efc0835be51e88fb6cc406#ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 dependencies = [
  "async-trait",
  "chrono",
  "common",
- "crc8",
+ "dpd-types-versions",
  "futures",
  "http",
  "oxnet",
- "progenitor 0.14.0",
+ "progenitor 0.16.1",
+ "progenitor-extras 0.4.0",
  "regress 0.11.1",
  "reqwest 0.13.5",
  "schemars 0.8.22",
@@ -1850,7 +1845,7 @@ dependencies = [
 [[package]]
 name = "dpd-types"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=247502812015b409d33240b836d5bf242817453d#247502812015b409d33240b836d5bf242817453d"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=ec3d83e5c6b59a8938efc0835be51e88fb6cc406#ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 dependencies = [
  "dpd-types-versions",
 ]
@@ -1858,12 +1853,11 @@ dependencies = [
 [[package]]
 name = "dpd-types-versions"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/dendrite?rev=247502812015b409d33240b836d5bf242817453d#247502812015b409d33240b836d5bf242817453d"
+source = "git+https://github.com/oxidecomputer/dendrite?rev=ec3d83e5c6b59a8938efc0835be51e88fb6cc406#ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
 dependencies = [
  "chrono",
- "dropshot 0.17.1",
- "omicron-common",
  "oxnet",
+ "proptest",
  "rand 0.9.5",
  "schemars 0.8.22",
  "serde",
@@ -3364,7 +3358,7 @@ dependencies = [
  "key-manager-types",
  "libc",
  "macaddr",
- "nix",
+ "nix 0.31.3",
  "omicron-common",
  "omicron-uuid-kinds",
  "omicron-workspace-hack",
@@ -4188,13 +4182,16 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "dpd-types-versions",
  "nom 8.0.0",
  "num_enum 0.7.6",
  "oxnet",
+ "proptest",
  "schemars 0.8.22",
  "serde",
  "serde_json",
  "slog",
+ "test-strategy",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -4630,6 +4627,19 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
@@ -5144,7 +5154,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da86bc49f57aaf4d5af349241ee12e8cef5bc1d22c12d6ef60e3779e9102d5b5"
 dependencies = [
  "anyhow",
- "nix",
+ "nix 0.31.3",
  "tokio",
  "tokio-dtrace",
 ]
@@ -8000,9 +8010,9 @@ dependencies = [
 
 [[package]]
 name = "tabled"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5dc662e6da844ad6e428ad16b57967c9d33c82e16bb1c258326c0c078605dff"
+checksum = "2d2596a104db1900b943f97d793a6c99addca918c4525c999f751a0f17d472eb"
 dependencies = [
  "papergrid 0.18.0",
  "testing_table",
@@ -8296,7 +8306,7 @@ dependencies = [
  "cc",
  "illumos-devinfo",
  "libc",
- "nix",
+ "nix 0.31.3",
 ]
 
 [[package]]
@@ -8647,19 +8657,19 @@ dependencies = [
 [[package]]
 name = "transceiver-controller"
 version = "0.1.1"
-source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#9b21e39af969637c09e1eaf6538c0f32b01733ea"
+source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#be406ddd4491ae9d1e0a1a0ef40ee2c5344e6d40"
 dependencies = [
  "anyhow",
  "clap",
  "hubpack",
  "itertools 0.15.0",
- "nix",
+ "nix 0.32.0",
  "schemars 0.8.22",
  "serde",
  "slog",
  "slog-async",
  "slog-term",
- "tabled 0.21.0",
+ "tabled 0.22.0",
  "thiserror 2.0.21",
  "tokio",
  "transceiver-decode",
@@ -8671,7 +8681,7 @@ dependencies = [
 [[package]]
 name = "transceiver-decode"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#9b21e39af969637c09e1eaf6538c0f32b01733ea"
+source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#be406ddd4491ae9d1e0a1a0ef40ee2c5344e6d40"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -8683,7 +8693,7 @@ dependencies = [
 [[package]]
 name = "transceiver-messages"
 version = "0.1.1"
-source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#9b21e39af969637c09e1eaf6538c0f32b01733ea"
+source = "git+https://github.com/oxidecomputer/transceiver-control?branch=main#be406ddd4491ae9d1e0a1a0ef40ee2c5344e6d40"
 dependencies = [
  "bitflags 2.13.1",
  "clap",

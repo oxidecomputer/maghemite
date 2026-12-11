@@ -193,7 +193,10 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         let db = ctx.db.clone();
         let stats = context.mg_lower_stats.clone();
         let dpd = mg_lower::ProductionDpd {
-            client: mg_lower::new_dpd_client(&log, args.dendrite_addr),
+            client: mg_lower::new_dpd_client(&log, args.dendrite_addr)
+                .with_context(|| {
+                    format!("create dpd client for {}", args.dendrite_addr)
+                })?,
         };
         let ddm = mg_lower::ProductionDdm {
             client: mg_lower::new_ddm_client(&log, args.ddm_addr)

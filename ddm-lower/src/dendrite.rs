@@ -59,7 +59,8 @@ impl DendriteBackend {
         };
         // The client holds a connection pool, not a connection: failed
         // requests don't poison it, so it never needs to be rebuilt.
-        let client = Client::new(&format!("http://{dpd_addr}"), client_state);
+        let client = Client::new(&format!("http://{dpd_addr}"), client_state)
+            .expect("build dpd client");
         Self { client, log }
     }
 
@@ -240,7 +241,7 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
         .and_then(|x| x.parse::<u8>().ok())
     {
         let port_name = format!("rear{}", egress_port_num);
-        match Rear::try_from(&port_name) {
+        match Rear::try_from(port_name.as_str()) {
             Ok(rear) => Ok(PortId::Rear(rear)),
             Err(err) => Err(Error::InvalidRearPortName {
                 ifname: ifname.clone(),
@@ -256,7 +257,7 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
         .and_then(|x| x.parse::<u8>().ok())
     {
         let port_name = format!("qsfp{}", egress_port_num);
-        match Qsfp::try_from(&port_name) {
+        match Qsfp::try_from(port_name.as_str()) {
             Ok(qsfp) => Ok(PortId::Qsfp(qsfp)),
             Err(err) => Err(Error::InvalidFrontPortName {
                 ifname: ifname.clone(),
