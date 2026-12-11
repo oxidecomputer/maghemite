@@ -275,12 +275,13 @@ impl<Cnx: BgpConnection + 'static> Router<Cnx> {
                 "unit" => UNIT_SESSION_RUNNER,
             )
         );
+        let thread_name = format!("bgp-fsm-{}", peer_id);
         std::thread::Builder::new()
-            .name(format!("bgp-fsm-{}", peer_id))
+            .name(thread_name.clone())
             .spawn(move || {
                 driver.fsm_start();
             })
-            .expect("failed to spawn BGP FSM thread");
+            .unwrap_or_else(|e| panic!("failed to spawn {thread_name}: {e}"));
     }
 
     /// Stop all of this router's session threads but retain session metadata.
