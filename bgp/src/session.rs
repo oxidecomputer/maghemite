@@ -41,7 +41,7 @@ use mg_common::{IpNetExt, lock, read_lock, write_lock};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use oxnet::{IPV4_NET_WIDTH_MAX, IPV6_NET_WIDTH_MAX, IpNet, Ipv4Net, Ipv6Net};
 pub use rdb::DEFAULT_ROUTE_PRIORITY;
-use rdb::{Asn, Db};
+use rdb::{Asn, Db, RibPrefix};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slog::Logger;
@@ -8655,18 +8655,18 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
             }
         };
 
-        let withdrawn: Vec<IpNet> = update
+        let withdrawn: Vec<RibPrefix> = update
             .withdrawn
             .iter()
             .filter(|p| !originated4.contains(p) && p.valid_for_rib())
             .copied()
-            .map(IpNet::V4)
+            .map(|p| RibPrefix::with_host_cleared(p.into()))
             .collect();
 
         self.db.remove_bgp_prefixes(&withdrawn, &self.peer_id());
 
         if let Some(nexthop) = update.nexthop4().map(IpAddr::V4) {
-            let nlri: Vec<IpNet> = update
+            let nlri: Vec<RibPrefix> = update
                 .nlri
                 .iter()
                 .filter(|p| {
@@ -8675,7 +8675,7 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                         && !self.prefix_via_self(IpNet::V4(**p), nexthop)
                 })
                 .copied()
-                .map(IpNet::V4)
+                .map(|p| RibPrefix::with_host_cleared(p.into()))
                 .collect();
 
             if !nlri.is_empty() {
@@ -8736,7 +8736,7 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                         }
                     };
 
-                    let mp_nlri4: Vec<IpNet> = reach4
+                    let mp_nlri4: Vec<RibPrefix> = reach4
                         .nlri
                         .iter()
                         .filter(|p| {
@@ -8746,7 +8746,7 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                                     .prefix_via_self(IpNet::V4(**p), mp_nexthop)
                         })
                         .copied()
-                        .map(IpNet::V4)
+                        .map(|p| RibPrefix::with_host_cleared(p.into()))
                         .collect();
 
                     if !mp_nlri4.is_empty() {
@@ -8818,7 +8818,7 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                         }
                     };
 
-                    let nlri6: Vec<IpNet> = reach6
+                    let nlri6: Vec<RibPrefix> = reach6
                         .nlri
                         .iter()
                         .filter(|p| {
@@ -8828,7 +8828,7 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                                     .prefix_via_self(IpNet::V6(**p), nexthop6)
                         })
                         .copied()
-                        .map(IpNet::V6)
+                        .map(|p| RibPrefix::with_host_cleared(p.into()))
                         .collect();
 
                     if !nlri6.is_empty() {
@@ -8867,14 +8867,14 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
         if let Some(unreach) = update.mp_unreach() {
             match unreach {
                 MpUnreachNlri::Ipv4Unicast(unreach4) => {
-                    let mp_withdrawn4: Vec<IpNet> = unreach4
+                    let mp_withdrawn4: Vec<RibPrefix> = unreach4
                         .withdrawn
                         .iter()
                         .filter(|p| {
                             !originated4.contains(p) && p.valid_for_rib()
                         })
                         .copied()
-                        .map(IpNet::V4)
+                        .map(|p| RibPrefix::with_host_cleared(p.into()))
                         .collect();
 
                     self.db
@@ -8895,14 +8895,14 @@ impl<Cnx: BgpConnection + 'static> SessionRunner<Cnx> {
                         }
                     };
 
-                    let withdrawn6: Vec<IpNet> = unreach6
+                    let withdrawn6: Vec<RibPrefix> = unreach6
                         .withdrawn
                         .iter()
                         .filter(|p| {
                             !originated6.contains(p) && p.valid_for_rib()
                         })
                         .copied()
-                        .map(IpNet::V6)
+                        .map(|p| RibPrefix::with_host_cleared(p.into()))
                         .collect();
 
                     self.db.remove_bgp_prefixes(&withdrawn6, &self.peer_id());
@@ -10142,7 +10142,10 @@ mod tests {
                 }
                 let prefix4: Ipv4Net = "203.0.113.0/24".parse().unwrap();
                 let prefix6: Ipv6Net = "2001:db8:42::/48".parse().unwrap();
-                let prefixes = [IpNet::V4(prefix4), IpNet::V6(prefix6)];
+                let prefixes = [
+                    RibPrefix::with_host_cleared(prefix4.into()),
+                    RibPrefix::with_host_cleared(prefix6.into()),
+                ];
                 if state == FsmStateKind::Established {
                     runner
                         .router
@@ -10334,7 +10337,10 @@ mod tests {
                 },
                 &pc,
             );
-            let prefixes = [IpNet::V4(prefix4), IpNet::V6(prefix6)];
+            let prefixes = [
+                RibPrefix::with_host_cleared(prefix4.into()),
+                RibPrefix::with_host_cleared(prefix6.into()),
+            ];
             let other_peer = PeerId::Ip("192.0.2.9".parse().unwrap());
             for prefix in &prefixes {
                 let paths = runner.db.get_prefix_paths(prefix);
@@ -10793,11 +10799,12 @@ mod tests {
                     },
                     &pc,
                 );
+                let rib_prefix = RibPrefix::with_host_cleared(prefix.into());
                 let mut other_path =
-                    runner.db.get_prefix_paths(&prefix.into()).pop().unwrap();
+                    runner.db.get_prefix_paths(&rib_prefix).pop().unwrap();
                 let other_peer = PeerId::Ip("192.0.2.9".parse().unwrap());
                 other_path.bgp.as_mut().unwrap().peer = other_peer.clone();
-                runner.db.add_bgp_prefixes(&[prefix.into()], other_path);
+                runner.db.add_bgp_prefixes(&[rib_prefix], other_path);
 
                 *lock!(runner.state) = previous;
                 let old_time = Instant::now() - Duration::from_secs(5);
@@ -10812,7 +10819,7 @@ mod tests {
                 assert!(!session_timer!(runner, idle_hold).enabled());
                 assert!(read_lock!(runner.fanout4).is_empty());
                 assert!(read_lock!(runner.fanout6).is_empty());
-                let paths = runner.db.get_prefix_paths(&prefix.into());
+                let paths = runner.db.get_prefix_paths(&rib_prefix);
                 assert_eq!(paths.len(), 1);
                 assert_eq!(paths[0].bgp.as_ref().unwrap().peer, other_peer);
                 assert_eq!(runner.state(), FsmStateKind::Idle);
