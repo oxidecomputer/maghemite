@@ -27,7 +27,7 @@ mod runtime;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    announce_tunnel, announce_underlay, do_pull, handler, pull,
+    PullStop, announce_tunnel, announce_underlay, do_pull, handler, pull,
     withdraw_tunnel, withdraw_underlay,
 };
 
@@ -50,4 +50,16 @@ pub enum ExchangeError {
 
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
+
+    #[error("pull cancelled")]
+    PullCancelled,
+
+    #[error("no pull response headers within {0:?}")]
+    PullHeaderTimeout(std::time::Duration),
+
+    #[error("pull response body stalled for {0:?}")]
+    PullBodyStalled(std::time::Duration),
+
+    #[error("pull response body exceeds {0} bytes")]
+    PullBodyTooLarge(usize),
 }

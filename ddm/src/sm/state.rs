@@ -11,6 +11,7 @@ use super::{
     AdminEvent, DiscoveryEvent, Event, FsmState, PeerEvent, PeerIdentity,
     PrefixSet, SmContext, SmError, StateMachine,
 };
+use crate::exchange::PullStop;
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
@@ -19,11 +20,11 @@ use libnet::get_ipaddr_info;
 use slog::Logger;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::thread::{JoinHandle, sleep, spawn};
+use std::thread::{JoinHandle, park_timeout, sleep, spawn};
 use std::time::Duration;
+use tokio::sync::watch;
 
 impl StateMachine {
     pub fn run(&mut self) -> Result<(), SmError> {
@@ -267,7 +268,7 @@ impl Exchange {
         Self { ctx, peer, log }
     }
 
-    fn initial_pull(&mut self, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    fn initial_pull(&mut self, stop: PullStop) -> JoinHandle<()> {
         let peer = self.peer.clone();
         let rt = self.ctx.rt.clone();
         let log = self.log.clone();
@@ -277,11 +278,14 @@ impl Exchange {
 
         spawn(move || {
             while let Err(e) =
-                crate::exchange::pull(&ctx, &peer, rt.clone(), stop.clone())
+                crate::exchange::pull(&ctx, &peer, rt.clone(), &stop)
             {
-                sleep(interval);
-                wrn!(log, if_name, "exchange pull: {}", e);
-                if stop.load(Ordering::Relaxed) {
+                if stop.is_set() {
+                    break;
+                }
+                wrn!(log, if_name, "exchange pull: {e}");
+                park_timeout(interval);
+                if stop.is_set() {
                     break;
                 }
             }
@@ -295,10 +299,13 @@ impl Exchange {
             "waiting for exchange server to start"
         );
         let interval = 250; // TODO as parameter
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         loop {
             match exchange::do_pull(
                 &self.ctx,
                 self.ctx.config.addr,
+                None,
+                &cancel_rx,
                 &self.ctx.rt,
             ) {
                 Ok(_) => break,
@@ -322,11 +329,12 @@ impl Exchange {
     fn expire_peer(
         &mut self,
         exchange_thread: &tokio::task::JoinHandle<()>,
-        pull_stop: &AtomicBool,
+        pull_stop: &PullStop,
         initial_pull: JoinHandle<()>,
     ) {
         // Stop other threads that may update the rib after we clear for expiry.
-        pull_stop.store(true, Ordering::Relaxed);
+        pull_stop.set();
+        initial_pull.thread().unpark();
         if let Err(e) = initial_pull.join() {
             err!(
                 self.log,
@@ -438,7 +446,7 @@ impl State for Exchange {
 
         self.wait_for_exchange_server_to_start();
 
-        let pull_stop = Arc::new(AtomicBool::new(false));
+        let pull_stop = PullStop::new();
 
         // Do an initial pull, in the event that exchange events are fired while
         // this pull is taking place, they will be queued and handled in the
@@ -662,12 +670,15 @@ impl State for Exchange {
                     );
                 }
                 Event::Admin(AdminEvent::Sync) => {
+                    // The state machine runs the `AdminEvent::Sync` pull
+                    // inline, and `expire_peer` can only run after the pull
+                    // returns.
+                    //
+                    // If the idle timeout keeps resetting as body frames arrive,
+                    // the pull can delay expiry indefinitely.
                     let rt = self.ctx.rt.clone();
                     if let Err(e) = crate::exchange::pull(
-                        &self.ctx,
-                        &self.peer,
-                        rt,
-                        pull_stop.clone(),
+                        &self.ctx, &self.peer, rt, &pull_stop,
                     ) {
                         err!(
                             self.log,
