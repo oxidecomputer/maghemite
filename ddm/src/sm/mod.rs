@@ -65,14 +65,14 @@ pub enum PrefixSet {
 pub enum PeerEvent {
     /// Upon reception of this event, a state machine is to push the update to
     /// its peer.
-    Push(Arc<ddm_protocol::v4::Update>),
+    Push(Arc<ddm_protocol::v3::Update>),
 
     /// Upon reception of this event, a state machine is to redistribute the
     /// update to it's sibling routers through it's event channels. The state
     /// machine is responsible for maintaining the path vector and performing
     /// loop breaking.
     Redistribute {
-        update: Arc<ddm_protocol::v4::Update>,
+        update: Arc<ddm_protocol::v3::Update>,
         session: Arc<ExchangeSession>,
     },
 }

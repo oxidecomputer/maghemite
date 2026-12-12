@@ -15,7 +15,7 @@ use crate::sm::{
 };
 use crate::{err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
-use ddm_protocol::{v2, v3, v4};
+use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
 use dropshot::ConfigDropshot;
 use dropshot::ConfigLogging;
@@ -71,7 +71,7 @@ pub(crate) enum PullSections {
 }
 
 impl PullSections {
-    fn retain(self, pr: &mut v4::PullResponse) {
+    fn retain(self, pr: &mut v3::PullResponse) {
         if self == PullSections::Multicast {
             pr.underlay = None;
             pr.tunnel = None;
@@ -161,44 +161,18 @@ pub(crate) fn withdraw_tunnel(
 pub(crate) fn do_pull(
     ctx: &SmContext,
     addr: Ipv6Addr,
-    rt: &Arc<tokio::runtime::Handle>,
-) -> Result<v3::PullResponse, ExchangeError> {
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/pull",
-        addr, ctx.config.if_index, ctx.config.exchange_port,
-    );
-    let body = do_pull_common(uri, rt)?;
-    Ok(serde_json::from_slice(&body)?)
-}
-
-pub(crate) fn do_pull_v2(
-    ctx: &SmContext,
-    addr: Ipv6Addr,
-    rt: &Arc<tokio::runtime::Handle>,
-) -> Result<v2::PullResponse, ExchangeError> {
-    let uri = format!(
-        "http://[{}%{}]:{}/v2/pull",
-        addr, ctx.config.if_index, ctx.config.exchange_port,
-    );
-    let body = do_pull_common(uri, rt)?;
-    Ok(serde_json::from_slice(&body)?)
-}
-
-fn do_pull_v4(
-    ctx: &SmContext,
-    addr: Ipv6Addr,
     sections: PullSections,
     rt: &Arc<tokio::runtime::Handle>,
-) -> Result<v4::PullResponse, ExchangeError> {
+) -> Result<v3::PullResponse, ExchangeError> {
     let mut uri = format!(
-        "http://[{addr}%{}]:{}/v4/pull",
+        "http://[{addr}%{}]:{}/v3/pull",
         ctx.config.if_index, ctx.config.exchange_port,
     );
     if sections == PullSections::Multicast {
         uri = format!("{uri}?{PULL_MULTICAST_SECTIONS_QUERY}");
     }
     let body = do_pull_common(uri, rt)?;
-    let (pr, dropped) = decode_v4_pull(&body)?;
+    let (pr, dropped) = decode_v3_pull(&body)?;
     if let Some(e) = dropped.first() {
         wrn!(
             ctx.log,
@@ -210,6 +184,19 @@ fn do_pull_v4(
     Ok(pr)
 }
 
+pub(crate) fn do_pull_v2(
+    ctx: &SmContext,
+    addr: Ipv6Addr,
+    rt: &Arc<tokio::runtime::Handle>,
+) -> Result<v2::PullResponse, ExchangeError> {
+    let uri = format!(
+        "http://[{addr}%{}]:{}/v2/pull",
+        ctx.config.if_index, ctx.config.exchange_port,
+    );
+    let body = do_pull_common(uri, rt)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
 #[derive(Deserialize)]
 struct RawPullResponse {
     underlay: Option<HashSet<v3::PathVector>>,
@@ -217,22 +204,22 @@ struct RawPullResponse {
     multicast: Option<Vec<serde_json::Value>>,
 }
 
-fn decode_v4_pull(
+fn decode_v3_pull(
     body: &[u8],
-) -> Result<(v4::PullResponse, Vec<serde_json::Error>), serde_json::Error> {
+) -> Result<(v3::PullResponse, Vec<serde_json::Error>), serde_json::Error> {
     let entries: RawPullResponse = serde_json::from_slice(body)?;
     let mut dropped = Vec::new();
     let multicast = entries.multicast.map(|values| {
         values
             .into_iter()
             .filter_map(|v| {
-                serde_json::from_value::<v4::MulticastPathVector>(v)
+                serde_json::from_value::<v3::MulticastPathVector>(v)
                     .map_err(|e| dropped.push(e))
                     .ok()
             })
             .collect()
     });
-    let pr = v4::PullResponse {
+    let pr = v3::PullResponse {
         underlay: entries.underlay,
         tunnel: entries.tunnel,
         multicast,
@@ -280,12 +267,9 @@ pub(crate) fn pull(
 ) -> Result<PullOutcome, ExchangeError> {
     let generation = session.mcast_generation();
 
-    let pr: v4::PullResponse = match peer.version {
-        Version::V2 => {
-            v3::PullResponse::from(do_pull_v2(ctx, peer.addr, &rt)?).into()
-        }
-        Version::V3 => do_pull(ctx, peer.addr, &rt)?.into(),
-        Version::V4 => do_pull_v4(ctx, peer.addr, sections, &rt)?,
+    let pr: v3::PullResponse = match peer.version {
+        Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
+        Version::V3 => do_pull(ctx, peer.addr, sections, &rt)?,
     };
 
     if stop.load(Ordering::Relaxed) {
@@ -304,11 +288,11 @@ fn import_pull(
     mode: UpdateMode,
     sections: PullSections,
     generation: u64,
-    mut pr: v4::PullResponse,
+    mut pr: v3::PullResponse,
 ) -> PullOutcome {
     sections.retain(&mut pr);
 
-    let update = v4::Update::announce(pr);
+    let update = v3::Update::announce(pr);
 
     let mcast_superseded = handle_update(
         &update,
@@ -339,12 +323,12 @@ fn import_pull(
 fn send_update(
     ctx: &SmContext,
     config: Config,
-    update: v4::Update,
+    update: v3::Update,
     peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
-    if peer.version < Version::V4
+    if peer.version < Version::V3
         && update.underlay.is_none()
         && update.tunnel.is_none()
     {
@@ -352,18 +336,10 @@ fn send_update(
     }
     ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
     match peer.version {
-        Version::V2 => send_update_v2(
-            ctx,
-            config,
-            v3::Update::from(update).into(),
-            peer.addr,
-            rt,
-            log,
-        ),
-        Version::V3 => {
-            send_update_v3(ctx, config, update.into(), peer.addr, rt, log)
+        Version::V2 => {
+            send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
         }
-        Version::V4 => send_update_v4(ctx, config, update, peer.addr, rt, log),
+        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
     }
 }
 
@@ -392,22 +368,6 @@ fn send_update_v3(
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let payload = serde_json::to_string(&update)?;
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/push",
-        addr, config.if_index, config.exchange_port,
-    );
-    send_update_common(ctx, uri, payload, config, rt, log)
-}
-
-fn send_update_v4(
-    ctx: &SmContext,
-    config: Config,
-    update: v4::Update,
-    addr: Ipv6Addr,
-    rt: Arc<tokio::runtime::Handle>,
-    log: Logger,
-) -> Result<(), ExchangeError> {
-    let payload = serde_json::to_string(&update)?;
     if update.multicast.is_some() && payload.len() > MAX_EXCHANGE_BODY_BYTES {
         ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
         return Err(ExchangeError::MulticastUpdateTooLarge {
@@ -416,8 +376,8 @@ fn send_update_v4(
         });
     }
     let uri = format!(
-        "http://[{addr}%{}]:{}/v4/push",
-        config.if_index, config.exchange_port,
+        "http://[{}%{}]:{}/v3/push",
+        addr, config.if_index, config.exchange_port,
     );
     send_update_common(ctx, uri, payload, config, rt, log)
 }
@@ -554,10 +514,8 @@ pub fn api_description() -> Result<
     let mut api = ApiDescription::new();
     api.register(push_handler_v2)?;
     api.register(push_handler)?;
-    api.register(push_handler_v4)?;
     api.register(pull_handler_v2)?;
     api.register(pull_handler)?;
-    api.register(pull_handler_v4)?;
     Ok(api)
 }
 
@@ -571,7 +529,7 @@ async fn push_handler_v2(
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let update_v2 = request.into_inner();
     let update = v3::Update::from(update_v2);
-    push_handler_common(ctx, update.into()).await
+    push_handler_common(ctx, update).await
 }
 
 #[endpoint {
@@ -583,31 +541,19 @@ async fn push_handler(
     request: TypedBody<v3::Update>,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let update = request.into_inner();
-    push_handler_common(ctx, update.into()).await
-}
-
-#[endpoint {
-    method = PUT,
-    path = "/v4/push",
-}]
-async fn push_handler_v4(
-    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
-    request: TypedBody<v4::Update>,
-) -> Result<HttpResponseUpdatedNoContent, HttpError> {
-    let update = request.into_inner();
     push_handler_common(ctx, update).await
 }
 
 async fn push_handler_common(
     ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
-    update: v4::Update,
+    update: v3::Update,
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let ctx = ctx.context().lock().await.clone();
 
-    if update.multicast.is_some() && ctx.peer.version < Version::V4 {
+    if update.multicast.is_some() && ctx.peer.version < Version::V3 {
         return Err(HttpError::for_bad_request(
             None,
-            "multicast exchange requires a V4 peer".into(),
+            "multicast exchange requires a V3 peer".into(),
         ));
     }
 
@@ -634,26 +580,20 @@ async fn pull_handler_v2(
         .map(|res| res.map(Into::into))
 }
 
+/// Peers that advertise version 2 may still call this endpoint, so the
+/// multicast section is only filled in for peers we exchange with at v3.
 #[endpoint {
     method = GET,
     path = "/v3/pull",
 }]
 async fn pull_handler(
     ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
-) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
-    pull_handler_common(ctx).await
-}
-
-#[endpoint {
-    method = GET,
-    path = "/v4/pull",
-}]
-async fn pull_handler_v4(
-    ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
     query: Query<PullQuery>,
-) -> Result<HttpResponseOk<v4::PullResponse>, HttpError> {
+) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
     let query = query.into_inner();
-    let multicast = collect_multicast(&ctx.context().lock().await.clone());
+    let handler = ctx.context().lock().await.clone();
+    let multicast = (handler.peer.version >= Version::V3)
+        .then(|| collect_multicast(&handler));
 
     let (underlay, tunnel) = if query.sections == PullSections::All {
         let HttpResponseOk(pr) = pull_handler_common(ctx).await?;
@@ -662,10 +602,10 @@ async fn pull_handler_v4(
         (None, None)
     };
 
-    Ok(HttpResponseOk(v4::PullResponse {
+    Ok(HttpResponseOk(v3::PullResponse {
         underlay,
         tunnel,
-        multicast: Some(multicast),
+        multicast,
     }))
 }
 
@@ -730,11 +670,12 @@ async fn pull_handler_common(
         } else {
             Some(tunnel)
         },
+        multicast: None,
     }))
 }
 
 fn handle_push(
-    update: &v4::Update,
+    update: &v3::Update,
     ctx: &SmContext,
     peer: &PeerIdentity,
     session: &Arc<ExchangeSession>,
@@ -754,7 +695,7 @@ fn handle_push(
 }
 
 fn handle_update(
-    update: &v4::Update,
+    update: &v3::Update,
     ctx: &SmContext,
     peer: &PeerIdentity,
     session: &Arc<ExchangeSession>,
@@ -816,7 +757,7 @@ fn handle_update(
         return mcast_superseded;
     }
 
-    let mut redistribute = v4::Update {
+    let mut redistribute = v3::Update {
         underlay: update.underlay.clone(),
         tunnel: update.tunnel.clone(),
         multicast: multicast.flatten().filter(|m| !m.is_empty()),

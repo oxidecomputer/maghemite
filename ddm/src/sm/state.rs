@@ -16,8 +16,10 @@ use crate::exchange::{PullOutcome, PullSections, UpdateMode};
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
-use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate};
-use ddm_protocol::v4::{MulticastPathVector, MulticastUpdate, Update};
+use ddm_protocol::v3::{
+    MulticastPathVector, MulticastUpdate, PathVector, TunnelUpdate,
+    UnderlayUpdate, Update,
+};
 use libnet::get_ipaddr_info;
 use slog::Logger;
 use std::collections::HashSet;
@@ -28,7 +30,7 @@ use std::sync::mpsc::Receiver;
 use std::thread::{JoinHandle, park_timeout, sleep, spawn};
 use std::time::Duration;
 
-/// Interval at which a session pulls multicast routes from a v4 peer.
+/// Interval at which a session pulls multicast routes from a v3 peer.
 ///
 /// Unicast and tunnel routes rely on pushes after the initial pull. A failed
 /// push expires the peer, and the next session pulls everything again.
@@ -339,7 +341,7 @@ impl Exchange {
                 wrn!(log, if_name, "exchange multicast pull: {e}");
             }
 
-            if peer.version < Version::V4 {
+            if peer.version < Version::V3 {
                 return;
             }
             loop {
@@ -502,6 +504,7 @@ impl Exchange {
             match exchange::do_pull(
                 &self.ctx,
                 self.ctx.config.addr,
+                PullSections::All,
                 &self.ctx.rt,
             ) {
                 Ok(_) => break,

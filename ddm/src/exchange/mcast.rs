@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use ddm_protocol::v4::{
+use ddm_protocol::v3::{
     MulticastDestination, MulticastPathVector, MulticastUpdate,
 };
 

@@ -118,13 +118,6 @@ pub(crate) use runtime::handler;
 pub enum Version {
     V2 = 2,
     V3 = 3,
-    V4 = 4,
-}
-
-impl Version {
-    pub(crate) fn with_multicast(self, mcast_capable: bool) -> Self {
-        if mcast_capable { Version::V4 } else { self }
-    }
 }
 
 #[derive(Error, Debug)]

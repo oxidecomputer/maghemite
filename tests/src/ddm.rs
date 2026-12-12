@@ -1064,7 +1064,7 @@ async fn run_quartet_mcast_resync(
         .find(|route| route.destination == destination)
         .context("s3 has not imported the test destination")?;
     let uri =
-        format!("http://[{}%25{}]:56797/v4/push", peer.addr, route.ifname);
+        format!("http://[{}%25{}]:56797/v3/push", peer.addr, route.ifname);
     let vector = serde_json::json!({
         "destination": route.destination,
         "path": route.path,
