@@ -27,14 +27,14 @@ use dropshot::RequestContext;
 use dropshot::TypedBody;
 use dropshot::{ApiDescriptionRegisterError, endpoint};
 use http_body_util::BodyExt;
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use slog::{Logger, o};
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
@@ -107,14 +107,7 @@ pub(crate) fn do_pull(
         "http://[{}%{}]:{}/v3/pull",
         addr, ctx.config.if_index, ctx.config.exchange_port,
     );
-    let body = do_pull_common(
-        uri,
-        PULL_HDR_TIMEOUT,
-        PULL_BODY_IDLE_TIMEOUT,
-        body_max_bytes,
-        cancel_rx,
-        rt,
-    )?;
+    let body = do_pull_common(uri, body_max_bytes, cancel_rx, rt)?;
     Ok(serde_json::from_slice(&body)?)
 }
 
@@ -128,30 +121,13 @@ pub(crate) fn do_pull_v2(
         "http://[{}%{}]:{}/v2/pull",
         addr, ctx.config.if_index, ctx.config.exchange_port,
     );
-    let body = do_pull_common(
-        uri,
-        PULL_HDR_TIMEOUT,
-        PULL_BODY_IDLE_TIMEOUT,
-        None,
-        cancel_rx,
-        rt,
-    )?;
+    let body = do_pull_common(uri, None, cancel_rx, rt)?;
     Ok(serde_json::from_slice(&body)?)
 }
 
 /// Fetch a pull response from `uri`.
-///
-/// `header_timeout` covers the request through header reception, and each
-/// body frame gets a fresh `body_idle_timeout`. There's no deadline on the
-/// whole body, so a large response that keeps arriving completes; a peer that
-/// sends a frame just inside the idle timeout can hold the fetch for as long
-/// as it keeps that up. Sending `true` on `cancel_rx` ends the fetch during
-/// either wait. `body_max_bytes` bounds the buffered body; `None` leaves it
-/// unbounded.
 fn do_pull_common(
     uri: String,
-    header_timeout: Duration,
-    body_idle_timeout: Duration,
     body_max_bytes: Option<usize>,
     cancel_rx: &watch::Receiver<bool>,
     rt: &Arc<tokio::runtime::Handle>,
@@ -164,87 +140,110 @@ fn do_pull_common(
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
 
-    let resp = client.request(req);
-    let mut cancel_rx = cancel_rx.clone();
-
     // TODO: Add a counter for pull failures.
     //
     // Note that this will require not using ? or moving the entire clause
     // into a separate function and then checking for an error return. See
     // https://github.com/oxidecomputer/maghemite/issues/1045
-    rt.block_on(async move {
-        let fetch = async {
-            let resp =
-                timeout(header_timeout, resp).await.map_err(|_| {
-                    ExchangeError::PullHeaderTimeout(header_timeout)
-                })??;
-            if !resp.status().is_success() {
-                return Err(ExchangeError::Http(resp.status()));
-            }
-            let max = body_max_bytes.unwrap_or(usize::MAX);
-            let content_length = resp
-                .headers()
-                .get(hyper::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<usize>().ok());
-            if content_length.is_some_and(|len| len > max) {
-                return Err(ExchangeError::PullBodyTooLarge(max));
-            }
-            let mut body = resp.into_body();
-            let mut buf = Vec::new();
-            while let Some(frame) =
-                timeout(body_idle_timeout, body.frame()).await.map_err(
-                    |_| ExchangeError::PullBodyStalled(body_idle_timeout),
-                )?
-            {
-                if let Ok(data) = frame?.into_data() {
-                    if buf.len().saturating_add(data.len()) > max {
-                        return Err(ExchangeError::PullBodyTooLarge(max));
-                    }
-                    buf.extend_from_slice(&data);
-                }
-            }
-            Ok(Bytes::from(buf))
-        };
-        tokio::select! {
-            res = fetch => res,
-            Ok(_) = cancel_rx.wait_for(|&c| c) => {
-                Err(ExchangeError::PullCancelled)
-            }
-        }
-    })
+    rt.block_on(fetch_pull_body(
+        client.request(req),
+        PULL_HDR_TIMEOUT,
+        PULL_BODY_IDLE_TIMEOUT,
+        body_max_bytes,
+        cancel_rx.clone(),
+    ))
 }
 
-/// Stop and cancel signals for a session's pulls.
+/// Read a pull response's headers and body.
 ///
-/// `stop` is checked before importing a pull's routes and before retrying the
-/// initial pull. Setting it also fires off `cancel_tx`, which interrupts an
-/// HTTP fetch in progress on the initial-pull thread.
-#[derive(Clone)]
-pub(crate) struct PullStop {
-    stop: Arc<AtomicBool>,
-    cancel_tx: Arc<watch::Sender<bool>>,
+/// `header_timeout` covers the request through header reception, with each
+/// wait for a body frame getting a fresh `body_idle_timeout`. There's no
+/// deadline for the whole body. Reading it can take longer than
+/// `body_idle_timeout` if each frame arrives before its timer expires.
+/// A `true` on `cancel_rx` ends the fetch during either wait period.
+///
+/// `body_max_bytes` bounds the buffered body and `None` leaves it unbounded.
+async fn fetch_pull_body<E>(
+    resp: impl Future<Output = Result<hyper::Response<Incoming>, E>>,
+    header_timeout: Duration,
+    body_idle_timeout: Duration,
+    body_max_bytes: Option<usize>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Bytes, ExchangeError>
+where
+    ExchangeError: From<E>,
+{
+    let max = body_max_bytes.unwrap_or(usize::MAX);
+    let fetch = async {
+        let resp = timeout(header_timeout, resp)
+            .await
+            .map_err(|_| ExchangeError::PullHeaderTimeout(header_timeout))??;
+        if !resp.status().is_success() {
+            return Err(ExchangeError::Http(resp.status()));
+        }
+        let content_length = resp
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(len) = content_length.filter(|&len| len > max) {
+            return Err(ExchangeError::PullBodyTooLarge { len, limit: max });
+        }
+        let mut body = resp.into_body();
+        // Only preallocate when the caller sets a cap; otherwise, the peer's
+        // Content-Length would size the allocation.
+        let mut buf = match (content_length, body_max_bytes) {
+            (Some(len), Some(_)) => Vec::with_capacity(len),
+            _ => Vec::new(),
+        };
+        while let Some(frame) = timeout(body_idle_timeout, body.frame())
+            .await
+            .map_err(|_| {
+            ExchangeError::PullBodyStalled(body_idle_timeout)
+        })? {
+            if let Ok(data) = frame?.into_data() {
+                let len = buf.len().saturating_add(data.len());
+                if len > max {
+                    return Err(ExchangeError::PullBodyTooLarge {
+                        len,
+                        limit: max,
+                    });
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        Ok(Bytes::from(buf))
+    };
+    tokio::select! {
+        res = fetch => res,
+        Ok(_) = cancel_rx.wait_for(|&c| c) => {
+            Err(ExchangeError::PullCancelled)
+        }
+    }
 }
+
+/// Stop signal for a session's pulls.
+///
+/// The initial-pull thread checks it before retrying, and setting it
+/// interrupts an HTTP fetch in progress on that thread.
+#[derive(Clone)]
+pub(crate) struct PullStop(watch::Sender<bool>);
 
 impl PullStop {
     pub(crate) fn new() -> Self {
-        Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            cancel_tx: Arc::new(watch::channel(false).0),
-        }
+        Self(watch::Sender::new(false))
     }
 
     pub(crate) fn is_set(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        *self.0.borrow()
     }
 
     pub(crate) fn set(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.cancel_tx.send_replace(true);
+        self.0.send_replace(true);
     }
 
     fn cancel_rx(&self) -> watch::Receiver<bool> {
-        self.cancel_tx.subscribe()
+        self.0.subscribe()
     }
 }
 
@@ -260,12 +259,11 @@ pub(crate) fn pull(
         Version::V3 => do_pull(ctx, peer.addr, None, &cancel_rx, &rt)?,
     };
 
-    if stop.is_set() {
-        return Ok(());
-    }
-
     let update = v3::Update::announce(pr);
 
+    // The initial pull can import routes after expiry begins.
+    // `expire_peer` joins that pull's thread before removing the peer's routes.
+    // Sync runs on the state machine thread, so it can't overlap expiry.
     handle_update(&update, ctx, peer);
 
     Ok(())
@@ -685,86 +683,85 @@ fn handle_underlay_update(
 
 #[cfg(test)]
 mod tests {
-    use super::{ExchangeError, do_pull_common};
+    use super::{ExchangeError, fetch_pull_body};
     use crate::defaults::{PULL_BODY_IDLE_TIMEOUT, PULL_HDR_TIMEOUT};
-    use ddm_protocol::v3;
-    use dropshot::test_util::TestContext;
-    use dropshot::{
-        ApiDescription, ConfigDropshot, HttpError, HttpResponseOk,
-        RequestContext, endpoint,
-    };
-    use slog::{Discard, Logger, o};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio::runtime::Runtime;
+    use http_body_util::Empty;
+    use hyper::body::{Bytes, Incoming};
+    use hyper_util::rt::TokioIo;
+    use std::future::ready;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::sync::watch;
+    use tokio::time::{Instant, sleep, timeout};
 
-    #[endpoint { method = GET, path = "/slow" }]
-    async fn pull_slow(
-        _ctx: RequestContext<()>,
-    ) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        Ok(HttpResponseOk(v3::PullResponse::default()))
+    const STALL_DURATION: Duration = Duration::from_secs(30);
+    const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+    const _: () = assert!(
+        STALL_DURATION.as_millis() > CLIENT_TIMEOUT.as_millis()
+            && STALL_DURATION.as_millis() > PULL_BODY_IDLE_TIMEOUT.as_millis()
+    );
+
+    async fn pull_from<F>(
+        server: impl FnOnce(DuplexStream) -> F,
+    ) -> impl Future<Output = Result<hyper::Response<Incoming>, hyper::Error>>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (client, srv) = duplex(64 * 1024);
+        tokio::spawn(server(srv));
+        let (mut send, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::get("/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        async move { send.send_request(req).await }
     }
 
-    #[test]
-    fn slow_response_times_out() {
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
+    async fn read_request(sock: &mut DuplexStream) {
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await.unwrap();
+    }
 
-        let mut api = ApiDescription::new();
-        api.register(pull_slow).unwrap();
+    async fn stalled_body(mut sock: DuplexStream) {
+        read_request(&mut sock).await;
+        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n")
+            .await
+            .unwrap();
+        sock.write_all(&[b'{'; 512]).await.unwrap();
+        sleep(STALL_DURATION).await;
+    }
 
-        let log = Logger::root(Discard, o!());
-        let server =
-            TestContext::new(api, (), &ConfigDropshot::default(), None, log);
-        let uri = format!("http://{}/slow", server.server.local_addr());
-        let hdl = Arc::new(rt.handle().clone());
+    #[tokio::test(start_paused = true)]
+    async fn slow_response_times_out() {
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
+            sleep(STALL_DURATION).await;
+        })
+        .await;
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let res = do_pull_common(
-            uri,
+        let e = fetch_pull_body(
+            resp,
             Duration::from_millis(50),
             PULL_BODY_IDLE_TIMEOUT,
             None,
-            &cancel_rx,
-            &hdl,
-        );
-        rt.block_on(server.teardown());
-        let e = res.unwrap_err();
+            cancel_rx,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, ExchangeError::PullHeaderTimeout(_)), "{e}");
     }
 
-    fn stalled_body_server(rt: &Runtime) -> String {
-        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-        let uri = format!("http://{}/", listener.local_addr().unwrap());
-        rt.spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await.unwrap();
-            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n")
-                .await
-                .unwrap();
-            sock.write_all(&[b'{'; 512]).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        });
-        uri
-    }
-
-    #[test]
-    fn pull_body_progress_resets_idle_timeout() {
+    #[tokio::test(start_paused = true)]
+    async fn pull_body_progress_resets_idle_timeout() {
         const CHUNKS: usize = 15;
         const CHUNK: &[u8] = b"0123456789";
+        const IDLE: Duration = Duration::from_secs(1);
 
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-        let uri = format!("http://{}/", listener.local_addr().unwrap());
-        rt.spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await.unwrap();
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
             let len = CHUNKS * CHUNK.len();
             sock.write_all(
                 format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n")
@@ -773,128 +770,149 @@ mod tests {
             .await
             .unwrap();
             for _ in 0..CHUNKS {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                sleep(Duration::from_millis(100)).await;
                 sock.write_all(CHUNK).await.unwrap();
             }
-        });
-
-        let hdl = Arc::new(rt.handle().clone());
+        })
+        .await;
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let body = do_pull_common(
-            uri,
-            PULL_HDR_TIMEOUT,
-            Duration::from_secs(1),
-            None,
-            &cancel_rx,
-            &hdl,
-        )
-        .unwrap();
+        let started = Instant::now();
+        let body =
+            fetch_pull_body(resp, PULL_HDR_TIMEOUT, IDLE, None, cancel_rx)
+                .await
+                .unwrap();
         assert_eq!(body.len(), CHUNKS * CHUNK.len());
+        assert!(started.elapsed() > IDLE);
     }
 
-    #[test]
-    fn cancel_interrupts_pull() {
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let uri = stalled_body_server(&rt);
-
-        let hdl = Arc::new(rt.handle().clone());
+    #[tokio::test(start_paused = true)]
+    async fn cancel_interrupts_pull() {
+        let request = pull_from(stalled_body).await;
+        let response = timeout(PULL_HDR_TIMEOUT, request)
+            .await
+            .expect("response headers timed out")
+            .unwrap();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            cancel_tx.send_replace(true);
-        });
+        let pull = fetch_pull_body(
+            ready(Ok::<_, hyper::Error>(response)),
+            PULL_HDR_TIMEOUT,
+            PULL_BODY_IDLE_TIMEOUT,
+            None,
+            cancel_rx,
+        );
+        tokio::pin!(pull);
+        tokio::select! {
+            biased;
+            result = &mut pull => {
+                panic!("pull completed before cancellation: {result:?}");
+            }
+            _ = ready(()) => {}
+        }
 
         let started = Instant::now();
-        let e = do_pull_common(
-            uri,
-            Duration::from_secs(10),
-            Duration::from_secs(10),
-            None,
-            &cancel_rx,
-            &hdl,
-        )
-        .unwrap_err();
+        cancel_tx.send_replace(true);
+        let e = pull.await.unwrap_err();
         assert!(matches!(e, ExchangeError::PullCancelled), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
-    #[test]
-    fn stalled_pull_body_times_out() {
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let uri = stalled_body_server(&rt);
-
-        let hdl = Arc::new(rt.handle().clone());
+    #[tokio::test(start_paused = true)]
+    async fn stalled_pull_body_times_out() {
+        let resp = pull_from(stalled_body).await;
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let e = do_pull_common(
-            uri,
-            Duration::from_secs(10),
+        let e = fetch_pull_body(
+            resp,
+            CLIENT_TIMEOUT,
             Duration::from_millis(200),
             None,
-            &cancel_rx,
-            &hdl,
+            cancel_rx,
         )
+        .await
         .unwrap_err();
         assert!(matches!(e, ExchangeError::PullBodyStalled(_)), "{e}");
     }
 
-    fn body_server(rt: &Runtime, len: usize, content_length: bool) -> String {
-        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-        let uri = format!("http://{}/", listener.local_addr().unwrap());
-        rt.spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = sock.read(&mut buf).await.unwrap();
-            let body = vec![b'{'; len];
-            if content_length {
-                let hdr =
-                    format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
-                sock.write_all(hdr.as_bytes()).await.unwrap();
-                let _ = sock.write_all(&body).await;
-            } else {
-                sock.write_all(
-                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
-                )
-                .await
-                .unwrap();
-                for chunk in body.chunks(512) {
-                    let size = format!("{:x}\r\n", chunk.len());
-                    if sock.write_all(size.as_bytes()).await.is_err()
-                        || sock.write_all(chunk).await.is_err()
-                        || sock.write_all(b"\r\n").await.is_err()
-                    {
-                        return;
-                    }
+    async fn oversized_body(
+        mut sock: DuplexStream,
+        len: usize,
+        content_length: bool,
+    ) {
+        read_request(&mut sock).await;
+        let body = vec![b'{'; len];
+        if content_length {
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sleep(STALL_DURATION).await;
+        } else {
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for chunk in body.chunks(512) {
+                let size = format!("{:x}\r\n", chunk.len());
+                if sock.write_all(size.as_bytes()).await.is_err()
+                    || sock.write_all(chunk).await.is_err()
+                    || sock.write_all(b"\r\n").await.is_err()
+                {
+                    return;
                 }
-                let _ = sock.write_all(b"0\r\n\r\n").await;
             }
-        });
-        uri
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        }
     }
 
-    #[test]
-    fn oversized_pull_body_fails() {
+    #[tokio::test(start_paused = true)]
+    async fn capped_pull_body_within_limit_succeeds() {
+        const LIMIT: usize = 1024;
+        const LEN: usize = LIMIT / 2;
+
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {LEN}\r\n\r\n");
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&[b'{'; LEN]).await.unwrap();
+        })
+        .await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let body = fetch_pull_body(
+            resp,
+            CLIENT_TIMEOUT,
+            CLIENT_TIMEOUT,
+            Some(LIMIT),
+            cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.len(), LEN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_pull_body_fails() {
         const LIMIT: usize = 1024;
 
         for content_length in [true, false] {
-            let rt = Runtime::new().unwrap();
-            let _guard = rt.enter();
-            let uri = body_server(&rt, 4 * LIMIT, content_length);
-
-            let hdl = Arc::new(rt.handle().clone());
+            let resp = pull_from(|sock| {
+                oversized_body(sock, 4 * LIMIT, content_length)
+            })
+            .await;
             let (_cancel_tx, cancel_rx) = watch::channel(false);
-            let e = do_pull_common(
-                uri,
-                Duration::from_secs(10),
-                Duration::from_secs(10),
+            let e = fetch_pull_body(
+                resp,
+                CLIENT_TIMEOUT,
+                CLIENT_TIMEOUT,
                 Some(LIMIT),
-                &cancel_rx,
-                &hdl,
+                cancel_rx,
             )
+            .await
             .unwrap_err();
             assert!(
-                matches!(e, ExchangeError::PullBodyTooLarge(LIMIT)),
+                matches!(
+                    e,
+                    ExchangeError::PullBodyTooLarge { limit: LIMIT, .. }
+                ),
                 "content_length={content_length}: {e}"
             );
         }

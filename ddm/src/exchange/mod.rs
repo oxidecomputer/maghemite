@@ -60,6 +60,6 @@ pub enum ExchangeError {
     #[error("pull response body stalled for {0:?}")]
     PullBodyStalled(std::time::Duration),
 
-    #[error("pull response body exceeds {0} bytes")]
-    PullBodyTooLarge(usize),
+    #[error("pull response body of at least {len} bytes exceeds {limit} bytes")]
+    PullBodyTooLarge { len: usize, limit: usize },
 }

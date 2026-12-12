@@ -674,8 +674,12 @@ impl State for Exchange {
                     // inline, and `expire_peer` can only run after the pull
                     // returns.
                     //
-                    // If the idle timeout keeps resetting as body frames arrive,
-                    // the pull can delay expiry indefinitely.
+                    // If the idle timeout keeps resetting as body frames
+                    // arrive, the pull can delay expiry indefinitely.
+                    //
+                    // TODO: A `body_max_bytes` cap would only bound memory. We
+                    // should give Sync an overall deadline or move it off the
+                    // state machine thread.
                     let rt = self.ctx.rt.clone();
                     if let Err(e) = crate::exchange::pull(
                         &self.ctx, &self.peer, rt, &pull_stop,
