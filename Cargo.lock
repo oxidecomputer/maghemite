@@ -1561,8 +1561,8 @@ dependencies = [
  "dpd-client",
  "libc",
  "libnet",
- "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
- "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "opte-ioctl 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
+ "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "oxnet",
  "pretty_assertions",
  "reqwest 0.13.5",
@@ -3335,7 +3335,7 @@ dependencies = [
 [[package]]
 name = "illumos-sys-hdrs"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -3841,7 +3841,7 @@ dependencies = [
 [[package]]
 name = "kstat-macro"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -5061,14 +5061,14 @@ dependencies = [
 [[package]]
 name = "opte"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
  "bitflags 2.13.1",
  "dyn-clone",
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "ingot 0.2.2",
- "kstat-macro 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
- "opte-api 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "kstat-macro 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
+ "opte-api 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "postcard",
  "ref-cast",
  "serde",
@@ -5093,9 +5093,9 @@ dependencies = [
 [[package]]
 name = "opte-api"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "ingot 0.2.2",
  "ipnetwork",
  "postcard",
@@ -5120,12 +5120,12 @@ dependencies = [
 [[package]]
 name = "opte-ioctl"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
  "libc",
  "libnet",
- "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
- "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
+ "oxide-vpc 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "postcard",
  "serde",
  "thiserror 2.0.21",
@@ -5166,12 +5166,12 @@ dependencies = [
 [[package]]
 name = "oxide-vpc"
 version = "0.1.0"
-source = "git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5#b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+source = "git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034#9af527f4c2a8911ebef419fbfa3dcbfe37906034"
 dependencies = [
  "c8str",
  "cfg-if",
- "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
- "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
+ "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
+ "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=9af527f4c2a8911ebef419fbfa3dcbfe37906034)",
  "rand 0.10.4",
  "serde",
  "tabwriter",
