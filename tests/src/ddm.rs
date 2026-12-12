@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use client_common::{eprintln_nopipe, println_nopipe};
 use ddm_admin_client::Client;
 use ddm_api_types_versions::latest::db::{Peer, PeerInfo, PeerStatus};
@@ -14,8 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::net::Ipv6Addr;
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
+use std::process::Command;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zone::Zlogin;
 use ztest::*;
 
@@ -738,6 +740,320 @@ async fn run_trio_tests(
 
     println_nopipe!("tunnel endpoint withdraw passed");
 
+    run_stalled_pull_test(zs1, zs2, zt1, &log).await
+}
+
+const PULL_TEST_ENDPOINT_COUNT: u32 = 4_000;
+const PULL_TEST_IPV6_MTU: u32 = 1400;
+const PULL_TEST_SEND_BUF: u32 = 16 * 1024;
+// Same port as ddm's `EXCHANGE_TCP_PORT`
+const EXCHANGE_PORT: u16 = 0xdddd;
+const T1_LINK_TO_S1: &str = "tfportrear0_0";
+
+fn pull_test_endpoints() -> Vec<TunnelOrigin> {
+    (0..PULL_TEST_ENDPOINT_COUNT)
+        .map(|i| TunnelOrigin {
+            overlay_prefix: format!(
+                "10.{}.{}.{}/32",
+                (i >> 16) & 0xff,
+                (i >> 8) & 0xff,
+                i & 0xff,
+            )
+            .parse()
+            .unwrap(),
+            boundary_addr: "fd00:1701::1".parse().unwrap(),
+            vni: 47,
+            metric: 0,
+        })
+        .collect()
+}
+
+fn run_gz(cmd: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .with_context(|| format!("running {cmd} {args:?}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "{cmd} {args:?}: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim(),
+        ));
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn ddmd_pid(zone: &str) -> Result<u32> {
+    Ok(run_gz("/usr/bin/pgrep", &["-z", zone, "-x", "ddmd"])?
+        .trim()
+        .parse()?)
+}
+
+#[derive(Clone, Debug)]
+struct ExchangeConn {
+    remote: String,
+    send_q: u64,
+    state: String,
+}
+
+fn exchange_conns(zone: &Zone, link: &str) -> Result<Vec<ExchangeConn>> {
+    let local = format!(".{EXCHANGE_PORT}");
+    Ok(zone
+        .zexec("netstat -an -f inet6 -P tcp")?
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [local_addr, remote, _, send_q, _, _, state, iface, ..] =
+                fields.as_slice()
+            else {
+                return None;
+            };
+            if !local_addr.ends_with(&local) || *iface != link {
+                return None;
+            }
+            Some(ExchangeConn {
+                remote: remote.to_string(),
+                send_q: send_q.parse().ok()?,
+                state: state.to_string(),
+            })
+        })
+        .collect())
+}
+
+fn wait_for_exchange_conn(
+    zone: &Zone,
+    link: &str,
+    deadline: Duration,
+    pick: impl Fn(&ExchangeConn) -> bool,
+) -> Result<ExchangeConn> {
+    let started = Instant::now();
+    while started.elapsed() < deadline {
+        if let Some(conn) = exchange_conns(zone, link)?.into_iter().find(&pick)
+        {
+            return Ok(conn);
+        }
+        sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!(
+        "no matching exchange connection on {link} within {deadline:?}"
+    ))
+}
+
+struct StoppedProcess {
+    pid: u32,
+}
+
+impl StoppedProcess {
+    fn new(pid: u32) -> Result<Self> {
+        run_gz("/usr/bin/pstop", &[&pid.to_string()])?;
+        Ok(Self { pid })
+    }
+}
+
+impl Drop for StoppedProcess {
+    fn drop(&mut self) {
+        if let Err(e) = run_gz("/usr/bin/prun", &[&self.pid.to_string()]) {
+            eprintln_nopipe!("failed to resume {}: {e:#}", self.pid);
+        }
+    }
+}
+
+struct ZoneSetting<'a> {
+    zone: &'a Zone,
+    reset: String,
+}
+
+impl<'a> ZoneSetting<'a> {
+    fn new(zone: &'a Zone, set: &str, reset: &str) -> Result<Self> {
+        zone.zexec(set)?;
+        Ok(Self {
+            zone,
+            reset: reset.to_string(),
+        })
+    }
+}
+
+impl Drop for ZoneSetting<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.zone.zexec(&self.reset) {
+            eprintln_nopipe!("failed to reset zone setting: {e}");
+        }
+    }
+}
+
+async fn run_stalled_pull_test(
+    zs1: &RouterZone<'_>,
+    zs2: &RouterZone<'_>,
+    zt1: &RouterZone<'_>,
+    log: &Logger,
+) -> Result<()> {
+    // Executes after setup, once t1 originates the endpoints and s1 and s2 are
+    // back in action.
+    //
+    // ```text
+    //             *==========*                *==========*
+    //             |    s1    |                |    t1    |
+    //             *==========*                *==========*
+    //                  |                           |
+    //                  |       pull request        |
+    //                  |-------------------------->|
+    //                  |    full pull response     |
+    //                  |<--------------------------|
+    //                  |                           |
+    //       admin +----|                           |
+    //      expire |    |                           |
+    //          t1 |    |                           |
+    //             +--->|                           |
+    //                  |       pull request        |
+    //                  |-------------------------->|
+    //                  |    start of response      |
+    //                  |<--------------------------|  wait for Send-Q > 0
+    //                  |                           |----+
+    //                  |                           |    | pstop ddmd
+    //   discovery +----|                           |    |
+    //      expire |    |  endpoints < n until      |    |
+    //          t1 |    |  s1 leaves Exchange       |    |
+    //             +--->|                           |    |
+    //                  |                           |<---+ prun ddmd
+    //                  |       pull request        |
+    //                  |-------------------------->|
+    //                  |    full pull response     |
+    //                  |<--------------------------|
+    // ```
+    let endpoints = pull_test_endpoints();
+    let n = endpoints.len();
+
+    // Stop s1 and s2 before advertising t1's tunnel endpoints. Each server
+    // gets the full set from its initial pull. A push this size exceeds the
+    // exchange server's request body limit (i.e., dropshot's 1 KiB default).
+    //
+    // https://github.com/oxidecomputer/maghemite/blob/60781072cc3b7ef48354dd11f11a32f7ab9db6a1/ddm/src/exchange/runtime.rs#L298-L301
+    // https://docs.rs/dropshot/0.18.0/src/dropshot/config.rs.html#133
+    zs1.stop_router()?;
+    zs2.stop_router()?;
+
+    // Lower s1's MTU to leave room for SoftNPU's 24-byte sidecar header
+    // in its 1520-byte buffer.
+    //
+    // TODO: Remove this if SoftNPU's buffer size changes.
+    //
+    // https://github.com/oxidecomputer/softnpu/blob/77ba891f8b8c2288ac8d01d3c372892ad1111592/client/src/bin/softnpu.rs#L154-L189
+    let _mtu = ZoneSetting::new(
+        zs1,
+        &format!("ipadm set-ifprop -t -p mtu={PULL_TEST_IPV6_MTU} -m ipv6 sl0"),
+        "ipadm reset-ifprop -t -p mtu -m ipv6 sl0",
+    )?;
+
+    // Lower t1's send high-water mark to 16 KiB. TCP applies backpressure
+    // sooner and we have a better chance of stopping ddmd with bytes left
+    // to write.
+    //
+    // https://github.com/illumos/illumos-gate/blob/ece1de9d0b4a0b6c835fe439ba90c709238e9b58/usr/src/uts/common/inet/tcp/tcp_socket.c#L528-L537
+    let _send_buf = ZoneSetting::new(
+        zt1,
+        &format!("ipadm set-prop -t -p send_buf={PULL_TEST_SEND_BUF} tcp"),
+        "ipadm reset-prop -t -p send_buf tcp",
+    )?;
+    let old_t1_pid = ddmd_pid(&zt1.name)?;
+    let old_t1_proc = PathBuf::from(format!("/proc/{old_t1_pid}"));
+    zt1.stop_router()?;
+    wait_for_eq!(old_t1_proc.try_exists()?, false);
+    zt1.start_router(false)?;
+
+    let t1 = Client::new("http://10.0.0.3:8000", log.clone())?;
+    wait_for_eq!(tunnel_originated_endpoint_count(&t1).await.unwrap_or(99), 0);
+
+    t1.advertise_tunnel_endpoints(&endpoints).await?;
+    wait_for_eq!(tunnel_originated_endpoint_count(&t1).await?, n);
+    zs1.start_router(false)?;
+    zs2.start_router(false)?;
+
+    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
+    wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1);
+    let pull_started = Instant::now();
+    wait_for_eq!(tunnel_endpoint_count(&s1).await.unwrap_or(0), n, 1, 180);
+
+    println_nopipe!(
+        "large pull of {n} tunnel endpoints passed in {:?}",
+        pull_started.elapsed()
+    );
+
+    let t1_pid = ddmd_pid(&zt1.name)?;
+    let t1_addr = s1
+        .get_peers()
+        .await?
+        .values()
+        .find_map(exchange_peer)
+        .context("expected s1 to be exchanging with t1")?
+        .addr;
+
+    s1.expire_peer(&t1_addr).await?;
+    // A positive Send-Q shows unacknowledged bytes on this connection.
+    //
+    // https://github.com/illumos/illumos-gate/blob/ece1de9d0b4a0b6c835fe439ba90c709238e9b58/usr/src/cmd/cmd-inet/usr.bin/netstat/netstat.c#L5737-L5738
+    let pull = wait_for_exchange_conn(
+        zt1,
+        T1_LINK_TO_S1,
+        Duration::from_secs(10),
+        |c| c.state == "ESTABLISHED" && c.send_q > 0,
+    )?;
+    let stopped = StoppedProcess::new(t1_pid)?;
+    println_nopipe!(
+        "t1 ddmd stopped with {} bytes queued to {}",
+        pull.send_q,
+        pull.remote,
+    );
+
+    // The main validation of pull logic: s1 has to leave Exchange while t1
+    // is stopped mid-body.
+    //
+    // At this point, either the body idle timeout or expiry's cancel ends the
+    // stalled pull giving way for expiry to finish. Without both, the pull doesn't
+    // return, `expire_peer`'s join blocks on it, and s1 remains in Exchange mode
+    // until the deadline below fails the test.
+    //
+    // Either path can finish the pull here; `cancel_interrupts_pull` in ddm
+    // checks for `PullCancelled`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Pull imports are all or nothing: if the count reaches `n` here, t1's
+        // ddmd wrote the rest of the response into its send buffer before
+        // `pstop`, with the stall never occurring.
+        assert_ne!(
+            tunnel_endpoint_count(&s1).await?,
+            n,
+            "t1 flushed the rest of the pull body before pstop",
+        );
+        if peer_count(&s1).await? == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "s1 did not expire t1 while its pull was stalled",
+        );
+        sleep(Duration::from_millis(100));
+    }
+
+    println_nopipe!("s1 expired t1 while its pull was stalled mid-body");
+
+    drop(stopped);
+
+    wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1, 1, 30);
+    wait_for_eq!(tunnel_endpoint_count(&s1).await.unwrap_or(0), n, 1, 180);
+
+    println_nopipe!("stalled pull recovery passed");
+
+    // Withdraw with the stopped servers (for the same reason as at setup).
+    zs1.stop_router()?;
+    zs2.stop_router()?;
+    wait_for_eq!(peer_count(&t1).await?, 0);
+    t1.withdraw_tunnel_endpoints(&endpoints).await?;
+    wait_for_eq!(tunnel_originated_endpoint_count(&t1).await?, 0);
+    zs1.start_router(false)?;
+    zs2.start_router(false)?;
+    wait_for_eq!(peer_count(&s1).await.unwrap_or(99), 1);
+    wait_for_eq!(tunnel_endpoint_count(&s1).await.unwrap_or(99), 0);
+
     Ok(())
 }
 
@@ -1410,9 +1726,9 @@ async fn run_sextet_tests(
                 t1: t1_origin.iter().cloned().collect(),
                 t2: t2_origin.iter().cloned().collect(),
             };
-            // If there is any peering between transit routers, each server router
-            // should see prefixes originated from the router adjacent to their
-            // transit router.
+            // If there is any peering between transit routers, each server
+            // router should see prefixes originated from the router adjacent to
+            // their transit router.
             if counts.t1 > 2 || counts.t2 > 2 {
                 // Origins from servers connected to t2 propagating to servers
                 // connected to t1.
