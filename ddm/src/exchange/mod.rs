@@ -22,14 +22,27 @@
 
 use thiserror::Error;
 
+#[cfg(any(test, all(feature = "backend", target_os = "illumos")))]
+mod mcast;
+
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 mod runtime;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
+pub(crate) use mcast::refresh_multicast_update;
+
+#[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    announce_tunnel, announce_underlay, do_pull, handler, pull,
+    PullOutcome, PullSections, announce_multicast, announce_tunnel,
+    announce_underlay, do_pull, handler, pull, withdraw_multicast,
     withdraw_tunnel, withdraw_underlay,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateMode {
+    ImportOnly,
+    Redistribute,
+}
 
 #[derive(Error, Debug)]
 pub enum ExchangeError {
@@ -50,4 +63,7 @@ pub enum ExchangeError {
 
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
+
+    #[error("multicast update is {size} bytes, limit is {limit}")]
+    MulticastUpdateTooLarge { size: usize, limit: usize },
 }

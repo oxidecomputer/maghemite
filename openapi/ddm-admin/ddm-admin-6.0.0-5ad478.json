@@ -6,7 +6,7 @@
       "url": "https://oxide.computer",
       "email": "api@oxide.computer"
     },
-    "version": "5.0.0"
+    "version": "6.0.0"
   },
   "paths": {
     "/disable-stats": {
@@ -98,6 +98,94 @@
         }
       }
     },
+    "/multicast-group": {
+      "put": {
+        "operationId": "advertise_multicast_groups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Set_of_MulticastDestination",
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MulticastDestination"
+                },
+                "uniqueItems": true
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "resource updated"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "withdraw_multicast_groups",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "title": "Set_of_MulticastDestination",
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MulticastDestination"
+                },
+                "uniqueItems": true
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "resource updated"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/multicast-groups": {
+      "get": {
+        "operationId": "get_multicast_groups",
+        "responses": {
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Set_of_MulticastRoute",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MulticastRoute"
+                  },
+                  "uniqueItems": true
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/originated": {
       "get": {
         "operationId": "get_originated",
@@ -111,6 +199,34 @@
                   "type": "array",
                   "items": {
                     "$ref": "#/components/schemas/Ipv6Net"
+                  },
+                  "uniqueItems": true
+                }
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/originated-multicast-groups": {
+      "get": {
+        "operationId": "get_originated_multicast_groups",
+        "responses": {
+          "200": {
+            "description": "successful operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Set_of_MulticastDestination",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/MulticastDestination"
                   },
                   "uniqueItems": true
                 }
@@ -488,6 +604,16 @@
           "request_id"
         ]
       },
+      "ExternalMulticastIpv4": {
+        "description": "A validated IPv4 address for an external multicast group.",
+        "type": "string",
+        "format": "ipv4"
+      },
+      "ExternalMulticastIpv6": {
+        "description": "A validated IPv6 address for an external multicast group.",
+        "type": "string",
+        "format": "ipv6"
+      },
       "ExternalPeers": {
         "type": "object",
         "properties": {
@@ -551,6 +677,142 @@
         },
         "type": "string",
         "pattern": "^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))\\/([0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])$"
+      },
+      "MulticastDestination": {
+        "description": "The route key and underlay group that DDM peers exchange for a multicast subscription.",
+        "type": "object",
+        "properties": {
+          "key": {
+            "description": "The multicast route key: `(S,G)` (with a source) or `(*,G)` without one.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MulticastRouteKey"
+              }
+            ]
+          },
+          "underlay_group": {
+            "description": "The underlay multicast group address that the overlay group maps to (1:1).",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnderlayMulticastIpv6"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "underlay_group"
+        ]
+      },
+      "MulticastRoute": {
+        "type": "object",
+        "properties": {
+          "destination": {
+            "$ref": "#/components/schemas/MulticastDestination"
+          },
+          "ifname": {
+            "type": "string"
+          },
+          "nexthop": {
+            "type": "string",
+            "format": "ipv6"
+          },
+          "path": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "destination",
+          "ifname",
+          "nexthop"
+        ]
+      },
+      "MulticastRouteKey": {
+        "description": "Multicast route key: (Source, Group) when a source is set, or (*, Group) without one (i.e., any-source multicast).\n\nThe source and group must share an IP address family.",
+        "oneOf": [
+          {
+            "description": "An IPv4 route key.",
+            "type": "object",
+            "properties": {
+              "v4": {
+                "$ref": "#/components/schemas/MulticastRouteKeyV4"
+              }
+            },
+            "required": [
+              "v4"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "description": "An IPv6 route key.",
+            "type": "object",
+            "properties": {
+              "v6": {
+                "$ref": "#/components/schemas/MulticastRouteKeyV6"
+              }
+            },
+            "required": [
+              "v6"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "MulticastRouteKeyV4": {
+        "description": "IPv4 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Multicast group address.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalMulticastIpv4"
+              }
+            ]
+          },
+          "source": {
+            "nullable": true,
+            "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnicastAddrV4"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group"
+        ]
+      },
+      "MulticastRouteKeyV6": {
+        "description": "IPv6 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+        "type": "object",
+        "properties": {
+          "group": {
+            "description": "Multicast group address.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExternalMulticastIpv6"
+              }
+            ]
+          },
+          "source": {
+            "nullable": true,
+            "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/UnicastAddrV6"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group"
+        ]
       },
       "PathVector": {
         "type": "object",
@@ -742,6 +1004,21 @@
           "nexthop",
           "origin"
         ]
+      },
+      "UnderlayMulticastIpv6": {
+        "description": "A validated underlay multicast IPv6 address.\n\nUnderlay multicast addresses must be within the subnet allocated by Omicron for rack-internal multicast traffic (ff04::/64). This is a subset of the admin-local scope (ff04::/16) defined in RFC 4291.",
+        "type": "string",
+        "format": "ipv6"
+      },
+      "UnicastAddrV4": {
+        "description": "A validated IPv4 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv4 excludes loopback, broadcast (RFC 919 §7), the unspecified address, link-local (RFC 3927), `0.0.0.0/8` (RFC 1122 §3.2.1.3), and `240.0.0.0/4` (RFC 6890). Private ranges (RFC 1918) are allowed because overlay guests can use them.",
+        "type": "string",
+        "format": "ipv4"
+      },
+      "UnicastAddrV6": {
+        "description": "A validated IPv6 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv6 excludes loopback, the unspecified address, link-local (RFC 4291 §2.5.6), and the IPv4-mapped (RFC 4291 §2.5.5.2) and IPv4-compatible (RFC 4291 §2.5.5.1) forms. ULA (`fc00::/7`, RFC 4193) is allowed because overlay guests can use it.",
+        "type": "string",
+        "format": "ipv6"
       }
     },
     "responses": {

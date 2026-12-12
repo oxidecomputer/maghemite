@@ -59,7 +59,7 @@ struct DiscoveryPacket {
 impl DiscoveryPacket {
     fn new_solicitation(hostname: String, kind: RouterKind) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: Version::V3 as u8,
             flags: SOLICIT,
             hostname,
             kind,
@@ -68,7 +68,7 @@ impl DiscoveryPacket {
 
     fn new_advertisement(hostname: String, kind: RouterKind) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: Version::V3 as u8,
             flags: ADVERTISE,
             hostname,
             kind,
@@ -348,6 +348,20 @@ fn handle_msg(
     }
 
     if msg.is_advertisement() {
+        // TODO: version negotiation
+        //
+        // Things worked because ddm v1 did no version checking at all. So ddm
+        // v2 speakers could send out discovery packets with the version set to
+        // 2, and ddm v1 speakers could send out discovery packets with the
+        // version set to 1, and as long as a v2 router spoke version 1 after
+        // discovering a v1 peer, things would work.
+        //
+        // Routers with #283 also accept version 3, which lets us advertise
+        // version 3 for multicast. However, they drop advertisements with a
+        // version > 3. Before we advertise a higher version, discovery
+        // needs to accept advertisements with versions above our own and use
+        // the lower of the two advertised versions for exchange. The discovery
+        // packet format also needs a way to evolve.
         let Ok(version) = Version::try_from(msg.version).inspect_err(|e| {
             err!(ctx.log, ctx.config.if_name, "unsupported DDM version: {e}");
         }) else {
@@ -516,4 +530,36 @@ fn advertise(
     let n = ctx.uc_socket.send_to(data.as_slice(), &sa)?;
     stats.advertisements_sent.fetch_add(1, Ordering::Relaxed);
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_version_bytes_are_rejected() {
+        for byte in [0u8, 1, 4, 5, 255] {
+            assert!(Version::try_from(byte).is_err(), "version byte {byte}");
+        }
+        for (byte, version) in [(2u8, Version::V2), (3, Version::V3)] {
+            assert_eq!(Version::try_from(byte).unwrap(), version);
+        }
+    }
+
+    #[test]
+    fn discovery_packets_advertise_v3() {
+        let solicitation = DiscoveryPacket::new_solicitation(
+            "router".into(),
+            RouterKind::Server,
+        );
+        assert_eq!(solicitation.version, Version::V3 as u8);
+        assert_eq!(solicitation.flags, SOLICIT);
+
+        let advertisement = DiscoveryPacket::new_advertisement(
+            "router".into(),
+            RouterKind::Transit,
+        );
+        assert_eq!(advertisement.version, Version::V3 as u8);
+        assert_eq!(advertisement.flags, ADVERTISE);
+    }
 }

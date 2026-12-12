@@ -10,16 +10,16 @@
 use crate::db::Db;
 use crate::discovery::{self, Version};
 use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
-use ddm_api_types::net::TunnelOrigin;
+use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
 use iddqd::{IdOrdItem, id_upcast};
 use oxnet::Ipv6Net;
 use slog::Logger;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 use std::net::Ipv6Addr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -58,19 +58,23 @@ pub enum AdminEvent {
 pub enum PrefixSet {
     Underlay(HashSet<Ipv6Net>),
     Tunnel(HashSet<TunnelOrigin>),
+    Multicast(HashSet<MulticastDestination>),
 }
 
 #[derive(Debug, Clone)]
 pub enum PeerEvent {
     /// Upon reception of this event, a state machine is to push the update to
     /// its peer.
-    Push(ddm_protocol::v3::Update),
+    Push(Arc<ddm_protocol::v3::Update>),
 
     /// Upon reception of this event, a state machine is to redistribute the
     /// update to it's sibling routers through it's event channels. The state
     /// machine is responsible for maintaining the path vector and performing
     /// loop breaking.
-    Redistribute(ddm_protocol::v3::Update),
+    Redistribute {
+        update: Arc<ddm_protocol::v3::Update>,
+        session: Arc<ExchangeSession>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +242,39 @@ pub struct InterfaceState {
     pub last_fsm_state_change: Instant,
 }
 
+#[derive(Debug, Default)]
+pub struct ExchangeSession {
+    canceled: AtomicBool,
+    updates: RwLock<()>,
+    mcast_generation: AtomicU64,
+}
+
+impl ExchangeSession {
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub fn update_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.updates.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn drain_updates(&self) {
+        drop(self.updates.write().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn mcast_generation(&self) -> u64 {
+        self.mcast_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_mcast_generation(&self) {
+        self.mcast_generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl InterfaceState {
     pub fn external() -> Self {
         Self {
@@ -293,26 +330,36 @@ impl Default for InterfaceState {
 /// (`send` silently drops updates when there are no receivers), and readers
 /// get a clone rather than a guard that would block the next update.
 #[derive(Clone)]
-pub struct Interface(watch::Sender<InterfaceState>);
+pub struct Interface {
+    state: watch::Sender<InterfaceState>,
+    session: Arc<Mutex<Option<Arc<ExchangeSession>>>>,
+}
 
 impl Interface {
     pub fn new(state: InterfaceState) -> Self {
-        Self(watch::Sender::new(state))
+        Self {
+            state: watch::Sender::new(state),
+            session: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn transition(&self, state: FsmState) {
-        self.0.send_modify(|i| i.transition(state));
+        self.state.send_modify(|i| i.transition(state));
     }
 
     pub fn set_if_info(&self, index: u32, name: String) {
-        self.0.send_modify(|i| {
+        self.state.send_modify(|i| {
             i.if_index = index;
             i.if_name = name;
         });
     }
 
     pub fn snapshot(&self) -> InterfaceState {
-        self.0.borrow().clone()
+        self.state.borrow().clone()
+    }
+
+    pub fn session(&self) -> MutexGuard<'_, Option<Arc<ExchangeSession>>> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -391,4 +438,36 @@ pub(crate) fn send(
     event_channels: &mut BTreeMap<String, Sender<Event>>,
 ) {
     event_channels.retain(|_, tx| tx.send(e.clone()).is_ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{ExchangeSession, Interface, InterfaceState};
+
+    #[test]
+    fn poisoned_session_lock_allows_cleanup() {
+        let iface = Interface::new(InterfaceState::default());
+        *iface.session() = Some(Arc::new(ExchangeSession::default()));
+        let res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = iface.session();
+                panic!("panic while holding the session lock");
+            }));
+        assert!(res.is_err());
+        assert!(iface.session.is_poisoned());
+
+        assert!(iface.session().take().is_some());
+    }
+
+    #[test]
+    fn mcast_generation_is_per_session() {
+        let a = ExchangeSession::default();
+        let b = ExchangeSession::default();
+        let before = a.mcast_generation();
+        a.bump_mcast_generation();
+        assert_ne!(a.mcast_generation(), before);
+        assert_eq!(b.mcast_generation(), before);
+    }
 }

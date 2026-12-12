@@ -12,6 +12,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv6Addr;
 use tokio::sync::watch;
 
+mod mcast;
+
+pub use mcast::{
+    ImportedMulticast, MulticastData, MulticastImportSource,
+    MulticastPathSnapshot, MulticastRibChange,
+};
+
 /// A wrapper around a [`watch::Sender`] that only exposes methods relevant
 /// to [`Db`].
 ///
@@ -46,6 +53,7 @@ impl DbDataSender {
 #[derive(Clone)]
 pub struct Db {
     data: DbDataSender,
+    mcast: watch::Sender<MulticastData>,
 }
 
 // All state is held in memory only. Sled-agent's DDM reconciler re-advertises
@@ -68,6 +76,7 @@ impl Db {
     pub fn new() -> Self {
         Self {
             data: DbDataSender::new(watch::Sender::new(DbData::default())),
+            mcast: watch::Sender::new(MulticastData::default()),
         }
     }
 
