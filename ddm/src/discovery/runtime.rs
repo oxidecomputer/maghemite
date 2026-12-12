@@ -59,16 +59,20 @@ struct DiscoveryPacket {
 impl DiscoveryPacket {
     fn new_solicitation(hostname: String, kind: RouterKind) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: Version::CURRENT.into(),
             flags: SOLICIT,
             hostname,
             kind,
         }
     }
 
-    fn new_advertisement(hostname: String, kind: RouterKind) -> Self {
+    fn new_advertisement(
+        hostname: String,
+        kind: RouterKind,
+        version: Version,
+    ) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: version.into(),
             flags: ADVERTISE,
             hostname,
             kind,
@@ -343,16 +347,26 @@ fn handle_msg(
     stop: &AtomicBool,
     stats: &Arc<SessionStats>,
 ) {
+    let version = match Version::try_from(msg.version) {
+        Ok(v) => v,
+        Err(_) if msg.version > Version::CURRENT.into() => Version::CURRENT,
+        Err(e) => {
+            err!(ctx.log, ctx.config.if_name, "dead protocol version: {e}");
+            return;
+        }
+    };
+
     if msg.is_solicitation() {
-        handle_solicitation(ctx, source_ip, msg.hostname.clone(), stats);
+        handle_solicitation(
+            ctx,
+            source_ip,
+            msg.hostname.clone(),
+            stats,
+            version,
+        );
     }
 
     if msg.is_advertisement() {
-        let Ok(version) = Version::try_from(msg.version).inspect_err(|e| {
-            err!(ctx.log, ctx.config.if_name, "unsupported DDM version: {e}");
-        }) else {
-            return;
-        };
         let sender = PeerIdentity {
             addr: *source_ip,
             hostname: msg.hostname,
@@ -368,11 +382,12 @@ fn handle_solicitation(
     sender: &Ipv6Addr,
     hostname: String,
     stats: &Arc<SessionStats>,
+    version: Version,
 ) {
     trc!(&ctx.log, ctx.config.if_name, "solicit from {}", hostname);
     stats.solicitations_received.fetch_add(1, Ordering::Relaxed);
 
-    if let Err(e) = advertise(ctx, Some(*sender), stats) {
+    if let Err(e) = advertise(ctx, Some(*sender), stats, version) {
         err!(ctx.log, ctx.config.if_name, "icmp advertise: {}", e);
     }
 }
@@ -500,10 +515,12 @@ fn advertise(
     ctx: &DiscoveryHandlerContext,
     dst: Option<Ipv6Addr>,
     stats: &Arc<SessionStats>,
+    version: Version,
 ) -> Result<usize, DiscoveryError> {
     let msg = DiscoveryPacket::new_advertisement(
         ctx.hostname.clone(),
         ctx.config.kind,
+        version,
     );
     let data = ispf::to_bytes_be(&msg)?;
     let addr = match dst {

@@ -88,13 +88,16 @@
 //! +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 //! ```
 //!
-//! The first byte indicates the version. The only valid version at present is
-//! version 1. The second byte is a flags bitfield. The first position `S`
-//! indicates a solicitation. The second position `A` indicates and
-//! advertisement. All other positions are reserved for future use. The third
-//! byte indicates the kind of router. Current values are 0 for a server router
-//! and 1 for a transit routers. The fourth byte is a hostname length followed
-//! directly by a hostname of up to 255 bytes in length.
+//! The first byte indicates the version. The second byte is a flags bitfield.
+//! The first position `S` indicates a solicitation. The second position `A`
+//! indicates an advertisement. All other positions are reserved for future
+//! use. The third byte indicates the kind of router. Current values are 0 for a
+//! server router and 1 for a transit routers. The fourth byte is a hostname
+//! length followed directly by a hostname of up to 255 bytes in length.
+//!
+//! Version convergence follows a simple model. A peer at version N+1 that
+//! receives a solicitation at N will advertise its version as N. That way every
+//! router communicates with its peer using a protocol the peer understands.
 
 use thiserror::Error;
 
@@ -104,11 +107,23 @@ mod runtime;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::handler;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, num_enum::TryFromPrimitive)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    num_enum::TryFromPrimitive,
+    num_enum::IntoPrimitive,
+)]
 #[repr(u8)]
 pub enum Version {
     V2 = 2,
     V3 = 3,
+}
+
+impl Version {
+    pub const CURRENT: Self = Self::V3;
 }
 
 #[derive(Error, Debug)]
