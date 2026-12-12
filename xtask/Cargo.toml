@@ -8,3 +8,7 @@ client-common.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+toml.workspace = true
+toml_edit.workspace = true

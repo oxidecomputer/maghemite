@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use client_common::eprintln_nopipe;
 
 mod external;
+mod prev_release;
 
 #[derive(Debug, Parser)]
 struct Xtasks {
@@ -20,7 +21,10 @@ struct Xtasks {
 #[clap(name = "xtask")]
 enum XtaskCommands {
     /// Manage OpenAPI documents
-    Openapi(external::External),
+    Openapi(Box<external::External>),
+    /// Point the ddm-*-prev test dependencies at the maghemite commit that
+    /// the last shipped Oxide release used (run by Renovate)
+    RenovatePrevRelease,
 }
 
 #[expect(
@@ -32,8 +36,9 @@ enum XtaskCommands {
 async fn main() {
     let task = Xtasks::parse();
     if let Err(e) = match task.subcommand {
-        XtaskCommands::Openapi(external) => external
+        XtaskCommands::Openapi(external) => (*external)
             .exec_bin("maghemite-dropshot-apis", "maghemite-dropshot-apis"),
+        XtaskCommands::RenovatePrevRelease => prev_release::run().await,
     } {
         eprintln_nopipe!("failed: {e}");
         std::process::exit(-1);

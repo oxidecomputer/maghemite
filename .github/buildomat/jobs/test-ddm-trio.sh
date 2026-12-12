@@ -16,3 +16,6 @@ source .github/buildomat/test-ddm-common.sh
 
 banner "trio"
 pfexec cargo test --release -p mg-tests test_trio_v3 -- --nocapture
+
+banner "trio-last-release"
+pfexec cargo test --release -p mg-tests test_trio_last_release -- --nocapture

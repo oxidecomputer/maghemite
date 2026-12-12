@@ -150,6 +150,7 @@ struct RouterZone<'a> {
     transit: bool,
     testname: String,
     port_map: BTreeMap<String, String>,
+    prev_release: bool,
 }
 
 impl<'a> RouterZone<'a> {
@@ -202,6 +203,7 @@ impl<'a> RouterZone<'a> {
             transit,
             testname: testname.into(),
             port_map: BTreeMap::default(),
+            prev_release: false,
         })
     }
 
@@ -372,8 +374,18 @@ impl<'a> RouterZone<'a> {
             )?;
         }
 
-        self.zfs.copy_bin_to_zone(&self.zone.name, "ddmd")?;
-        self.zfs.copy_bin_to_zone(&self.zone.name, "ddmadm")?;
+        if self.prev_release {
+            for bin in ["ddmd", "ddmadm"] {
+                self.zfs.copy_workspace_to_zone(
+                    &self.zone.name,
+                    &format!("download/{bin}-prev"),
+                    &format!("opt/{bin}"),
+                )?;
+            }
+        } else {
+            self.zfs.copy_bin_to_zone(&self.zone.name, "ddmd")?;
+            self.zfs.copy_bin_to_zone(&self.zone.name, "ddmadm")?;
+        }
 
         self.start_router(true)?;
 
@@ -438,10 +450,18 @@ macro_rules! run_topo {
 
 #[tokio::test]
 async fn test_trio_v3() -> Result<()> {
-    test_trio().await
+    test_trio(false).await
 }
 
-async fn test_trio() -> Result<()> {
+// Trio test with s2 run as the maghemite version from the last Omicron
+// release. This is to ensure the main maghemite branch is compatible with
+// the most recent omicron release.
+#[tokio::test]
+async fn test_trio_last_release() -> Result<()> {
+    test_trio(true).await
+}
+
+async fn test_trio(prev_release_s2: bool) -> Result<()> {
     // A trio. Two server routers and one transit router.
     //
     //                                                    sled1
@@ -488,7 +508,9 @@ async fn test_trio() -> Result<()> {
     println_nopipe!("start zone s1");
     let s1 = RouterZone::server("s1.trio", &zfs, &mg2.name, &[&sl0_sw0.end_a])?;
     println_nopipe!("start zone s2");
-    let s2 = RouterZone::server("s2.trio", &zfs, &mg3.name, &[&sl1_sw1.end_a])?;
+    let mut s2 =
+        RouterZone::server("s2.trio", &zfs, &mg3.name, &[&sl1_sw1.end_a])?;
+    s2.prev_release = prev_release_s2;
     println_nopipe!("start zone t1");
     let t1 = RouterZone::transit(
         "t1.trio",
@@ -510,6 +532,117 @@ async fn test_trio() -> Result<()> {
     run_topo!(run_trio_tests(&s1, &s2, &t1, &sidecar).await)
 }
 
+/// Admin access to a server router in a topology test. A router running the
+/// last release has an older admin API than our client accepts, so it's driven
+/// with the admin client from that release instead.
+enum ServerAdmin {
+    Current(Client),
+    Prev(ddm_admin_client_prev::Client),
+}
+
+impl ServerAdmin {
+    fn new(
+        zone: &RouterZone<'_>,
+        endpoint: &str,
+        log: &Logger,
+    ) -> Result<Self> {
+        Ok(if zone.prev_release {
+            Self::Prev(ddm_admin_client_prev::Client::new(
+                endpoint,
+                log.clone(),
+            ))
+        } else {
+            Self::Current(Client::new(endpoint, log.clone())?)
+        })
+    }
+
+    async fn advertise_prefixes(&self, prefixes: &[Ipv6Net]) -> Result<()> {
+        match self {
+            Self::Current(c) => {
+                c.advertise_prefixes(&prefixes.to_vec()).await?;
+            }
+            Self::Prev(c) => {
+                c.advertise_prefixes(&prefixes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn withdraw_prefixes(&self, prefixes: &[Ipv6Net]) -> Result<()> {
+        match self {
+            Self::Current(c) => {
+                c.withdraw_prefixes(&prefixes.to_vec()).await?;
+            }
+            Self::Prev(c) => {
+                c.withdraw_prefixes(&prefixes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the topology tests count on a router.
+trait RouterCounts {
+    async fn peer_count(&self) -> Result<usize>;
+    async fn prefix_count(&self) -> Result<usize>;
+    async fn tunnel_endpoint_count(&self) -> Result<usize>;
+}
+
+impl RouterCounts for Client {
+    async fn peer_count(&self) -> Result<usize> {
+        Ok(self
+            .get_peers()
+            .await?
+            .values()
+            .filter(|x| exchange_peer(x).is_some())
+            .count())
+    }
+
+    async fn prefix_count(&self) -> Result<usize> {
+        Ok(self
+            .get_prefixes()
+            .await?
+            .values()
+            .map(|x| x.len())
+            .sum::<usize>())
+    }
+
+    async fn tunnel_endpoint_count(&self) -> Result<usize> {
+        Ok(self.get_tunnel_endpoints().await?.len())
+    }
+}
+
+impl RouterCounts for ServerAdmin {
+    async fn peer_count(&self) -> Result<usize> {
+        use ddm_api_types_versions_prev::latest::db::PeerStatus as PrevPeerStatus;
+        match self {
+            Self::Current(c) => c.peer_count().await,
+            Self::Prev(c) => Ok(c
+                .get_peers()
+                .await?
+                .values()
+                .filter(|x| matches!(x.status, PrevPeerStatus::Exchange(_)))
+                .count()),
+        }
+    }
+
+    async fn prefix_count(&self) -> Result<usize> {
+        match self {
+            Self::Current(c) => c.prefix_count().await,
+            Self::Prev(c) => {
+                Ok(c.get_prefixes().await?.values().map(|x| x.len()).sum())
+            }
+        }
+    }
+
+    async fn tunnel_endpoint_count(&self) -> Result<usize> {
+        match self {
+            Self::Current(c) => c.tunnel_endpoint_count().await,
+            Self::Prev(c) => Ok(c.get_tunnel_endpoints().await?.len()),
+        }
+    }
+}
+
 async fn run_trio_tests(
     zs1: &RouterZone<'_>,
     zs2: &RouterZone<'_>,
@@ -517,8 +650,8 @@ async fn run_trio_tests(
     softnpu: &SoftnpuZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
-    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
-    let s2 = Client::new("http://10.0.0.2:8000", log.clone())?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
+    let s2 = ServerAdmin::new(zs2, "http://10.0.0.2:8000", &log)?;
     let t1 = Client::new("http://10.0.0.3:8000", log.clone())?;
 
     // If we never get a response from a server, return 99 as a sentinel value.
@@ -528,7 +661,7 @@ async fn run_trio_tests(
 
     println_nopipe!("initial peering test passed");
 
-    s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+    s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 0);
@@ -537,7 +670,7 @@ async fn run_trio_tests(
 
     println_nopipe!("advertise from one passed");
 
-    s2.advertise_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.advertise_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -573,7 +706,7 @@ async fn run_trio_tests(
     // After restarting a server router we must re-advertise its prefixes via
     // the client API. This simulates the omicron ddm reconciler doing its job.
     wait_for_eq!(
-        s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+        s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
             .await
             .is_ok(),
         true
@@ -585,7 +718,7 @@ async fn run_trio_tests(
     softnpu_dump!(softnpu);
 
     // Re-advertising is idempotent
-    s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+    s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -636,7 +769,7 @@ async fn run_trio_tests(
         "1"
     );
 
-    s2.withdraw_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.withdraw_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 0);
@@ -654,7 +787,7 @@ async fn run_trio_tests(
 
     println_nopipe!("withdraw dataplane removal passed");
 
-    s2.advertise_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.advertise_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -663,7 +796,7 @@ async fn run_trio_tests(
 
     println_nopipe!("peer expiration recovery passed");
 
-    s2.advertise_prefixes(&vec![
+    s2.advertise_prefixes(&[
         "fd00:2::/64".parse().unwrap(),
         "fd00:3::/64".parse().unwrap(),
         "fd00:4::/64".parse().unwrap(),
@@ -718,7 +851,7 @@ async fn run_trio_tests(
     sleep(Duration::from_secs(5));
     zs1.start_router(false)?;
     sleep(Duration::from_secs(5));
-    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
     wait_for_eq!(tunnel_endpoint_count(&s1).await?, 1);
 
     println_nopipe!("tunnel router restart passed");
@@ -1192,7 +1325,7 @@ async fn run_sextet_tests(
                 stringify!($client),
                 $count
             );
-            wait_for_eq!(peer_count(&$client).await.ok(), Some($count));
+            wait_for_eq!(peer_count(&*$client).await.ok(), Some($count));
         }};
     }
 
@@ -1478,12 +1611,8 @@ async fn run_sextet_tests(
     Ok(())
 }
 
-async fn prefix_count(c: &Client) -> Result<usize> {
-    Ok(c.get_prefixes()
-        .await?
-        .values()
-        .map(|x| x.len())
-        .sum::<usize>())
+async fn prefix_count(c: &impl RouterCounts) -> Result<usize> {
+    c.prefix_count().await
 }
 
 /// The peer a routing session is exchanging routes with, if any.
@@ -1495,16 +1624,12 @@ fn exchange_peer(info: &PeerInfo) -> Option<&Peer> {
 }
 
 /// The number of routing sessions that have discovered a peer.
-async fn peer_count(c: &Client) -> Result<usize> {
-    Ok(c.get_peers()
-        .await?
-        .values()
-        .filter(|x| exchange_peer(x).is_some())
-        .count())
+async fn peer_count(c: &impl RouterCounts) -> Result<usize> {
+    c.peer_count().await
 }
 
-async fn tunnel_endpoint_count(c: &Client) -> Result<usize> {
-    Ok(c.get_tunnel_endpoints().await?.len())
+async fn tunnel_endpoint_count(c: &impl RouterCounts) -> Result<usize> {
+    c.tunnel_endpoint_count().await
 }
 
 async fn tunnel_originated_endpoint_count(c: &Client) -> Result<usize> {

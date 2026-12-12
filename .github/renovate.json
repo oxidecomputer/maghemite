@@ -56,6 +56,48 @@
         "http-body-util"
       ],
       "groupName": "http"
+    },
+    {
+      "description": "After an Oxide release, point the ddm-*-prev test dependencies at the maghemite commit it shipped.",
+      "matchDepNames": ["oxide-release"],
+      "postUpgradeTasks": {
+        "commands": ["tools/renovate-post-upgrade.sh"],
+        "fileFilters": [
+          "tests/Cargo.toml",
+          "Cargo.lock"
+        ],
+        "executionMode": "branch",
+        "installTools": {
+          "rust": {}
+        }
+      }
+    },
+    {
+      "description": "The ddm-*-prev test dependencies follow the oxide-release rule above.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["https://github.com/oxidecomputer/maghemite"],
+      "enabled": false
+    }
+  ],
+  "customDatasources": {
+    "oxide-release": {
+      "description": "Shipped Oxide releases (major versions), from links on the release notes index.",
+      "defaultRegistryUrlTemplate": "https://docs.oxide.computer/release-notes",
+      "format": "html",
+      "transformTemplates": [
+        "{\"releases\": [releases.{\"version\": $substringAfter(version, \"/release-notes/system/\")}[$contains(version, /^[0-9]+$/)]]}"
+      ]
+    }
+  },
+  "customManagers": [
+    {
+      "description": "The last shipped Oxide release, which the ddm-*-prev test dependencies follow.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^tests/Cargo\\.toml$/"],
+      "matchStrings": ["# oxide-release: (?<currentValue>\\d+)\\n"],
+      "depNameTemplate": "oxide-release",
+      "datasourceTemplate": "custom.oxide-release",
+      "versioningTemplate": "regex:^(?<major>\\d+)$"
     }
   ]
 }

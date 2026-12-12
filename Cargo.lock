@@ -1477,9 +1477,9 @@ dependencies = [
  "chrono",
  "ddm-api",
  "ddm-api-types",
- "ddm-api-types-versions",
+ "ddm-api-types-versions 0.1.0",
  "ddm-lower",
- "ddm-protocol",
+ "ddm-protocol 0.1.0",
  "derive_more 2.1.1",
  "dpd-client",
  "dropshot 0.18.0",
@@ -1514,7 +1514,7 @@ name = "ddm-admin-client"
 version = "0.1.0"
 dependencies = [
  "ddm-api-types",
- "ddm-api-types-versions",
+ "ddm-api-types-versions 0.1.0",
  "oxnet",
  "progenitor 0.16.1",
  "progenitor-extras 0.4.0",
@@ -1525,10 +1525,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ddm-admin-client"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63#fc9563cea463926d1a7f57b9c920044246cc8b63"
+dependencies = [
+ "ddm-api-types-versions 0.1.0 (git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63)",
+ "oxnet",
+ "progenitor 0.14.0",
+ "reqwest 0.13.5",
+ "serde",
+ "slog",
+ "uuid",
+]
+
+[[package]]
 name = "ddm-api"
 version = "0.1.0"
 dependencies = [
- "ddm-api-types-versions",
+ "ddm-api-types-versions 0.1.0",
  "dropshot 0.18.0",
  "dropshot-api-manager-types",
  "oxnet",
@@ -1538,14 +1552,27 @@ dependencies = [
 name = "ddm-api-types"
 version = "0.1.0"
 dependencies = [
- "ddm-api-types-versions",
+ "ddm-api-types-versions 0.1.0",
 ]
 
 [[package]]
 name = "ddm-api-types-versions"
 version = "0.1.0"
 dependencies = [
- "ddm-protocol",
+ "ddm-protocol 0.1.0",
+ "schemars 0.8.22",
+ "serde",
+ "serde_repr",
+ "uuid",
+]
+
+[[package]]
+name = "ddm-api-types-versions"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63#fc9563cea463926d1a7f57b9c920044246cc8b63"
+dependencies = [
+ "ddm-protocol 0.1.0 (git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63)",
+ "oxnet",
  "schemars 0.8.22",
  "serde",
  "serde_repr",
@@ -1586,6 +1613,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ddm-protocol"
+version = "0.1.0"
+source = "git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63#fc9563cea463926d1a7f57b9c920044246cc8b63"
+dependencies = [
+ "oxnet",
+ "schemars 0.8.22",
+ "serde",
+]
+
+[[package]]
 name = "ddmadm"
 version = "0.1.0"
 dependencies = [
@@ -1593,8 +1630,8 @@ dependencies = [
  "clap",
  "client-common",
  "colored",
- "ddm-admin-client",
- "ddm-api-types-versions",
+ "ddm-admin-client 0.1.0",
+ "ddm-api-types-versions 0.1.0",
  "mg-common",
  "oxide-tokio-rt",
  "oximeter",
@@ -2223,7 +2260,7 @@ dependencies = [
  "clap",
  "client-common",
  "colored",
- "ddm-admin-client",
+ "ddm-admin-client 0.1.0",
  "dpd-client",
  "libfalcon",
  "mg-admin-client 0.1.0",
@@ -4237,8 +4274,8 @@ dependencies = [
 name = "mg-lower"
 version = "0.1.0"
 dependencies = [
- "ddm-admin-client",
- "ddm-api-types-versions",
+ "ddm-admin-client 0.1.0",
+ "ddm-api-types-versions 0.1.0",
  "dpd-client",
  "libnet",
  "mg-api-types",
@@ -4268,8 +4305,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "client-common",
- "ddm-admin-client",
- "ddm-api-types-versions",
+ "ddm-admin-client 0.1.0",
+ "ddm-admin-client 0.1.0 (git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63)",
+ "ddm-api-types-versions 0.1.0",
+ "ddm-api-types-versions 0.1.0 (git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63)",
  "oxnet",
  "rand 0.10.4",
  "slog",
@@ -4316,7 +4355,7 @@ dependencies = [
  "chrono",
  "clap",
  "client-common",
- "ddm-admin-client",
+ "ddm-admin-client 0.1.0",
  "dpd-client",
  "dropshot 0.18.0",
  "gateway-client",
@@ -8504,6 +8543,7 @@ dependencies = [
  "indexmap 2.14.0",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.4",
 ]
 
@@ -9672,7 +9712,11 @@ dependencies = [
  "anyhow",
  "clap",
  "client-common",
+ "reqwest 0.13.5",
+ "serde",
  "tokio",
+ "toml 1.1.4+spec-1.1.0",
+ "toml_edit 0.25.13+spec-1.1.0",
 ]
 
 [[package]]
