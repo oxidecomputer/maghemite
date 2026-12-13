@@ -29,6 +29,7 @@
 //! [detailed guide]: https://github.com/oxidecomputer/dropshot-api-manager/blob/main/guides/new-version.md
 //! [RFD 619]: https://rfd.shared.oxide.computer/rfd/619
 
+mod impls;
 pub mod latest;
 #[path = "initial/mod.rs"]
 pub mod v1;
@@ -40,3 +41,5 @@ pub mod v3;
 pub mod v4;
 #[path = "peer_stats/mod.rs"]
 pub mod v5;
+#[path = "multicast_groups/mod.rs"]
+pub mod v6;

@@ -15,6 +15,16 @@
     }
   },
   "definitions": {
+    "ExternalMulticastIpv4": {
+      "description": "A validated IPv4 address for an external multicast group.",
+      "type": "string",
+      "format": "ipv4"
+    },
+    "ExternalMulticastIpv6": {
+      "description": "A validated IPv6 address for an external multicast group.",
+      "type": "string",
+      "format": "ipv6"
+    },
     "IpNet": {
       "oneOf": [
         {
@@ -68,6 +78,168 @@
         "version": "0.1.0"
       }
     },
+    "MulticastDestination": {
+      "description": "The route key and underlay group that DDM peers exchange for a multicast subscription.",
+      "type": "object",
+      "required": [
+        "key",
+        "underlay_group"
+      ],
+      "properties": {
+        "key": {
+          "description": "The multicast route key: `(S,G)` (with a source) or `(*,G)` without one.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/MulticastRouteKey"
+            }
+          ]
+        },
+        "underlay_group": {
+          "description": "The underlay multicast group address that the overlay group maps to (1:1).",
+          "allOf": [
+            {
+              "$ref": "#/definitions/UnderlayMulticastIpv6"
+            }
+          ]
+        }
+      }
+    },
+    "MulticastPathVector": {
+      "description": "A multicast group subscription announcement that propagates through DDM.",
+      "type": "object",
+      "required": [
+        "destination",
+        "path"
+      ],
+      "properties": {
+        "destination": {
+          "description": "The subscribed multicast group and its underlay group.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/MulticastDestination"
+            }
+          ]
+        },
+        "path": {
+          "description": "The router IDs on the path to the current router, ordered outward from the subscriber's router (which is first in the list).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "MulticastRouteKey": {
+      "description": "Multicast route key: (Source, Group) when a source is set, or (*, Group) without one (i.e., any-source multicast).\n\nThe source and group must share an IP address family.",
+      "oneOf": [
+        {
+          "description": "An IPv4 route key.",
+          "type": "object",
+          "required": [
+            "v4"
+          ],
+          "properties": {
+            "v4": {
+              "$ref": "#/definitions/MulticastRouteKeyV4"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "An IPv6 route key.",
+          "type": "object",
+          "required": [
+            "v6"
+          ],
+          "properties": {
+            "v6": {
+              "$ref": "#/definitions/MulticastRouteKeyV6"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "MulticastRouteKeyV4": {
+      "description": "IPv4 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+      "type": "object",
+      "required": [
+        "group"
+      ],
+      "properties": {
+        "group": {
+          "description": "Multicast group address.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExternalMulticastIpv4"
+            }
+          ]
+        },
+        "source": {
+          "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnicastAddrV4"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MulticastRouteKeyV6": {
+      "description": "IPv6 multicast route key with type-enforced IP address family matching.\n\nSSM groups require a source.",
+      "type": "object",
+      "required": [
+        "group"
+      ],
+      "properties": {
+        "group": {
+          "description": "Multicast group address.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExternalMulticastIpv6"
+            }
+          ]
+        },
+        "source": {
+          "description": "Source address (is omitted for `(*,G)` routes). Requests may also send `null` directly.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UnicastAddrV6"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "MulticastUpdate": {
+      "description": "Multicast group subscription updates.\n\nEach entry is a `MulticastPathVector`, containing the subscribed group and the path used for loop detection.",
+      "type": "object",
+      "required": [
+        "announce",
+        "withdraw"
+      ],
+      "properties": {
+        "announce": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MulticastPathVector"
+          },
+          "uniqueItems": true
+        },
+        "withdraw": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MulticastPathVector"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
     "PathVector": {
       "type": "object",
       "required": [
@@ -89,6 +261,16 @@
     "PullResponse": {
       "type": "object",
       "properties": {
+        "multicast": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/MulticastPathVector"
+          },
+          "uniqueItems": true
+        },
         "tunnel": {
           "type": [
             "array",
@@ -162,6 +344,11 @@
         }
       }
     },
+    "UnderlayMulticastIpv6": {
+      "description": "A validated underlay multicast IPv6 address.\n\nUnderlay multicast addresses must be within the subnet allocated by Omicron for rack-internal multicast traffic (ff04::/64). This is a subset of the admin-local scope (ff04::/16) defined in RFC 4291.",
+      "type": "string",
+      "format": "ipv6"
+    },
     "UnderlayUpdate": {
       "type": "object",
       "required": [
@@ -185,9 +372,29 @@
         }
       }
     },
+    "UnicastAddrV4": {
+      "description": "A validated IPv4 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv4 excludes loopback, broadcast (RFC 919 §7), the unspecified address, link-local (RFC 3927), `0.0.0.0/8` (RFC 1122 §3.2.1.3), and `240.0.0.0/4` (RFC 6890). Private ranges (RFC 1918) are allowed because overlay guests can use them.",
+      "type": "string",
+      "format": "ipv4"
+    },
+    "UnicastAddrV6": {
+      "description": "A validated IPv6 unicast address for multicast source fields.\n\nA source must be unicast and forwardable. IPv6 excludes loopback, the unspecified address, link-local (RFC 4291 §2.5.6), and the IPv4-mapped (RFC 4291 §2.5.5.2) and IPv4-compatible (RFC 4291 §2.5.5.1) forms. ULA (`fc00::/7`, RFC 4193) is allowed because overlay guests can use it.",
+      "type": "string",
+      "format": "ipv6"
+    },
     "Update": {
       "type": "object",
       "properties": {
+        "multicast": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MulticastUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "tunnel": {
           "anyOf": [
             {
