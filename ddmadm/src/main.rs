@@ -367,7 +367,11 @@ async fn run() -> Result<()> {
             let msg = client.get_multicast_groups().await?;
             let mut routes: Vec<_> = msg.into_inner().into_iter().collect();
             routes.sort_by_key(|route| {
-                (destination_sort_key(&route.destination), route.nexthop)
+                (
+                    destination_sort_key(&route.destination),
+                    route.nexthop,
+                    route.ifname.clone(),
+                )
             });
             let mut tw = TabWriter::new(stdout());
             writeln!(

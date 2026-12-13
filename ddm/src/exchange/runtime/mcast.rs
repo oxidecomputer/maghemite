@@ -924,7 +924,10 @@ mod tests {
             applied
         });
 
-        assert_eq!(applied.map(|changes| changes.removed), Some(HashSet::new()));
+        assert_eq!(
+            applied.map(|changes| changes.removed),
+            Some(HashSet::new())
+        );
         assert!(!ctx.db.imported_mcast().contains(&route));
         assert_ne!(session.mcast_generation(), generation);
     }
@@ -999,10 +1002,12 @@ mod tests {
         let ctx = &fixture.ctx;
         let session = publish(ctx);
         let unchanged = vector(2, &["peer"]);
-        let announce: v3::Update = v3::MulticastUpdate::announce(
-            HashSet::from([vector(1, &["peer"]), unchanged.clone()]),
-        )
-        .into();
+        let announce: v3::Update =
+            v3::MulticastUpdate::announce(HashSet::from([
+                vector(1, &["peer"]),
+                unchanged.clone(),
+            ]))
+            .into();
 
         push(ctx, &session, &announce);
         assert_redistributed(
@@ -1014,9 +1019,10 @@ mod tests {
         assert!(fixture.events.try_recv().is_err());
 
         let rerouted = vector(1, &["far", "peer"]);
-        let mixed: v3::Update = v3::MulticastUpdate::announce(HashSet::from(
-            [rerouted.clone(), unchanged],
-        ))
+        let mixed: v3::Update = v3::MulticastUpdate::announce(HashSet::from([
+            rerouted.clone(),
+            unchanged,
+        ]))
         .into();
         push(ctx, &session, &mixed);
         assert_redistributed(
