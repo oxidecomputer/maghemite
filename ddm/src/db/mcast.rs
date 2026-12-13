@@ -19,18 +19,20 @@ pub struct MulticastData {
 
 fn apply_mcast_update(
     data: &mut MulticastData,
-    update: MulticastRibChange<'_>,
-) -> (HashSet<MulticastRoute>, bool) {
-    let mut modified = false;
-    for x in update.import {
-        modified |= data.imported_mcast.insert(x);
+    update: MulticastRibUpdate<'_>,
+) -> MulticastRibChanges {
+    let mut imported = HashSet::new();
+    for route in update.import {
+        if data.imported_mcast.insert(route) {
+            imported.insert(route.clone());
+        }
     }
 
     let removed: HashSet<_> = match update.source {
         MulticastImportSource::Push => update
             .remove
             .iter()
-            .filter_map(|x| data.imported_mcast.remove(x))
+            .filter_map(|route| data.imported_mcast.remove(route))
             .collect(),
         MulticastImportSource::Pull { nexthop, ifname } => {
             let keep: HashSet<_> = update
@@ -45,8 +47,7 @@ fn apply_mcast_update(
         }
     };
 
-    let modified = modified || !removed.is_empty();
-    (removed, modified)
+    MulticastRibChanges { imported, removed }
 }
 
 impl Db {
@@ -75,18 +76,26 @@ impl Db {
             .collect()
     }
 
+    /// Update the multicast routes learned from a peer.
+    ///
+    /// We check `still_current` under the write lock. If it's not current,
+    /// we bypass the update and return `None`.
+    ///
+    /// A `Some` can hold no changes, e.g., if we pulled the same routes prior
+    /// to a push.
     pub fn update_imported_mcast(
         &self,
-        update: MulticastRibChange<'_>,
+        update: MulticastRibUpdate<'_>,
         still_current: impl FnOnce() -> bool,
-    ) -> Option<HashSet<MulticastRoute>> {
+    ) -> Option<MulticastRibChanges> {
         let mut applied = None;
         self.mcast.send_if_modified(|data| {
             if !still_current() {
                 return false;
             }
-            let (removed, modified) = apply_mcast_update(data, update);
-            applied = Some(removed);
+            let changes = apply_mcast_update(data, update);
+            let modified = !changes.is_empty();
+            applied = Some(changes);
             modified
         });
         applied
@@ -273,11 +282,31 @@ impl ImportedMulticast {
     }
 }
 
+/// Routes to import or remove for a peer.
+///
+/// On a pull, we ignore `remove`. Instead, we remove the routes via the
+/// nexthop and interface in `source` whose destinations are not in `import`.
 #[derive(Debug, Clone, Copy)]
-pub struct MulticastRibChange<'a> {
+pub struct MulticastRibUpdate<'a> {
     pub import: &'a HashSet<MulticastRoute>,
     pub remove: &'a HashSet<MulticastRoute>,
     pub source: MulticastImportSource<'a>,
+}
+
+/// Changes made to the imported multicast routes.
+#[derive(Debug, Clone)]
+pub struct MulticastRibChanges {
+    /// New routes and routes whose path changed on the same nexthop and
+    /// interface.
+    pub imported: HashSet<MulticastRoute>,
+    /// Routes removed by a withdrawal or by a pull that no longer has them.
+    pub removed: HashSet<MulticastRoute>,
+}
+
+impl MulticastRibChanges {
+    pub fn is_empty(&self) -> bool {
+        self.imported.is_empty() && self.removed.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +375,7 @@ mod tests {
     fn import(db: &Db, routes: &HashSet<MulticastRoute>) {
         for route in routes {
             db.update_imported_mcast(
-                MulticastRibChange {
+                MulticastRibUpdate {
                     import: &HashSet::from([route.clone()]),
                     remove: &HashSet::new(),
                     source: MulticastImportSource::Push,
@@ -361,13 +390,14 @@ mod tests {
         route: &MulticastRoute,
     ) -> Option<HashSet<MulticastRoute>> {
         db.update_imported_mcast(
-            MulticastRibChange {
+            MulticastRibUpdate {
                 import: &HashSet::new(),
                 remove: &HashSet::from([route.clone()]),
                 source: MulticastImportSource::Push,
             },
             || true,
         )
+        .map(|changes| changes.removed)
     }
 
     fn pull(
@@ -377,7 +407,7 @@ mod tests {
         still_current: impl FnOnce() -> bool,
     ) -> Option<HashSet<MulticastRoute>> {
         db.update_imported_mcast(
-            MulticastRibChange {
+            MulticastRibUpdate {
                 import: &routes,
                 remove: &HashSet::new(),
                 source: MulticastImportSource::Pull {
@@ -387,6 +417,7 @@ mod tests {
             },
             still_current,
         )
+        .map(|changes| changes.removed)
     }
 
     #[test]

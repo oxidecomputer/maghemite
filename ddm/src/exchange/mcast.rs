@@ -66,7 +66,7 @@ mod tests {
 
     use super::*;
     use crate::db::{
-        Db, MulticastImportSource, MulticastPathSnapshot, MulticastRibChange,
+        Db, MulticastImportSource, MulticastPathSnapshot, MulticastRibUpdate,
     };
 
     const NO_PEER: &str = "";
@@ -113,12 +113,12 @@ mod tests {
     }
 
     fn import(db: &Db, routes: &HashSet<MulticastRoute>) {
-        let change = MulticastRibChange {
+        let update = MulticastRibUpdate {
             import: routes,
             remove: &HashSet::new(),
             source: MulticastImportSource::Push,
         };
-        db.update_imported_mcast(change, || true);
+        db.update_imported_mcast(update, || true);
     }
 
     fn path_snapshot(

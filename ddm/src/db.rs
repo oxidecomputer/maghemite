@@ -16,7 +16,7 @@ mod mcast;
 
 pub use mcast::{
     ImportedMulticast, MulticastData, MulticastImportSource,
-    MulticastPathSnapshot, MulticastRibChange,
+    MulticastPathSnapshot, MulticastRibChanges, MulticastRibUpdate,
 };
 
 /// A wrapper around a [`watch::Sender`] that only exposes methods relevant

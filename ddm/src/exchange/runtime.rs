@@ -7,7 +7,7 @@
 //! received updates into the local DB, where the reconcilers pick them up
 //! and converge the forwarding platform. illumos-only.
 
-use super::{ExchangeError, UpdateMode};
+use super::ExchangeError;
 use crate::db::{MulticastImportSource, Route};
 use crate::discovery::Version;
 use crate::sm::{
@@ -262,7 +262,6 @@ pub(crate) fn pull(
     session: &Arc<ExchangeSession>,
     rt: Arc<tokio::runtime::Handle>,
     stop: Arc<AtomicBool>,
-    mode: UpdateMode,
     sections: PullSections,
 ) -> Result<PullOutcome, ExchangeError> {
     let generation = session.mcast_generation();
@@ -276,16 +275,13 @@ pub(crate) fn pull(
         return Ok(PullOutcome::Done);
     }
 
-    Ok(import_pull(
-        ctx, peer, session, mode, sections, generation, pr,
-    ))
+    Ok(import_pull(ctx, peer, session, sections, generation, pr))
 }
 
 fn import_pull(
     ctx: &SmContext,
     peer: &PeerIdentity,
     session: &Arc<ExchangeSession>,
-    mode: UpdateMode,
     sections: PullSections,
     generation: u64,
     mut pr: v3::PullResponse,
@@ -299,7 +295,6 @@ fn import_pull(
         ctx,
         peer,
         session,
-        mode,
         MulticastImportSource::Pull {
             nexthop: peer.addr,
             ifname: &ctx.config.if_name,
@@ -688,7 +683,6 @@ fn handle_push(
         ctx,
         peer,
         session,
-        UpdateMode::Redistribute,
         MulticastImportSource::Push,
         || true,
     );
@@ -699,7 +693,6 @@ fn handle_update(
     ctx: &SmContext,
     peer: &PeerIdentity,
     session: &Arc<ExchangeSession>,
-    mode: UpdateMode,
     mcast_source: MulticastImportSource,
     mcast_still_current: impl FnOnce() -> bool,
 ) -> bool {
@@ -751,9 +744,7 @@ fn handle_update(
 
     // distribute updates, unless there is nothing to distribute
 
-    if ctx.config.kind != RouterKind::Transit
-        || mode != UpdateMode::Redistribute
-    {
+    if ctx.config.kind != RouterKind::Transit {
         return mcast_superseded;
     }
 

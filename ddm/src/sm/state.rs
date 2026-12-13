@@ -12,7 +12,7 @@ use super::{
     PeerIdentity, PrefixSet, SmContext, SmError, StateMachine,
 };
 use crate::discovery::Version;
-use crate::exchange::{PullOutcome, PullSections, UpdateMode};
+use crate::exchange::{PullOutcome, PullSections};
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
@@ -313,7 +313,6 @@ impl Exchange {
                     &session,
                     rt.clone(),
                     stop.clone(),
-                    UpdateMode::Redistribute,
                     PullSections::All,
                 ) {
                     Ok(outcome) => break outcome,
@@ -334,7 +333,6 @@ impl Exchange {
                     &session,
                     rt.clone(),
                     stop.clone(),
-                    UpdateMode::Redistribute,
                     PullSections::Multicast,
                 )
             {
@@ -355,7 +353,6 @@ impl Exchange {
                     &session,
                     rt.clone(),
                     stop.clone(),
-                    UpdateMode::ImportOnly,
                     PullSections::Multicast,
                 ) {
                     wrn!(log, if_name, "periodic multicast pull: {e}");
@@ -945,7 +942,6 @@ impl State for Exchange {
                         &self.session,
                         rt,
                         pull_stop.clone(),
-                        UpdateMode::Redistribute,
                         PullSections::All,
                     ) {
                         err!(

@@ -38,12 +38,6 @@ pub(crate) use runtime::{
     withdraw_tunnel, withdraw_underlay,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpdateMode {
-    ImportOnly,
-    Redistribute,
-}
-
 #[derive(Error, Debug)]
 pub enum ExchangeError {
     #[error("io error: {0}")]

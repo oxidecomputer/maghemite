@@ -13,7 +13,7 @@ use ddm_protocol::v3::{
 use slog::Logger;
 
 use super::{ExchangeHandlerContext, send_update};
-use crate::db::{MulticastImportSource, MulticastRibChange};
+use crate::db::{MulticastImportSource, MulticastRibUpdate};
 use crate::exchange::ExchangeError;
 use crate::sm::{Config, PeerIdentity, SmContext};
 use crate::{dbg, trc};
@@ -90,8 +90,8 @@ pub(super) fn handle_multicast_update(
         &ctx.log,
     );
 
-    let removed = ctx.db.update_imported_mcast(
-        MulticastRibChange {
+    let changes = ctx.db.update_imported_mcast(
+        MulticastRibUpdate {
             import: &import,
             remove: &remove,
             source,
@@ -100,14 +100,16 @@ pub(super) fn handle_multicast_update(
     )?;
 
     Some(MulticastUpdate {
-        announce: import
+        announce: changes
+            .imported
             .into_iter()
             .map(|route| MulticastPathVector {
                 destination: route.destination,
                 path: route.path,
             })
             .collect(),
-        withdraw: removed
+        withdraw: changes
+            .removed
             .into_iter()
             .map(|route| MulticastPathVector {
                 destination: route.destination,
@@ -216,9 +218,8 @@ mod tests {
         handle_update, import_pull,
     };
     use super::partition_multicast_update;
-    use crate::db::{Db, MulticastImportSource, MulticastRibChange};
+    use crate::db::{Db, MulticastImportSource, MulticastRibUpdate};
     use crate::discovery::Version;
-    use crate::exchange::UpdateMode;
     use crate::sm::{
         Config, Event, ExchangeSession, Interface, InterfaceState, PeerEvent,
         PeerIdentity, SessionStats, SmContext,
@@ -317,7 +318,7 @@ mod tests {
         };
         let db = Db::new();
         let existing = HashSet::from([route(1)]);
-        let push = |import, remove| MulticastRibChange {
+        let push = |import, remove| MulticastRibUpdate {
             import,
             remove,
             source: MulticastImportSource::Push,
@@ -326,9 +327,9 @@ mod tests {
         db.update_imported_mcast(push(&existing, &empty), || true);
 
         let (import, remove) = partition(&update);
-        let removed = db.update_imported_mcast(push(&import, &remove), || true);
+        let applied = db.update_imported_mcast(push(&import, &remove), || true);
 
-        assert_eq!(removed, Some(existing));
+        assert_eq!(applied.map(|changes| changes.removed), Some(existing));
         assert!(db.imported_mcast().is_empty());
         assert!(import.is_empty());
     }
@@ -522,7 +523,6 @@ mod tests {
             ctx,
             &peer(Version::V3),
             session,
-            UpdateMode::ImportOnly,
             PullSections::Multicast,
             generation,
             pr,
@@ -606,7 +606,6 @@ mod tests {
             ctx,
             &peer(Version::V3),
             &session,
-            UpdateMode::Redistribute,
             MulticastImportSource::Push,
             || true,
         ));
@@ -856,7 +855,6 @@ mod tests {
             ctx,
             &peer(Version::V3),
             &session,
-            UpdateMode::Redistribute,
             PullSections::All,
             generation,
             pr,
@@ -898,7 +896,7 @@ mod tests {
         let applied = std::thread::scope(|s| {
             let mut pusher = None;
             let applied = ctx.db.update_imported_mcast(
-                MulticastRibChange {
+                MulticastRibUpdate {
                     import: &import,
                     remove: &remove,
                     source: MulticastImportSource::Pull {
@@ -926,9 +924,26 @@ mod tests {
             applied
         });
 
-        assert_eq!(applied, Some(HashSet::new()));
+        assert_eq!(applied.map(|changes| changes.removed), Some(HashSet::new()));
         assert!(!ctx.db.imported_mcast().contains(&route));
         assert_ne!(session.mcast_generation(), generation);
+    }
+
+    fn assert_redistributed(
+        events: &Receiver<Event>,
+        session: &Arc<ExchangeSession>,
+        expected: &v3::MulticastUpdate,
+    ) {
+        let Ok(Event::Peer(PeerEvent::Redistribute { update, session: s })) =
+            events.try_recv()
+        else {
+            panic!("expected a redistribute event");
+        };
+        assert!(Arc::ptr_eq(&s, session));
+        let multicast = update.multicast.as_ref().unwrap();
+        assert_eq!(multicast.announce, expected.announce);
+        assert_eq!(multicast.withdraw, expected.withdraw);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]
@@ -939,16 +954,10 @@ mod tests {
         let session = publish(ctx);
         let (announce, _) = announcement();
         push(ctx, &session, &announce);
-
-        let Ok(Event::Peer(PeerEvent::Redistribute { update, session: s })) =
-            fixture.events.try_recv()
-        else {
-            panic!("expected a redistribute event");
-        };
-        assert!(Arc::ptr_eq(&s, &session));
-        assert_eq!(
-            update.multicast.as_ref().unwrap().announce,
-            announce.multicast.as_ref().unwrap().announce,
+        assert_redistributed(
+            &fixture.events,
+            &session,
+            announce.multicast.as_ref().unwrap(),
         );
 
         let generation = session.mcast_generation();
@@ -956,6 +965,72 @@ mod tests {
             pull(ctx, &session, generation, pull_snapshot(&announce)),
             PullOutcome::Done,
         );
+        assert!(fixture.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn transit_pull_redistributes_before_same_push() {
+        let rt = Runtime::new().unwrap();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Transit);
+        let ctx = &fixture.ctx;
+        let session = publish(ctx);
+        let (announce, _) = announcement();
+
+        for update in [announce, withdrawal()] {
+            let generation = session.mcast_generation();
+            assert_eq!(
+                pull(ctx, &session, generation, pull_snapshot(&update)),
+                PullOutcome::Done,
+            );
+            assert_redistributed(
+                &fixture.events,
+                &session,
+                update.multicast.as_ref().unwrap(),
+            );
+            push(ctx, &session, &update);
+            assert!(fixture.events.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn transit_redistributes_only_changed_multicast() {
+        let rt = Runtime::new().unwrap();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Transit);
+        let ctx = &fixture.ctx;
+        let session = publish(ctx);
+        let unchanged = vector(2, &["peer"]);
+        let announce: v3::Update = v3::MulticastUpdate::announce(
+            HashSet::from([vector(1, &["peer"]), unchanged.clone()]),
+        )
+        .into();
+
+        push(ctx, &session, &announce);
+        assert_redistributed(
+            &fixture.events,
+            &session,
+            announce.multicast.as_ref().unwrap(),
+        );
+        push(ctx, &session, &announce);
+        assert!(fixture.events.try_recv().is_err());
+
+        let rerouted = vector(1, &["far", "peer"]);
+        let mixed: v3::Update = v3::MulticastUpdate::announce(HashSet::from(
+            [rerouted.clone(), unchanged],
+        ))
+        .into();
+        push(ctx, &session, &mixed);
+        assert_redistributed(
+            &fixture.events,
+            &session,
+            &v3::MulticastUpdate::announce(HashSet::from([rerouted])),
+        );
+        push(ctx, &session, &mixed);
+        assert!(fixture.events.try_recv().is_err());
+
+        let missing: v3::Update =
+            v3::MulticastUpdate::withdraw(HashSet::from([vector(9, &[])]))
+                .into();
+        push(ctx, &session, &missing);
         assert!(fixture.events.try_recv().is_err());
     }
 }
