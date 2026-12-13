@@ -348,10 +348,19 @@ fn handle_msg(
     stats: &Arc<SessionStats>,
 ) {
     let version = match Version::try_from(msg.version) {
-        Ok(v) => v,
+        // The peer router is on a protocol version this router supports. Clamp
+        // the version to this router's current version. The min clamp is
+        // symmetric and will result in both routers being on the same version.
+        Ok(v) => v.min(Version::CURRENT),
+
+        // The peer router is on a protocol version beyond what this router
+        // supports. The highest common version is therefore this router's
+        // current version.
         Err(_) if msg.version > Version::CURRENT.into() => Version::CURRENT,
+
+        // The peer router is sending us a dead version. Log a warning and drop.
         Err(e) => {
-            err!(ctx.log, ctx.config.if_name, "dead protocol version: {e}");
+            wrn!(ctx.log, ctx.config.if_name, "dead protocol version: {e}");
             return;
         }
     };

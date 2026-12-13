@@ -6,9 +6,11 @@ edition = "2024"
 [dependencies]
 client-common.workspace = true
 anyhow.workspace = true
-clap.workspace = true
-tokio.workspace = true
-reqwest.workspace = true
+thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
+clap.workspace = true
+tokio.workspace = true
+omicron-zone-package = "0.12"
 toml_edit.workspace = true
+octocrab = { version = "0.55", default-features = false, features = ["default-client", "rustls", "rustls-ring"] }

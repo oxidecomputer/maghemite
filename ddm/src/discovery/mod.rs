@@ -113,6 +113,8 @@ pub(crate) use runtime::handler;
     Debug,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     num_enum::TryFromPrimitive,
     num_enum::IntoPrimitive,
 )]
@@ -123,6 +125,7 @@ pub enum Version {
 }
 
 impl Version {
+    /// The protocol version this router solicits and clamps peer versions to.
     pub const CURRENT: Self = Self::V3;
 }
 

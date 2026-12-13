@@ -453,9 +453,9 @@ async fn test_trio_v3() -> Result<()> {
     test_trio(false).await
 }
 
-// Trio test with s2 run as the maghemite version from the last Omicron
-// release. This is to ensure the main maghemite branch is compatible with
-// the most recent omicron release.
+// Trio test with s2 run as the maghemite version from the last Omicron release.
+// This is to ensure the main maghemite branch interoperates with the most
+// recent omicron release.
 #[tokio::test]
 async fn test_trio_last_release() -> Result<()> {
     test_trio(true).await

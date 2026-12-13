@@ -58,8 +58,8 @@
       "groupName": "http"
     },
     {
-      "description": "After an Oxide release, point the ddm-*-prev test dependencies at the maghemite commit it shipped.",
-      "matchDepNames": ["oxide-release"],
+      "description": "After an omicron release, point the ddm-*-prev test dependencies at the maghemite commit it shipped.",
+      "matchDepNames": ["last-omicron-release"],
       "postUpgradeTasks": {
         "commands": ["tools/renovate-post-upgrade.sh"],
         "fileFilters": [
@@ -73,7 +73,7 @@
       }
     },
     {
-      "description": "The ddm-*-prev test dependencies follow the oxide-release rule above.",
+      "description": "The ddm-*-prev test dependencies follow the last-omicron-release rule above.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["https://github.com/oxidecomputer/maghemite"],
       "enabled": false
@@ -91,11 +91,11 @@
   },
   "customManagers": [
     {
-      "description": "The last shipped Oxide release, which the ddm-*-prev test dependencies follow.",
+      "description": "The last shipped omicron release, read from .github/renovate-last-omicron-release.toml.",
       "customType": "regex",
-      "managerFilePatterns": ["/^tests/Cargo\\.toml$/"],
-      "matchStrings": ["# oxide-release: (?<currentValue>\\d+)\\n"],
-      "depNameTemplate": "oxide-release",
+      "managerFilePatterns": ["/^\\.github/renovate-last-omicron-release\\.toml$/"],
+      "matchStrings": ["release = (?<currentValue>\\d+)"],
+      "depNameTemplate": "last-omicron-release",
       "datasourceTemplate": "custom.oxide-release",
       "versioningTemplate": "regex:^(?<major>\\d+)$"
     }

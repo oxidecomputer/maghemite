@@ -4,178 +4,187 @@
 //
 // Copyright 2026 Oxide Computer Company
 
-//! Point the ddm-*-prev test dependencies at the maghemite commit that the
+//! Point the `ddm-*-prev` test dependencies at the maghemite commit that the
 //! last shipped Oxide release used.
 //!
-//! Renovate bumps the `# oxide-release: N` marker in tests/Cargo.toml from the
-//! release notes (see .github/renovate.json), then runs this through
-//! tools/renovate-post-upgrade.sh. The commit comes from omicron's
-//! package-manifest.toml at the release's final candidate tag.
+//! Renovate bumps the release in .github/renovate-last-omicron-release.toml
+//! from public release notes (see .github/renovate.json), then runs this xtask
+//! through tools/renovate-post-upgrade.sh. The release's maghemite commit comes
+//! from omicron's package-manifest.toml at its final candidate tag.
 
-use anyhow::{Context, Result, ensure};
 use client_common::println_nopipe;
+use octocrab::Octocrab;
+use omicron_zone_package::config::{self as package_config, PackageName};
+use omicron_zone_package::package::PackageSource;
 use serde::Deserialize;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus};
 use toml_edit::{DocumentMut, Value};
 
-const OMICRON: &str = "https://github.com/oxidecomputer/omicron";
-const MAGHEMITE: &str = "https://github.com/oxidecomputer/maghemite";
+const OWNER: &str = "oxidecomputer";
+const OMICRON: &str = "omicron";
+const MG_DDM: PackageName = PackageName::new_const("mg-ddm");
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+const RELEASE_FILE: &str = ".github/renovate-last-omicron-release.toml";
 const MANIFEST: &str = "tests/Cargo.toml";
-const MARKER: &str = "# oxide-release: ";
 const PREV_DEPS: [&str; 2] =
     ["ddm-admin-client-prev", "ddm-api-types-versions-prev"];
 
-/// The parts of omicron's package-manifest.toml we read. Deserialization
-/// fails if mg-ddm is missing or is no longer a prebuilt maghemite package.
-#[derive(Deserialize)]
-struct PackageManifest {
-    package: Packages,
-}
-
-#[derive(Deserialize)]
-struct Packages {
-    #[serde(rename = "mg-ddm")]
-    mg_ddm: Package,
-}
-
-#[derive(Deserialize)]
-struct Package {
-    source: Source,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum Source {
-    Prebuilt { repo: String, commit: String },
-}
-
-pub async fn run() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("xtask has no parent directory")?;
+/// Run the pre-release xtask. This determines what maghemite commit the last
+/// Omicron release used and updates `ddm-*-prev` dependencies in
+/// tests/Cargo.toml accordingly.
+pub async fn run() -> Result<(), Error> {
+    // Read the current tests cargo manifest.
+    let root = Path::new(ROOT);
     let path = root.join(MANIFEST);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(Error::ReadManifest)?;
 
-    let release = release_marker(&text)?;
-    let tag = final_candidate(release)?;
-    let commit = shipped_commit(&tag).await?;
+    // Determine the maghemite commit used in the last omicron release.
+    let LastRelease { release } = toml::from_str(
+        &std::fs::read_to_string(root.join(RELEASE_FILE))
+            .map_err(Error::ReadRelease)?,
+    )?;
+    let gh = octocrab::instance();
+    let tag = omicron_rc_tag(&gh, release).await?;
+    let commit = shipped_maghemite_commit(&gh, &tag).await?;
     println_nopipe!(
         "Oxide release {release} ({tag}) shipped maghemite {commit}"
     );
 
-    let mut doc: DocumentMut = text
-        .parse()
-        .with_context(|| format!("parsing {MANIFEST}"))?;
-    set_revs(&mut doc, &commit)?;
-    std::fs::write(&path, doc.to_string())
-        .with_context(|| format!("writing {}", path.display()))?;
+    // Update the tests cargo manifest if necessary.
+    let mut doc: DocumentMut = text.parse()?;
+    if !set_revs(&mut doc, &commit)? {
+        println_nopipe!("{MANIFEST} is up to date");
+        return Ok(());
+    }
+    std::fs::write(&path, doc.to_string()).map_err(Error::WriteManifest)?;
 
-    // Re-resolve the lockfile for the new revs without updating anything
-    // else.
+    // Run a cargo check on the new dep. This will also update the lockfile for
+    // us.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
-        .args(["metadata", "--format-version", "1"])
+        .args(["check", "-p", "mg-tests", "--tests"])
         .current_dir(root)
-        .stdout(Stdio::null())
         .status()
-        .context("running cargo metadata")?;
-    ensure!(status.success(), "cargo metadata failed: {status}");
+        .map_err(Error::CargoSpawn)?;
+    if !status.success() {
+        return Err(Error::CargoFailed(status));
+    }
     Ok(())
-}
-
-/// The release number from the single `# oxide-release: N` line.
-fn release_marker(text: &str) -> Result<u32> {
-    let markers: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix(MARKER))
-        .collect();
-    let [n] = markers[..] else {
-        anyhow::bail!(
-            "expected one `{MARKER}N` line in {MANIFEST}, found {}",
-            markers.len()
-        );
-    };
-    n.trim()
-        .parse()
-        .with_context(|| format!("bad oxide-release marker {n:?}"))
 }
 
 /// The release's final candidate tag, e.g. rel/v23/rc1 when rc0 and rc1
 /// exist.
-fn final_candidate(release: u32) -> Result<String> {
+async fn omicron_rc_tag(gh: &Octocrab, release: u32) -> Result<String, Error> {
     let prefix = format!("refs/tags/rel/v{release}/rc");
-    let out = Command::new("git")
-        .args(["ls-remote", "--tags", "--refs", OMICRON])
-        .arg(format!("rel/v{release}/rc*"))
-        .output()
-        .context("running git ls-remote")?;
-    ensure!(
-        out.status.success(),
-        "git ls-remote {OMICRON} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let rc = String::from_utf8(out.stdout)
-        .context("git ls-remote output is not UTF-8")?
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .filter_map(|(_, r)| r.strip_prefix(&prefix)?.parse::<u32>().ok())
+    let refs = gh.git(OWNER, OMICRON).list_matching_refs(&prefix).await?;
+    let rc = refs
+        .iter()
+        .filter_map(|r| r.ref_field.strip_prefix(&prefix)?.parse::<u32>().ok())
         .max()
-        .with_context(|| format!("no omicron tag rel/v{release}/rc*"))?;
+        .ok_or(Error::NoCandidate(release))?;
     Ok(format!("rel/v{release}/rc{rc}"))
 }
 
 /// The maghemite commit that omicron's mg-ddm package uses at `tag`.
-async fn shipped_commit(tag: &str) -> Result<String> {
-    let url = format!(
-        "https://raw.githubusercontent.com/oxidecomputer/omicron/{tag}/\
-         package-manifest.toml"
-    );
-    let text = reqwest::get(&url)
-        .await
-        .and_then(|r| r.error_for_status())
-        .with_context(|| format!("fetching {url}"))?
-        .text()
-        .await
-        .with_context(|| format!("reading {url}"))?;
-    let manifest: PackageManifest = toml::from_str(&text)
-        .with_context(|| format!("parsing package-manifest.toml at {tag}"))?;
-    let Source::Prebuilt { repo, commit } = manifest.package.mg_ddm.source;
-    ensure!(repo == "maghemite", "mg-ddm at {tag} comes from {repo:?}");
-    ensure!(
-        commit.len() == 40
-            && commit
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "mg-ddm at {tag} has malformed commit {commit:?}"
-    );
-    Ok(commit)
+async fn shipped_maghemite_commit(
+    gh: &Octocrab,
+    tag: &str,
+) -> Result<String, Error> {
+    let text = gh
+        .repos(OWNER, OMICRON)
+        .get_content()
+        .path("package-manifest.toml")
+        .r#ref(tag)
+        .send()
+        .await?
+        .take_items()
+        .into_iter()
+        .next()
+        .and_then(|c| c.decoded_content())
+        .ok_or_else(|| Error::NoPackageManifest(tag.into()))?;
+    let manifest = package_config::parse_manifest(&text)?;
+    let package = manifest
+        .packages
+        .get(&MG_DDM)
+        .ok_or_else(|| Error::NoMgDdm(tag.into()))?;
+    let PackageSource::Prebuilt { commit, .. } = &package.source else {
+        return Err(Error::NotPrebuilt(tag.into()));
+    };
+    Ok(commit.clone())
 }
 
-/// Set `rev` on each ddm-*-prev dependency, keeping the file's formatting.
-fn set_revs(doc: &mut DocumentMut, commit: &str) -> Result<()> {
+/// Set `rev` on each `ddm-*-prev` dependency, keeping the file's formatting.
+/// Returns whether any rev changed.
+fn set_revs(doc: &mut DocumentMut, commit: &str) -> Result<bool, Error> {
     let deps = doc
         .get_mut("dependencies")
         .and_then(|d| d.as_table_like_mut())
-        .with_context(|| format!("{MANIFEST} has no [dependencies]"))?;
+        .ok_or(Error::NoDependencies)?;
+    let mut changed = false;
     for name in PREV_DEPS {
         let dep = deps
             .get_mut(name)
             .and_then(|d| d.as_table_like_mut())
-            .with_context(|| format!("no {name} table in {MANIFEST}"))?;
-        let git = dep.get("git").and_then(|g| g.as_str());
-        ensure!(
-            git == Some(MAGHEMITE),
-            "{name} is not a git dependency on {MAGHEMITE}"
-        );
+            .ok_or(Error::NoDependency(name))?;
         let rev = dep
             .get_mut("rev")
             .and_then(|r| r.as_value_mut())
-            .with_context(|| format!("{name} has no rev"))?;
+            .ok_or(Error::NoRev(name))?;
+        if rev.as_str() == Some(commit) {
+            continue;
+        }
         let decor = rev.decor().clone();
         *rev = Value::from(commit);
         *rev.decor_mut() = decor;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
+}
+
+/// The contents of `RELEASE_FILE`.
+#[derive(Deserialize)]
+struct LastRelease {
+    release: u32,
+}
+
+/// Errors that can be encountered when updating `ddm-*-prev` dependencies.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reading {MANIFEST}: {0}")]
+    ReadManifest(std::io::Error),
+    #[error("writing {MANIFEST}: {0}")]
+    WriteManifest(std::io::Error),
+    #[error("parsing {MANIFEST}: {0}")]
+    ParseManifest(#[from] toml_edit::TomlError),
+    #[error("{MANIFEST} has no [dependencies]")]
+    NoDependencies,
+    #[error("{MANIFEST} has no {0} dependency table")]
+    NoDependency(&'static str),
+    #[error("{0} has no rev")]
+    NoRev(&'static str),
+
+    #[error("reading {RELEASE_FILE}: {0}")]
+    ReadRelease(std::io::Error),
+    #[error("parsing {RELEASE_FILE}: {0}")]
+    ParseRelease(#[from] toml::de::Error),
+
+    #[error("GitHub API: {0}")]
+    GitHub(#[from] octocrab::Error),
+    #[error("no omicron tag rel/v{0}/rc*")]
+    NoCandidate(u32),
+
+    #[error("parsing omicron package-manifest.toml: {0}")]
+    ParsePackageManifest(#[from] package_config::ParseError),
+    #[error("no omicron package-manifest.toml at {0}")]
+    NoPackageManifest(String),
+    #[error("omicron package-manifest.toml at {0} has no mg-ddm package")]
+    NoMgDdm(String),
+    #[error("mg-ddm at {0} is not a prebuilt package")]
+    NotPrebuilt(String),
+
+    #[error("running cargo check: {0}")]
+    CargoSpawn(std::io::Error),
+    #[error("cargo check of mg-tests failed: {0}")]
+    CargoFailed(ExitStatus),
 }

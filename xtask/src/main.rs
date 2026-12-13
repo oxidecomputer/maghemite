@@ -22,9 +22,8 @@ struct Xtasks {
 enum XtaskCommands {
     /// Manage OpenAPI documents
     Openapi(Box<external::External>),
-    /// Point the ddm-*-prev test dependencies at the maghemite commit that
-    /// the last shipped Oxide release used (run by Renovate)
-    RenovatePrevRelease,
+    /// Update ddm-*-prev test deps to point at last omicron release version.
+    UpdatePrevRelease,
 }
 
 #[expect(
@@ -38,7 +37,9 @@ async fn main() {
     if let Err(e) = match task.subcommand {
         XtaskCommands::Openapi(external) => (*external)
             .exec_bin("maghemite-dropshot-apis", "maghemite-dropshot-apis"),
-        XtaskCommands::RenovatePrevRelease => prev_release::run().await,
+        XtaskCommands::UpdatePrevRelease => {
+            prev_release::run().await.map_err(Into::into)
+        }
     } {
         eprintln_nopipe!("failed: {e}");
         std::process::exit(-1);

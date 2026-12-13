@@ -7,15 +7,11 @@ edition = "2024"
 client-common.workspace = true
 zone = { git = "https://github.com/oxidecomputer/zone" }
 ddm-admin-client = { path = "../ddm-admin-client" }
-# The admin client and API types from the last shipped Oxide release, for
-# driving routers running that release, whose admin API predates ours.
-# Renovate bumps oxide-release from the release notes, then
-# tools/renovate-post-upgrade.sh sets both revs to the maghemite commit that
-# release shipped. test-ddm-common.sh downloads ddmd at the same commit.
-# oxide-release: 23
+ddm-api-types-versions.workspace = true
+
+# ddm client from last Oxide release. Managed by renovate.
 ddm-admin-client-prev = { package = "ddm-admin-client", git = "https://github.com/oxidecomputer/maghemite", rev = "fc9563cea463926d1a7f57b9c920044246cc8b63" }
 ddm-api-types-versions-prev = { package = "ddm-api-types-versions", git = "https://github.com/oxidecomputer/maghemite", rev = "fc9563cea463926d1a7f57b9c920044246cc8b63" }
-ddm-api-types-versions.workspace = true
 
 anyhow.workspace = true
 slog.workspace = true
