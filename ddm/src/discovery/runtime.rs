@@ -353,10 +353,26 @@ fn handle_msg(
         // symmetric and will result in both routers being on the same version.
         Ok(v) => v.min(Version::CURRENT),
 
-        // The peer router is on a protocol version beyond what this router
-        // supports. The highest common version is therefore this router's
-        // current version.
-        Err(_) if msg.version > Version::CURRENT.into() => Version::CURRENT,
+        Err(_) if msg.version > Version::CURRENT.into() => {
+            if msg.is_advertisement() {
+                // Advertisements are always responses to solicitations. If
+                // we are here it means the peer has ignored the version in
+                // our solicitation.
+                wrn!(
+                    ctx.log,
+                    ctx.config.if_name,
+                    "protocol error: advertisement version {} > {}",
+                    msg.version,
+                    u8::from(Version::CURRENT),
+                );
+                return;
+            } else {
+                // The peer router is on a protocol version beyond what this
+                // router supports. The highest common version is therefore this
+                // router's current version.
+                Version::CURRENT
+            }
+        }
 
         // The peer router is sending us a dead version. Log a warning and drop.
         Err(e) => {

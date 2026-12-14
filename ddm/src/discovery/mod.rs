@@ -95,9 +95,12 @@
 //! server router and 1 for a transit routers. The fourth byte is a hostname
 //! length followed directly by a hostname of up to 255 bytes in length.
 //!
-//! Version convergence follows a simple model. A peer at version N+1 that
-//! receives a solicitation at N will advertise its version as N. That way every
-//! router communicates with its peer using a protocol the peer understands.
+//! Version convergence follows a simple model. A peer at a version greater than
+//! N that receives a solicitation at N will advertise its version as N. That
+//! way every router communicates with its peer using a protocol the peer
+//! understands. A peer at version N that receives an advertisement with a
+//! version greater than N drops it as a protocol error, as advertisements are
+//! always responses to a versioned solicitation.
 
 use thiserror::Error;
 
