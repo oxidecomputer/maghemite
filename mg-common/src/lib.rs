@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod log;
+pub mod network;
 pub mod nexus;
 pub mod smf;
 pub mod stats;

@@ -249,6 +249,7 @@ mod tests {
         HttpResponseUpdatedNoContent, RequestContext, ServerBuilder,
         UntypedBody, endpoint,
     };
+    use mg_common::lock;
     use mg_common::tfport::TfportError;
     use pretty_assertions::assert_eq;
     use std::collections::HashSet;
@@ -267,7 +268,7 @@ mod tests {
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         let update = serde_json::from_slice(body.as_bytes())
             .map_err(|err| HttpError::for_bad_request(None, err.to_string()))?;
-        rqctx.context().lock().unwrap().push(update);
+        lock!(rqctx.context()).push(update);
         Ok(HttpResponseUpdatedNoContent())
     }
 
@@ -278,10 +279,7 @@ mod tests {
     async fn list_ipv6_routes(
         rqctx: RequestContext<Mutex<Vec<Ipv6RouteUpdate>>>,
     ) -> Result<HttpResponseOk<serde_json::Value>, HttpError> {
-        let items: Vec<_> = rqctx
-            .context()
-            .lock()
-            .unwrap()
+        let items: Vec<_> = lock!(rqctx.context())
             .iter()
             .map(|u| serde_json::json!({ "cidr": u.cidr, "targets": [u.target] }))
             .collect();
@@ -331,7 +329,7 @@ mod tests {
             .await
             .expect("installing underlay routes timed out");
         {
-            let updates = server.app_private().lock().unwrap();
+            let updates = lock!(server.app_private());
             assert_eq!(updates.len(), desired.len(), "{updates:?}");
             let update = updates.iter().find(|u| u.cidr == dest).unwrap();
             assert_eq!(update.target.port_id.to_string(), "qsfp7");

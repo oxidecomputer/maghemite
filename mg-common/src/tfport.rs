@@ -15,6 +15,7 @@
 //!
 //! [VLAN naming]: https://github.com/oxidecomputer/dendrite/blob/ec3d83e5c6b59a8938efc0835be51e88fb6cc406/uplinkd/src/main.rs#L260-L265
 
+use crate::network::{VlanError, validate_vlan};
 use dpd_client::types;
 use dpd_client::types::error::ConversionError;
 
@@ -37,6 +38,12 @@ pub enum TfportError {
     InvalidLink { name: String, link: String },
     #[error("{name} has invalid vlan {vlan}")]
     InvalidVlan { name: String, vlan: String },
+    #[error("{name} has out-of-range vlan")]
+    VlanOutOfRange {
+        name: String,
+        #[source]
+        err: VlanError,
+    },
     #[error("bad qsfp port name {port_name}")]
     InvalidQsfpPortName {
         port_name: String,
@@ -151,10 +158,17 @@ fn parse_tfport_name(name: &str) -> Result<TfportName, TfportError> {
     // remainder, rejected by the parse op below.
     let vlan = vlan
         .map(|vlan| {
-            parse_number::<u16>(vlan).ok_or_else(|| TfportError::InvalidVlan {
+            let id = parse_number::<u16>(vlan).ok_or_else(|| {
+                TfportError::InvalidVlan {
+                    name: name.to_string(),
+                    vlan: vlan.to_string(),
+                }
+            })?;
+            validate_vlan(id).map_err(|err| TfportError::VlanOutOfRange {
                 name: name.to_string(),
-                vlan: vlan.to_string(),
-            })
+                err,
+            })?;
+            Ok(id)
         })
         .transpose()?;
 
@@ -281,14 +295,17 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_tfport_name("tfportrear0_0.0").unwrap(),
+            parse_tfport_name("tfportrear0_0.4094").unwrap(),
             TfportName {
                 kind: TfportKind::Rear,
                 port: 0,
                 link: 0,
-                vlan: Some(0),
+                vlan: Some(4094),
             }
         );
+        assert!(parse_tfport_name("tfportrear0_0.0").is_err());
+        assert!(parse_tfport_name("tfportrear0_0.4095").is_err());
+        assert!(parse_tfport_name("tfportrear0_0.65535").is_err());
         assert!(parse_tfport_name("tfportqsfp010_0").is_err());
         assert!(parse_tfport_name("tfportqsfp10_00").is_err());
         assert!(parse_tfport_name("tfportqsfp10_0.0100").is_err());
@@ -377,7 +394,7 @@ mod tests {
             is_rear in any::<bool>(),
             port in any::<u8>(),
             link in any::<u8>(),
-            vlan in proptest::option::of(any::<u16>()),
+            vlan in proptest::option::of(1u16..=4094),
         ) {
             let kind =
                 if is_rear { TfportKind::Rear } else { TfportKind::Qsfp };
