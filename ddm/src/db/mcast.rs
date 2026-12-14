@@ -201,7 +201,7 @@ fn find_nexthop(
 }
 
 impl ImportedMulticast {
-    fn routes(&self) -> impl Iterator<Item = &MulticastRoute> {
+    pub(crate) fn routes(&self) -> impl Iterator<Item = &MulticastRoute> {
         self.0.values().flatten()
     }
 

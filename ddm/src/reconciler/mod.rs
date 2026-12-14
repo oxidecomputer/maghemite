@@ -6,7 +6,9 @@
 //! [`crate::server_reconciler`] tasks, which converge the forwarding
 //! dataplane onto the desired state held in the [`Db`] using the platform
 //! backends in `ddm-lower`. They wake on every database change and on a
-//! periodic timer, then apply the full desired state idempotently.
+//! periodic timer, then apply the full desired state idempotently. The
+//! transit reconciler's multicast half also retries pending groups on a
+//! shorter timer.
 //!
 //! Each router kind has its own reconciler: transit routers program the
 //! switch ASIC through dendrite and server routers program the illumos
@@ -14,11 +16,14 @@
 //! reconciler handles them; transits keep tunnel routes in the RIB for
 //! redistribution.
 
+use crate::db::MulticastData;
+use ddm_lower::dendrite::DesiredMemberInterfaces;
 use ddm_lower::{InterfaceName, Route};
 use derive_more::Display;
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod mcast;
 mod server;
 mod transit;
 
@@ -48,6 +53,23 @@ pub(crate) fn desired_underlay(
             ifname: InterfaceName::new(r.ifname.clone()),
         })
         .collect()
+}
+
+/// The underlay groups and interfaces implied by a [`MulticastData`] snapshot.
+///
+/// Each imported route contributes the interface its advertising peer was
+/// discovered on.
+pub(crate) fn desired_mcast_interfaces(
+    data: &MulticastData,
+) -> DesiredMemberInterfaces {
+    let mut desired = DesiredMemberInterfaces::new();
+    for route in data.imported_mcast.routes() {
+        desired
+            .entry(route.destination.underlay_group)
+            .or_default()
+            .insert(InterfaceName::new(route.ifname.clone()));
+    }
+    desired
 }
 
 // Did the database change trigger a watch notification or did we reach a

@@ -200,19 +200,28 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
                     format!("create dpd client for {}", args.dendrite_addr)
                 })?,
         };
+        let ddm_client = mg_lower::new_ddm_client(&log, args.ddm_addr)
+            .with_context(|| {
+                format!("create ddm client for {}", args.ddm_addr)
+            })?;
         let ddm = mg_lower::ProductionDdm {
-            client: mg_lower::new_ddm_client(&log, args.ddm_addr)
-                .with_context(|| {
-                    format!("create ddm client for {}", args.ddm_addr)
-                })?,
+            client: ddm_client.clone(),
         };
         let sw = mg_lower::ProductionSwitchZone {};
-        Builder::new()
-            .name("mg-lower".to_string())
-            .spawn(move || {
-                mg_lower::run(ctx.tep, db, log, stats, rt, &dpd, &ddm, &sw);
-            })
-            .context("start mg-lower thread")?;
+        let backends = mg_lower::Backends { dpd, ddm, sw };
+        mg_lower::spawn(
+            ctx.tep,
+            db.clone(),
+            log.clone(),
+            stats,
+            rt.clone(),
+            backends,
+        )
+        .context("start mg-lower thread")?;
+
+        let ddm = mg_lower::ProductionDdm { client: ddm_client };
+        mg_lower::mrib::spawn(db, log, rt, ddm)
+            .context("start mg-lower mrib thread")?;
     }
 
     start_bgp_routers(

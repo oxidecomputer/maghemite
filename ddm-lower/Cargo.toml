@@ -7,6 +7,8 @@ edition = "2024"
 derive_more.workspace = true
 ddm-api-types.workspace = true
 dpd-client.workspace = true
+dpd-types-versions.workspace = true
+futures.workspace = true
 libc.workspace = true
 oxnet.workspace = true
 reqwest.workspace = true
@@ -26,6 +28,11 @@ oxide-vpc = { workspace = true, optional = true }
 [dev-dependencies]
 util.workspace = true
 pretty_assertions.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 
 [features]
 default = ["backend"]

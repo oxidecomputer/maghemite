@@ -17,6 +17,10 @@ use slog_error_chain::SlogInlineError;
 use std::collections::HashSet;
 use std::net::SocketAddrV6;
 
+mod mcast;
+
+pub use mcast::{DesiredMemberInterfaces, McastMembershipState};
+
 const DDM_DPD_TAG: &str = "ddmd";
 
 #[derive(thiserror::Error, Debug, SlogInlineError)]
