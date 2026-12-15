@@ -9,7 +9,8 @@ use crate::{
 };
 #[cfg(target_os = "illumos")]
 use dpd_client::Client as DpdClient;
-use dpd_client::types::{self, LinkState, Route};
+use dpd_client::LinkState;
+use dpd_client::types::{self, Route};
 use mg_api_types::rdb::path::Path;
 use oxnet::IpNet;
 use slog::Logger;
