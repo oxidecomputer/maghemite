@@ -5,7 +5,7 @@
 //! The reconciler for server routers, which programs the illumos kernel and
 //! OPTE. See [`crate::reconciler`] for the overall design.
 
-use crate::db::{Db, DbData, effective_route_set};
+use crate::db::{Db, UnicastDbData, effective_route_set};
 use crate::reconciler::{
     RECONCILE_INTERVAL, ReconcilerTrigger, desired_underlay,
 };
@@ -23,7 +23,7 @@ use tokio::time::MissedTickBehavior;
 /// Also used as the pseudo interface name for OPTE tunnel route operations.
 const LOG_TAG: &str = "server_reconciler";
 
-/// The dataplane state implied by a [`DbData`] snapshot on a server router.
+/// The desired underlay and tunnel routes from a [`UnicastDbData`] snapshot.
 #[derive(Default, Clone)]
 struct Desired {
     underlay: HashSet<Route>,
@@ -31,7 +31,7 @@ struct Desired {
 }
 
 impl Desired {
-    fn new(data: &DbData) -> Self {
+    fn new(data: &UnicastDbData) -> Self {
         Self {
             underlay: desired_underlay(&data.imported),
             tunnel: effective_route_set(&data.imported_tunnel)

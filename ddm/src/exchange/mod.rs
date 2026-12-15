@@ -57,7 +57,4 @@ pub enum ExchangeError {
 
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
-
-    #[error("multicast update is {size} bytes, limit is {limit}")]
-    MulticastUpdateTooLarge { size: usize, limit: usize },
 }

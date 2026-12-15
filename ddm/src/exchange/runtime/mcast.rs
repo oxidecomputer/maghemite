@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
-use ddm_api_types::db::{MulticastRoute, RouterKind};
+use ddm_api_types::db::MulticastRoute;
 use ddm_protocol::v3::{
     MulticastDestination, MulticastPathVector, MulticastUpdate,
 };
@@ -16,7 +17,7 @@ use super::{ExchangeHandlerContext, send_update};
 use crate::db::{MulticastImportSource, MulticastRibUpdate};
 use crate::exchange::ExchangeError;
 use crate::sm::{Config, PeerIdentity, SmContext};
-use crate::{dbg, trc};
+use crate::{dbg, wrn};
 
 pub(crate) fn announce_multicast(
     ctx: &SmContext,
@@ -45,34 +46,32 @@ pub(crate) fn withdraw_multicast(
 pub(super) fn collect_multicast(
     ctx: &ExchangeHandlerContext,
 ) -> HashSet<MulticastPathVector> {
-    let mut multicast = HashSet::new();
-    let router_id = &ctx.ctx.router_id;
-
-    if ctx.ctx.config.kind == RouterKind::Transit {
-        multicast.extend(
-            ctx.ctx
-                .db
-                .shortest_path_mcast(&ctx.peer.hostname)
-                .into_iter()
-                .map(|route| {
-                    let mut path = route.path;
-                    path.push(router_id.clone());
-                    MulticastPathVector {
-                        destination: route.destination,
-                        path,
-                    }
-                }),
-        );
+    let db = &ctx.ctx.db;
+    if let Some(router_id) = ctx.ctx.mcast_path_element() {
+        // Servers announce groups with an empty path. We use the nexthop
+        // and interface to exclude the requesting server's own routes.
+        //
+        // For example, if only servers B and C announce a group to transit
+        // router T0, T0 keeps both nexthops. A pull by server A returns one path
+        // for the group, [T0]. If B withdraws, A still gets [T0] and C
+        // gets no route for the group.
+        let peer = ctx.peer.mcast_peer(&ctx.ctx.config.if_name);
+        db.snapshot_all_mcast_paths(peer)
+            .into_iter()
+            .map(|(destination, mut path)| {
+                path.push(router_id.to_owned());
+                MulticastPathVector { destination, path }
+            })
+            .collect()
+    } else {
+        db.originated_mcast()
+            .into_iter()
+            .map(|destination| MulticastPathVector {
+                destination,
+                path: Vec::new(),
+            })
+            .collect()
     }
-
-    multicast.extend(ctx.ctx.db.originated_mcast().into_iter().map(
-        |destination| MulticastPathVector {
-            destination,
-            path: vec![router_id.clone()],
-        },
-    ));
-
-    multicast
 }
 
 pub(super) fn handle_multicast_update(
@@ -134,51 +133,52 @@ fn partition_multicast_update(
     };
 
     let sans_loops = update.break_loops(router_id);
-    let mut shortest: HashMap<MulticastDestination, &[String]> = HashMap::new();
+    let mut announced: HashMap<MulticastDestination, &[String]> =
+        HashMap::new();
+    let mut dupes = 0;
     for pv in &sans_loops.announce {
-        let candidate = pv.path.as_slice();
-        shortest
-            .entry(pv.destination)
-            .and_modify(|path| {
-                if (candidate.len(), candidate) < (path.len(), *path) {
-                    *path = candidate;
+        let path = pv.path.as_slice();
+        match announced.entry(pv.destination) {
+            Entry::Vacant(entry) => {
+                entry.insert(path);
+            }
+            Entry::Occupied(mut entry) => {
+                if path < *entry.get() {
+                    entry.insert(path);
                 }
-            })
-            .or_insert(candidate);
+                dupes += 1;
+            }
+        }
+    }
+
+    if dupes > 0 {
+        wrn!(
+            log,
+            if_name,
+            "keeping one path per group via {peer_addr}, dropped {dupes} \
+             duplicate paths",
+        );
     }
 
     let looped = update
         .announce
         .difference(&sans_loops.announce)
-        .filter(|pv| !shortest.contains_key(&pv.destination))
+        .filter(|pv| !announced.contains_key(&pv.destination))
         .map(|pv| {
             dbg!(
                 log,
                 if_name,
                 "loop detected: dropping multicast announcement for {} via \
-                 {peer_addr} (path length {})",
+                 {peer_addr} (path {:?})",
                 pv.destination.key,
-                pv.path.len(),
+                pv.path,
             );
             pv.destination
         });
-    let withdrawn = update.withdraw.iter().filter_map(|pv| {
-        if pv.path.iter().any(|id| id == router_id) {
-            trc!(
-                log,
-                if_name,
-                "loop detected: dropping multicast withdraw for {} \
-                 (path length {})",
-                pv.destination.key,
-                pv.path.len(),
-            );
-            return None;
-        }
-        Some(pv.destination)
-    });
+    let withdrawn = update.withdraw.iter().map(|pv| pv.destination);
     let removed_destinations: HashSet<_> = looped.chain(withdrawn).collect();
 
-    let import = shortest
+    let import = announced
         .into_iter()
         .filter(|(destination, _)| !removed_destinations.contains(destination))
         .map(|(destination, path)| route(destination, path.to_vec()))
@@ -196,6 +196,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::net::Ipv6Addr;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
@@ -213,19 +214,23 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::super::{
-        ExchangeHandlerContext, PULL_MULTICAST_SECTIONS_QUERY, PullOutcome,
-        PullQuery, PullSections, api_description, decode_v3_pull, handle_push,
-        handle_update, import_pull,
+        ExchangeHandlerContext, MAX_EXCHANGE_BODY_BYTES,
+        PULL_MULTICAST_SECTIONS_QUERY, PullOutcome, PullQuery, PullSections,
+        api_description, decode_v3_pull, handle_push, handle_update,
+        import_pull, send_update_v3,
     };
-    use super::partition_multicast_update;
+    use super::{collect_multicast, partition_multicast_update};
     use crate::db::{Db, MulticastImportSource, MulticastRibUpdate};
     use crate::discovery::Version;
+    use crate::exchange::{ExchangeError, refresh_multicast_update};
     use crate::sm::{
         Config, Event, ExchangeSession, Interface, InterfaceState, PeerEvent,
         PeerIdentity, SessionStats, SmContext,
     };
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    const B_ADDR: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xb);
+    const C_ADDR: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xc);
     const LOCAL: &str = "local";
 
     fn destination(last: u16) -> MulticastDestination {
@@ -335,29 +340,13 @@ mod tests {
     }
 
     #[test]
-    fn looped_withdraw_is_dropped() {
-        let mut update =
-            v3::MulticastUpdate::withdraw(HashSet::from([vector(
-                1,
-                &["a", LOCAL],
-            )]));
-        let (import, remove) = partition(&update);
-        assert!(import.is_empty());
-        assert!(remove.is_empty());
-
-        update.announce.insert(vector(1, &["a"]));
-        let (import, remove) = partition(&update);
-        assert_eq!(import, HashSet::from([route(1)]));
-        assert!(remove.is_empty());
-    }
-
-    #[test]
-    fn withdrawal_strips_path() {
+    fn withdrawal_ignores_path() {
         let update = v3::MulticastUpdate::withdraw(HashSet::from([vector(
             1,
-            &["a", "b"],
+            &["a", LOCAL],
         )]));
-        let (_import, remove) = partition(&update);
+        let (import, remove) = partition(&update);
+        assert!(import.is_empty());
         assert_eq!(remove, HashSet::from([route(1)]));
         assert!(remove.iter().next().unwrap().path.is_empty());
     }
@@ -454,7 +443,10 @@ mod tests {
             TestContext::new(
                 api_description().unwrap(),
                 Arc::new(Mutex::new(handler)),
-                &ConfigDropshot::default(),
+                &ConfigDropshot {
+                    default_request_body_max_bytes: MAX_EXCHANGE_BODY_BYTES,
+                    ..Default::default()
+                },
                 None,
                 self.ctx.log.clone(),
             )
@@ -529,6 +521,40 @@ mod tests {
         )
     }
 
+    fn transit_with_subscribers(
+        rt: &Runtime,
+        router_id: &str,
+    ) -> ExchangeHandlerContext {
+        let mut ctx = ExchangeFixture::new(rt, RouterKind::Transit).ctx;
+        ctx.router_id = router_id.into();
+        ctx.config.if_name = "to_a".into();
+        let routes =
+            [("to_b", B_ADDR), ("to_c", C_ADDR)].map(|(ifname, nexthop)| {
+                MulticastRoute {
+                    ifname: ifname.into(),
+                    nexthop,
+                    ..route(1)
+                }
+            });
+        ctx.db.update_imported_mcast(
+            MulticastRibUpdate {
+                import: &HashSet::from(routes),
+                remove: &HashSet::new(),
+                source: MulticastImportSource::Push,
+            },
+            || true,
+        );
+        ExchangeHandlerContext {
+            session: publish(&ctx),
+            ctx,
+            peer: PeerIdentity {
+                hostname: "A".into(),
+                kind: RouterKind::Server,
+                ..peer(Version::V3)
+            },
+        }
+    }
+
     fn push_v3(rt: &Runtime, server: &ExchangeServer, update: &v3::Update) {
         rt.block_on(async {
             tokio::time::timeout(
@@ -544,6 +570,134 @@ mod tests {
             .unwrap()
             .unwrap();
         });
+    }
+
+    #[test]
+    fn pulls_keep_transit_roots_independent() {
+        let rt = Runtime::new().unwrap();
+        let t0 = transit_with_subscribers(&rt, "T0");
+        let t1 = transit_with_subscribers(&rt, "T1");
+        let mut t0_to_c = t0.clone();
+        t0_to_c.ctx.config.if_name = "to_c".into();
+        t0_to_c.peer.hostname = "C".into();
+        t0_to_c.peer.addr = C_ADDR;
+        let mut t0_to_readdressed_c = t0_to_c.clone();
+        t0_to_readdressed_c.peer.addr = PEER;
+        let a0 = ExchangeFixture::new(&rt, RouterKind::Server).ctx;
+        let mut a1 = ExchangeFixture::new(&rt, RouterKind::Server).ctx;
+        a1.db = a0.db.clone();
+        a1.config.if_name = "test1".into();
+        let s0 = publish(&a0);
+        let s1 = publish(&a1);
+        let snap = |transit| v3::PullResponse {
+            multicast: Some(collect_multicast(transit)),
+            ..Default::default()
+        };
+        let paths = || {
+            a0.db
+                .imported_mcast()
+                .into_iter()
+                .map(|route| (route.ifname, route.path))
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        let via_t0 = HashSet::from([vector(1, &["T0"])]);
+        assert_eq!(collect_multicast(&t0), via_t0);
+        assert_eq!(collect_multicast(&t0_to_c), via_t0);
+        assert_eq!(pull(&a0, &s0, 0, snap(&t0)), PullOutcome::Done);
+        assert_eq!(pull(&a1, &s1, 0, snap(&t1)), PullOutcome::Done);
+        let both = BTreeMap::from([
+            ("test0".into(), vec!["T0".into()]),
+            ("test1".into(), vec!["T1".into()]),
+        ]);
+        assert_eq!(paths(), both);
+
+        t0.ctx.db.remove_nexthop_mcast(B_ADDR, "to_b");
+        assert_eq!(collect_multicast(&t0), via_t0);
+        assert!(collect_multicast(&t0_to_c).is_empty());
+        assert_eq!(collect_multicast(&t0_to_readdressed_c), via_t0);
+        assert_eq!(pull(&a0, &s0, 0, snap(&t0)), PullOutcome::Done);
+        assert_eq!(paths(), both);
+
+        t0.ctx.db.remove_nexthop_mcast(C_ADDR, "to_c");
+        assert_eq!(pull(&a0, &s0, 0, snap(&t0)), PullOutcome::Done);
+        assert_eq!(
+            paths(),
+            BTreeMap::from([("test1".into(), vec!["T1".into()])])
+        );
+    }
+
+    #[test]
+    fn refresh_agrees_with_pull() {
+        let rt = Runtime::new().unwrap();
+        let t0 = transit_with_subscribers(&rt, "T0");
+        let mut t0_to_c = t0.clone();
+        t0_to_c.ctx.config.if_name = "to_c".into();
+        t0_to_c.peer.hostname = "C".into();
+        t0_to_c.peer.addr = C_ADDR;
+        let refresh = |transit: &ExchangeHandlerContext, update| {
+            let paths = transit.ctx.db.snapshot_mcast_paths(
+                [&destination(1)],
+                transit.peer.mcast_peer(&transit.ctx.config.if_name),
+            );
+            refresh_multicast_update(
+                update,
+                &paths,
+                transit.ctx.mcast_path_element(),
+            )
+        };
+        let announce =
+            v3::MulticastUpdate::announce(HashSet::from([vector(1, &[])]));
+        let withdraw =
+            v3::MulticastUpdate::withdraw(HashSet::from([vector(1, &[])]));
+
+        assert_eq!(refresh(&t0, announce).announce, collect_multicast(&t0));
+
+        t0.ctx.db.remove_nexthop_mcast(B_ADDR, "to_b");
+        let for_a = refresh(&t0, withdraw.clone());
+        assert_eq!(for_a.announce, collect_multicast(&t0));
+        assert!(for_a.withdraw.is_empty());
+        let for_c = refresh(&t0_to_c, withdraw);
+        assert!(collect_multicast(&t0_to_c).is_empty());
+        assert!(for_c.announce.is_empty());
+        assert_eq!(for_c.withdraw, HashSet::from([vector(1, &[])]));
+    }
+
+    #[test]
+    fn v3_push_notifies_only_the_changed_watch() {
+        let rt = Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
+        let ctx = &fixture.ctx;
+        let server = fixture.server(publish(ctx), Version::V3);
+
+        // A multicast-only push shouldn't wake the unicast reconciler.
+        let mut unicast = ctx.db.watch();
+        let mut mcast = ctx.db.watch_mcast();
+
+        let (announce, route) = announcement();
+        push_v3(&rt, &server, &announce);
+        assert_eq!(ctx.db.imported_mcast(), HashSet::from([route]));
+        assert!(mcast.has_changed().unwrap());
+        assert!(!unicast.has_changed().unwrap());
+        mcast.mark_unchanged();
+
+        let prefix = v3::PathVector {
+            destination: "fd00:1::/64".parse().unwrap(),
+            path: vec!["peer".into()],
+        };
+        let underlay = v3::UnderlayUpdate::announce(HashSet::from([prefix]));
+        push_v3(&rt, &server, &underlay.into());
+        assert!(unicast.has_changed().unwrap());
+        assert_eq!(unicast.borrow_and_update().imported.len(), 1);
+        assert!(!mcast.has_changed().unwrap());
+
+        push_v3(&rt, &server, &withdrawal());
+        assert!(ctx.db.imported_mcast().is_empty());
+        assert!(mcast.has_changed().unwrap());
+        assert!(!unicast.has_changed().unwrap());
+
+        rt.block_on(server.teardown());
     }
 
     #[test]
@@ -615,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn multicast_push_to_v2_session_is_rejected_without_imports() {
+    fn multicast_push_to_v2_session_is_rejected() {
         let rt = Runtime::new().unwrap();
         let _guard = rt.enter();
         let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
@@ -623,21 +777,102 @@ mod tests {
         let server = fixture.server(session, Version::V2);
         let (update, _) = announcement();
 
-        let error = rt.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                server.client_testctx.make_request_error_body(
-                    Method::PUT,
-                    "/v3/push",
-                    update,
-                    StatusCode::BAD_REQUEST,
-                ),
-            )
-            .await
-            .unwrap()
-        });
-        assert_eq!(error.message, "multicast exchange requires a V3 peer");
+        let uri = format!("http://{}/v3/push", server.server.local_addr());
+        let error = send_update_v3(
+            &fixture.ctx,
+            fixture.ctx.config.clone(),
+            update,
+            uri,
+            fixture.ctx.rt.clone(),
+            fixture.ctx.log.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ExchangeError::Http(StatusCode::CONFLICT)));
+        assert_eq!(
+            fixture.ctx.stats.update_send_fail.load(Ordering::Relaxed),
+            1
+        );
         assert!(fixture.ctx.db.imported_mcast().is_empty());
+
+        rt.block_on(server.teardown());
+    }
+
+    #[test]
+    fn oversized_underlay_push_is_rejected() {
+        let rt = Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
+        let ctx = &fixture.ctx;
+        let session = publish(ctx);
+        let server = fixture.server(session, Version::V3);
+        let update =
+            v3::UnderlayUpdate::announce(HashSet::from([v3::PathVector {
+                destination: "fd00:1::/64".parse().unwrap(),
+                path: vec!["x".repeat(MAX_EXCHANGE_BODY_BYTES)],
+            }]))
+            .into();
+
+        let uri = format!("http://{}/v3/push", server.server.local_addr());
+        let error = send_update_v3(
+            ctx,
+            ctx.config.clone(),
+            update,
+            uri,
+            ctx.rt.clone(),
+            ctx.log.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ExchangeError::Http(status)
+                    if status.is_client_error()
+                        && status != StatusCode::CONFLICT
+            ),
+            "{error:?}"
+        );
+        assert_eq!(ctx.stats.update_send_fail.load(Ordering::Relaxed), 1);
+        assert!(ctx.db.imported_from(PEER).is_empty());
+
+        rt.block_on(server.teardown());
+    }
+
+    #[test]
+    fn oversized_multicast_push_is_rejected() {
+        let rt = Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
+        let ctx = &fixture.ctx;
+        let session = publish(ctx);
+        let server = fixture.server(session, Version::V3);
+        let element = "x".repeat(MAX_EXCHANGE_BODY_BYTES);
+        let update = v3::MulticastUpdate::announce(HashSet::from([vector(
+            1,
+            &[&element],
+        )]))
+        .into();
+
+        let uri = format!("http://{}/v3/push", server.server.local_addr());
+        let error = send_update_v3(
+            ctx,
+            ctx.config.clone(),
+            update,
+            uri,
+            ctx.rt.clone(),
+            ctx.log.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ExchangeError::Http(status)
+                    if status.is_client_error()
+                        && status != StatusCode::CONFLICT
+            ),
+            "{error:?}"
+        );
+        assert_eq!(ctx.stats.update_send_fail.load(Ordering::Relaxed), 1);
+        assert!(ctx.db.imported_mcast().is_empty());
 
         rt.block_on(server.teardown());
     }
@@ -993,6 +1228,31 @@ mod tests {
             push(ctx, &session, &update);
             assert!(fixture.events.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn duplicate_paths_redistribute_once() {
+        let rt = Runtime::new().unwrap();
+        let fixture = ExchangeFixture::new(&rt, RouterKind::Transit);
+        let ctx = &fixture.ctx;
+        let session = publish(ctx);
+        let snap = v3::PullResponse {
+            multicast: Some(HashSet::from([
+                vector(1, &["peer"]),
+                vector(1, &["a", "peer"]),
+            ])),
+            ..Default::default()
+        };
+
+        assert_eq!(pull(ctx, &session, 0, snap.clone()), PullOutcome::Done);
+        let expected = v3::MulticastUpdate::announce(HashSet::from([vector(
+            1,
+            &["a", "peer"],
+        )]));
+        assert_redistributed(&fixture.events, &session, &expected);
+
+        assert_eq!(pull(ctx, &session, 0, snap), PullOutcome::Done);
+        assert!(fixture.events.try_recv().is_err());
     }
 
     #[test]

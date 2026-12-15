@@ -17,6 +17,7 @@ use crate::{err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
 use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
+use dropshot::ClientErrorStatusCode;
 use dropshot::ConfigDropshot;
 use dropshot::ConfigLogging;
 use dropshot::ConfigLoggingLevel;
@@ -50,7 +51,18 @@ pub(crate) use mcast::{announce_multicast, withdraw_multicast};
 
 const UNIT_EXCHANGE_SERVER: &str = "exchange_server";
 
-pub(crate) const MAX_EXCHANGE_BODY_BYTES: usize = 1024 * 1024;
+// Dropshot applies this limit to incoming pushes on v2 and v3. It
+// doesn't limit the size of a pull response.
+//
+// A multicast path vector with 5-7 hops of 64-byte router IDs
+// serializes to roughly 400-700 bytes and 1 MiB holds around 1.5-2.5k routes.
+// The switch holds at most 8192 IPv4 and 4096 IPv6 external groups, about 12k
+// routes, which fits within 10 MiB with headroom.
+//
+// TODO: Enforce multicast route limits in Omicron based on the switch's
+// IPv4 and IPv6 table capacities (see
+// <https://github.com/oxidecomputer/dendrite/blob/84867e9596d0d95f044c46da80ef3217cfca3b2c/dpd/p4/constants.p4#L20-L31>).
+pub(crate) const MAX_EXCHANGE_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(
     Debug,
@@ -171,7 +183,7 @@ pub(crate) fn do_pull(
     if sections == PullSections::Multicast {
         uri = format!("{uri}?{PULL_MULTICAST_SECTIONS_QUERY}");
     }
-    let body = do_pull_common(uri, rt)?;
+    let body = rt.block_on(do_pull_common(uri))?;
     let (pr, dropped) = decode_v3_pull(&body)?;
     if let Some(e) = dropped.first() {
         wrn!(
@@ -193,7 +205,7 @@ pub(crate) fn do_pull_v2(
         "http://[{addr}%{}]:{}/v2/pull",
         ctx.config.if_index, ctx.config.exchange_port,
     );
-    let body = do_pull_common(uri, rt)?;
+    let body = rt.block_on(do_pull_common(uri))?;
     Ok(serde_json::from_slice(&body)?)
 }
 
@@ -227,10 +239,7 @@ fn decode_v3_pull(
     Ok((pr, dropped))
 }
 
-fn do_pull_common(
-    uri: String,
-    rt: &Arc<tokio::runtime::Handle>,
-) -> Result<Bytes, ExchangeError> {
+async fn do_pull_common(uri: String) -> Result<Bytes, ExchangeError> {
     let client = Client::builder(TokioExecutor::new()).build_http();
 
     let req = hyper::Request::builder()
@@ -239,21 +248,18 @@ fn do_pull_common(
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
 
-    let resp = client.request(req);
-
     // TODO: Add a counter for pull failures.
     //
     // Note that this will require not using ? or moving the entire clause
     // into a separate function and then checking for an error return. See
     // https://github.com/oxidecomputer/maghemite/issues/1045
-    rt.block_on(async move {
-        let resp = timeout(Duration::from_millis(250), resp).await??;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ExchangeError::Http(status));
-        }
-        Ok(resp.into_body().collect().await?.to_bytes())
-    })
+    let resp =
+        timeout(Duration::from_millis(250), client.request(req)).await??;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ExchangeError::Http(status));
+    }
+    Ok(resp.into_body().collect().await?.to_bytes())
 }
 
 pub(crate) fn pull(
@@ -334,7 +340,13 @@ fn send_update(
         Version::V2 => {
             send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
         }
-        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
+        Version::V3 => {
+            let uri = format!(
+                "http://[{}%{}]:{}/v3/push",
+                peer.addr, config.if_index, config.exchange_port,
+            );
+            send_update_v3(ctx, config, update, uri, rt, log)
+        }
     }
 }
 
@@ -354,26 +366,17 @@ fn send_update_v2(
     send_update_common(ctx, uri, payload, config, rt, log)
 }
 
+/// Push a v3 update to `uri`. This takes the full URI in order for tests to
+/// point it at a fixture server.
 fn send_update_v3(
     ctx: &SmContext,
     config: Config,
     update: v3::Update,
-    addr: Ipv6Addr,
+    uri: String,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let payload = serde_json::to_string(&update)?;
-    if update.multicast.is_some() && payload.len() > MAX_EXCHANGE_BODY_BYTES {
-        ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
-        return Err(ExchangeError::MulticastUpdateTooLarge {
-            size: payload.len(),
-            limit: MAX_EXCHANGE_BODY_BYTES,
-        });
-    }
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/push",
-        addr, config.if_index, config.exchange_port,
-    );
     send_update_common(ctx, uri, payload, config, rt, log)
 }
 
@@ -546,9 +549,11 @@ async fn push_handler_common(
     let ctx = ctx.context().lock().await.clone();
 
     if update.multicast.is_some() && ctx.peer.version < Version::V3 {
-        return Err(HttpError::for_bad_request(
+        return Err(HttpError::for_client_error(
             None,
-            "multicast exchange requires a V3 peer".into(),
+            ClientErrorStatusCode::CONFLICT,
+            "multicast exchange requires both peers to run DDM protocol v3"
+                .into(),
         ));
     }
 

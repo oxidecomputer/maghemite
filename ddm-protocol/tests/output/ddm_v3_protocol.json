@@ -121,7 +121,7 @@
           ]
         },
         "path": {
-          "description": "The router IDs on the path to the current router, ordered outward from the subscriber's router (which is first in the list).",
+          "description": "The transit router IDs on the path to the current router, ordered outward from the origin. Only transit routers can add themselves to the path. A server's own announcement contains an empty path.",
           "type": "array",
           "items": {
             "type": "string"
@@ -217,7 +217,7 @@
       }
     },
     "MulticastUpdate": {
-      "description": "Multicast group subscription updates.\n\nEach entry is a `MulticastPathVector`, containing the subscribed group and the path used for loop detection.",
+      "description": "Multicast group subscription updates.\n\nEach entry is a `MulticastPathVector` containing the subscribed group and a path. Announcements use this path for loop detection. A withdrawal removes the sender's route for the destination and has an empty path.",
       "type": "object",
       "required": [
         "announce",

@@ -218,8 +218,9 @@ impl From<MulticastUpdate> for Update {
 
 /// Multicast group subscription updates.
 ///
-/// Each entry is a `MulticastPathVector`, containing the subscribed group
-/// and the path used for loop detection.
+/// Each entry is a `MulticastPathVector` containing the subscribed group and a
+/// path. Announcements use this path for loop detection. A withdrawal removes
+/// the sender's route for the destination and has an empty path.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, Default)]
 pub struct MulticastUpdate {
     pub announce: HashSet<MulticastPathVector>,
@@ -246,22 +247,6 @@ impl MulticastUpdate {
     /// True if the announce and withdraw sets are both empty.
     pub fn is_empty(&self) -> bool {
         self.announce.is_empty() && self.withdraw.is_empty()
-    }
-
-    /// Append a router ID to every path vector in this update.
-    pub fn with_path_element(&self, element: String) -> Self {
-        Self {
-            announce: self
-                .announce
-                .iter()
-                .map(|pv| pv.with_path_element(element.clone()))
-                .collect(),
-            withdraw: self
-                .withdraw
-                .iter()
-                .map(|pv| pv.with_path_element(element.clone()))
-                .collect(),
-        }
     }
 
     pub fn break_loops(&self, router_id: &str) -> Self {
@@ -299,21 +284,10 @@ pub struct MulticastPathVector {
     /// The subscribed multicast group and its underlay group.
     pub destination: MulticastDestination,
 
-    /// The router IDs on the path to the current router, ordered outward from
-    /// the subscriber's router (which is first in the list).
+    /// The transit router IDs on the path to the current router, ordered
+    /// outward from the origin. Only transit routers can add themselves to the
+    /// path. A server's own announcement contains an empty path.
     pub path: Vec<String>,
-}
-
-impl MulticastPathVector {
-    /// Append a router ID to this path vector.
-    pub fn with_path_element(&self, element: String) -> Self {
-        let mut path = self.path.clone();
-        path.push(element);
-        Self {
-            destination: self.destination,
-            path,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -387,9 +361,8 @@ mod test {
         TunnelUpdate::announce([origin].into_iter().collect())
     }
 
-    // A router advertising version 2 still transmits version 3 to us, using
-    // v3 types without a multicast field. Its updates keep their underlay and
-    // tunnel fields intact, defaulting the missing multicast field to None.
+    // When we added `/v3/push` and `/v3/pull`, ddmd still advertised v2.
+    // The original v3 updates and pull responses had no multicast field.
     #[test]
     fn update_without_multicast_deserializes() {
         let json = serde_json::json!({

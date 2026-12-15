@@ -393,7 +393,11 @@ async fn run() -> Result<()> {
                     route.destination.underlay_group,
                     route.nexthop,
                     route.ifname,
-                    route.path.join(" "),
+                    if route.path.is_empty() {
+                        "[]".to_string()
+                    } else {
+                        route.path.join(" ")
+                    },
                 )?;
             }
             tw.flush()?;

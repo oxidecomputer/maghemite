@@ -11,22 +11,16 @@ use ddm_protocol::v3::{
 pub(crate) fn refresh_multicast_update(
     mut update: MulticastUpdate,
     paths: &crate::db::MulticastPathSnapshot,
-    router_id: &str,
+    path_element: Option<&str>,
 ) -> MulticastUpdate {
-    let preferred = |destination: &MulticastDestination| {
-        if paths.originated().contains(destination) {
-            return Some(MulticastPathVector {
-                destination: *destination,
-                path: vec![router_id.to_string()],
-            });
+    let advertised = |dst: &MulticastDestination| {
+        let mut path = paths.advertised_path(dst)?.to_vec();
+        if let Some(element) = path_element {
+            path.push(element.to_owned());
         }
-        paths.imported(destination).map(|route| {
-            let mut path = route.path.clone();
-            path.push(router_id.to_string());
-            MulticastPathVector {
-                destination: route.destination,
-                path,
-            }
+        Some(MulticastPathVector {
+            destination: *dst,
+            path,
         })
     };
 
@@ -35,18 +29,20 @@ pub(crate) fn refresh_multicast_update(
     update.announce = std::mem::take(&mut update.announce)
         .into_iter()
         .filter(|pv| !withdrawing.contains(&pv.destination))
-        .filter_map(|pv| preferred(&pv.destination))
+        .filter_map(|pv| advertised(&pv.destination))
         .collect();
     let withdrawals = std::mem::take(&mut update.withdraw);
 
-    for mut withdrawal in withdrawals {
-        match preferred(&withdrawal.destination) {
+    for withdrawal in withdrawals {
+        match advertised(&withdrawal.destination) {
             Some(replacement) => {
                 update.announce.insert(replacement);
             }
             None => {
-                withdrawal.path.push(router_id.to_string());
-                update.withdraw.insert(withdrawal);
+                update.withdraw.insert(MulticastPathVector {
+                    destination: withdrawal.destination,
+                    path: Vec::new(),
+                });
             }
         }
     }
@@ -66,10 +62,11 @@ mod tests {
 
     use super::*;
     use crate::db::{
-        Db, MulticastImportSource, MulticastPathSnapshot, MulticastRibUpdate,
+        Db, MulticastImportSource, MulticastPathSnapshot, MulticastPeer,
+        MulticastRibUpdate,
     };
 
-    const NO_PEER: &str = "";
+    const NO_PEER: MulticastPeer<'static> = MulticastPeer::NO_PEER;
     const LOCAL: &str = "local";
 
     fn destination(group: &str, underlay: &str) -> MulticastDestination {
@@ -150,7 +147,7 @@ mod tests {
                 &["withdrawn"],
             )])),
             &remaining,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert!(update.withdraw.is_empty());
@@ -172,7 +169,7 @@ mod tests {
                 &["withdrawn"],
             )])),
             &remaining,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert!(update.withdraw.is_empty());
@@ -180,56 +177,47 @@ mod tests {
     }
 
     #[test]
-    fn lowest_nexthop_wins_among_imported_paths() {
-        let d = destination("233.252.0.1", "ff04::1");
-        let imported =
-            HashSet::from([route(d, 2, &["high"]), route(d, 1, &["low"])]);
-        let remaining = path_snapshot(imported, HashSet::new());
-
-        let update = refresh_multicast_update(
-            MulticastUpdate::withdraw(HashSet::from([vector(
-                d,
-                &["withdrawn"],
-            )])),
-            &remaining,
-            LOCAL,
-        );
-
-        assert!(update.withdraw.is_empty());
-        assert_eq!(
-            update.announce,
-            HashSet::from([vector(d, &["low", LOCAL])]),
-        );
-    }
-
-    #[test]
-    fn announces_shortest_path() {
+    fn server_origins_collapse_to_one_announcement() {
         let d = destination("233.252.0.2", "ff04::2");
-        let shorter = route(d, 3, &["short"]);
-        let longer = route(d, 1, &["long", "c", "d"]);
         let paths = path_snapshot(
-            HashSet::from([shorter.clone(), longer.clone()]),
+            HashSet::from([route(d, 3, &[]), route(d, 1, &[])]),
             HashSet::new(),
         );
 
         let update = refresh_multicast_update(
-            MulticastUpdate::announce(HashSet::from([vector(
-                d,
-                &["long", "c", "d", LOCAL],
-            )])),
+            MulticastUpdate::announce(HashSet::from([vector(d, &[])])),
             &paths,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert!(update.withdraw.is_empty());
-        assert_eq!(
-            update.announce,
-            HashSet::from([vector(d, &["short", LOCAL])]),
-        );
+        assert_eq!(update.announce, HashSet::from([vector(d, &[LOCAL])]));
     }
 
     #[test]
-    fn extends_final_withdrawal_path() {
+    fn server_refresh_sends_empty_paths() {
+        let originated = destination("233.252.0.1", "ff04::1");
+        let withdrawn = destination("233.252.0.2", "ff04::2");
+        let db = Db::new();
+        db.originate_mcast(&HashSet::from([originated]));
+        import(&db, &HashSet::from([route(originated, 2, &["remote"])]));
+        let paths = db.snapshot_local_mcast_paths([&originated, &withdrawn]);
+
+        let update = refresh_multicast_update(
+            MulticastUpdate {
+                announce: HashSet::from([vector(originated, &["stale"])]),
+                withdraw: HashSet::from([vector(withdrawn, &["stale"])]),
+            },
+            &paths,
+            None,
+        );
+
+        assert_eq!(update.announce, HashSet::from([vector(originated, &[])]));
+        assert_eq!(update.withdraw, HashSet::from([vector(withdrawn, &[])]));
+    }
+
+    #[test]
+    fn final_withdrawal_has_empty_path() {
         let d = destination("233.252.0.1", "ff04::1");
         let remaining = path_snapshot(HashSet::new(), HashSet::new());
 
@@ -239,14 +227,11 @@ mod tests {
                 &["withdrawn"],
             )])),
             &remaining,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert!(update.announce.is_empty());
-        assert_eq!(
-            update.withdraw,
-            HashSet::from([vector(d, &["withdrawn", LOCAL])]),
-        );
+        assert_eq!(update.withdraw, HashSet::from([vector(d, &[])]));
     }
 
     #[test]
@@ -269,7 +254,7 @@ mod tests {
                 withdraw: HashSet::from([vector(withdrawn, &[])]),
             },
             &paths,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert_eq!(
@@ -296,8 +281,13 @@ mod tests {
                 route(target_only, 1, &["target"]),
             ]),
         );
-        let paths =
-            db.snapshot_mcast_paths([&alternate, &target_only], "target");
+        let paths = db.snapshot_mcast_paths(
+            [&alternate, &target_only],
+            MulticastPeer {
+                router_id: "target",
+                ..NO_PEER
+            },
+        );
 
         let update = refresh_multicast_update(
             MulticastUpdate::withdraw(HashSet::from([
@@ -305,16 +295,13 @@ mod tests {
                 vector(target_only, &["withdrawn"]),
             ])),
             &paths,
-            LOCAL,
+            Some(LOCAL),
         );
 
         assert_eq!(
             update.announce,
             HashSet::from([vector(alternate, &["other", LOCAL])]),
         );
-        assert_eq!(
-            update.withdraw,
-            HashSet::from([vector(target_only, &["withdrawn", LOCAL])]),
-        );
+        assert_eq!(update.withdraw, HashSet::from([vector(target_only, &[])]),);
     }
 }

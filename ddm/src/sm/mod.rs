@@ -7,7 +7,7 @@
 //! in the [`state`] submodule and is illumos-only, since it reads interface
 //! addressing through `libnet`.
 
-use crate::db::Db;
+use crate::db::{Db, MulticastPeer};
 use crate::discovery::{self, Version};
 use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
 use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
@@ -200,6 +200,16 @@ pub struct PeerIdentity {
     pub hostname: String,
     pub kind: RouterKind,
     pub version: Version,
+}
+
+impl PeerIdentity {
+    pub fn mcast_peer<'a>(&'a self, ifname: &'a str) -> MulticastPeer<'a> {
+        MulticastPeer {
+            router_id: &self.hostname,
+            nexthop: self.addr,
+            ifname,
+        }
+    }
 }
 
 impl From<PeerIdentity> for Peer {
@@ -406,6 +416,11 @@ impl SmContext {
             ),
             None => (0, 0),
         }
+    }
+
+    pub fn mcast_path_element(&self) -> Option<&str> {
+        (self.config.kind == RouterKind::Transit)
+            .then_some(self.router_id.as_str())
     }
 }
 

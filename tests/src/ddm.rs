@@ -1062,10 +1062,10 @@ async fn test_quartet() -> Result<()> {
 }
 
 async fn run_quartet_tests(
-    zs1: &RouterZone<'_>,
-    zs2: &RouterZone<'_>,
+    _zs1: &RouterZone<'_>,
+    _zs2: &RouterZone<'_>,
     zs3: &RouterZone<'_>,
-    _zt1: &RouterZone<'_>,
+    zt1: &RouterZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
     let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
@@ -1118,51 +1118,32 @@ async fn run_quartet_tests(
     // s3 should be able to ping s1 even after s2 withdrew s1's prefix
     retry_cmd!(zs3.zexec("ping fd00:1::1"), 1, 10);
 
-    run_quartet_mcast_failover(
-        (&s1, &zs1.zone.name),
-        (&s2, &zs2.zone.name),
-        &s3,
-        &t1,
-    )
-    .await?;
+    run_quartet_mcast_failover(&s1, &s2, &s3, (&t1, &zt1.zone.name)).await?;
     run_quartet_mcast_resync(zs3, &s1, &s3, &t1).await
 }
 
 async fn run_quartet_mcast_failover(
-    s1: (&Client, &str),
-    s2: (&Client, &str),
+    withdrawn: &Client,
+    remaining: &Client,
     s3: &Client,
-    t1: &Client,
+    t1: (&Client, &str),
 ) -> Result<()> {
     let destination = asm_destination("233.252.0.10", "ff04::110");
-    let (s1, s1_name) = s1;
-    let (s2, s2_name) = s2;
+    let (t1, t1_name) = t1;
+    let via_t1 = Some(vec![t1_name.to_string()]);
 
-    s1.advertise_multicast_groups(&vec![destination]).await?;
-    s2.advertise_multicast_groups(&vec![destination]).await?;
+    withdrawn
+        .advertise_multicast_groups(&vec![destination])
+        .await?;
+    remaining
+        .advertise_multicast_groups(&vec![destination])
+        .await?;
 
     wait_for_multicast("both multicast origins to converge", async || {
         Ok(multicast_group_count(t1).await? == 2
-            && multicast_group_count(s1).await? == 1
-            && multicast_group_count(s2).await? == 1)
-    })
-    .await?;
-    let routes = t1.get_multicast_groups().await?;
-    let initial_router = routes
-        .iter()
-        .filter(|route| route.destination == destination)
-        .min_by_key(|route| (route.path.len(), route.nexthop))
-        .and_then(|route| route.path.first())
-        .context("t1 has no path to the test destination")?;
-    let (withdrawn, remaining, remaining_router) = match initial_router.as_str()
-    {
-        name if name == s1_name => (s1, s2, s2_name),
-        name if name == s2_name => (s2, s1, s1_name),
-        name => return Err(anyhow!("unexpected multicast origin {name}")),
-    };
-    wait_for_multicast("s3 to import the initial path", async || {
-        Ok(multicast_origin_router(s3, destination).await?.as_deref()
-            == Some(initial_router.as_str()))
+            && multicast_group_count(withdrawn).await? == 1
+            && multicast_group_count(remaining).await? == 1
+            && multicast_path(s3, destination).await? == via_t1)
     })
     .await?;
     println_nopipe!("multicast dual origination passed");
@@ -1170,11 +1151,12 @@ async fn run_quartet_mcast_failover(
     let observe_failover = wait_for_multicast(
         "the multicast withdrawal to converge",
         async || {
-            let router = multicast_origin_router(s3, destination)
-                .await?
-                .context("s3 lost the test destination during failover")?;
-            Ok(router == remaining_router
-                && multicast_group_count(t1).await? == 1
+            let path = multicast_path(s3, destination).await?;
+            ensure!(
+                path == via_t1,
+                "s3 path changed during failover: {path:?}"
+            );
+            Ok(multicast_group_count(t1).await? == 1
                 && multicast_group_count(withdrawn).await? == 1
                 && multicast_group_count(remaining).await? == 0)
         },
@@ -1185,6 +1167,8 @@ async fn run_quartet_mcast_failover(
             .await?;
         Ok(())
     })?;
+    let path = multicast_path(s3, destination).await?;
+    ensure!(path == via_t1, "s3 path changed after failover: {path:?}");
     println_nopipe!("multicast failover passed");
 
     remaining
@@ -1232,19 +1216,22 @@ async fn run_quartet_mcast_resync(
         .context("s3 has not imported the test destination")?;
     let uri =
         format!("http://[{}%25{}]:56797/v3/push", peer.addr, route.ifname);
-    let vector = serde_json::json!({
+    let announced = serde_json::json!({
         "destination": route.destination,
         "path": route.path,
+    });
+    let withdrawn = serde_json::json!({
+        "destination": route.destination,
+        "path": [],
     });
 
     let zlogin = Zlogin::new(&zs3.zone.name);
     let push = async |announce: bool| -> Result<()> {
-        let mut multicast = serde_json::json!({
-            "announce": [],
-            "withdraw": [],
-        });
-        multicast[if announce { "announce" } else { "withdraw" }] =
-            serde_json::json!([vector]);
+        let multicast = if announce {
+            serde_json::json!({ "announce": [announced], "withdraw": [] })
+        } else {
+            serde_json::json!({ "announce": [], "withdraw": [withdrawn] })
+        };
         let body = serde_json::json!({ "multicast": multicast })
             .to_string()
             .replace('\'', "'\\''");
@@ -1323,10 +1310,10 @@ async fn wait_for_multicast(
     .with_context(|| format!("timed out waiting for {condition}"))?
 }
 
-async fn multicast_origin_router(
+async fn multicast_path(
     client: &Client,
     destination: MulticastDestination,
-) -> Result<Option<String>> {
+) -> Result<Option<Vec<String>>> {
     let mut routes = client
         .get_multicast_groups()
         .await?
@@ -1336,13 +1323,8 @@ async fn multicast_origin_router(
     let Some(route) = routes.next() else {
         return Ok(None);
     };
-    ensure!(routes.next().is_none(), "s3 imported multiple paths");
-    let router = route
-        .path
-        .into_iter()
-        .next()
-        .context("s3 imported an empty path")?;
-    Ok(Some(router))
+    ensure!(routes.next().is_none(), "imported multiple paths");
+    Ok(Some(route.path))
 }
 
 async fn exchange_session_start(
