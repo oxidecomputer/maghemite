@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use client_common::eprintln_nopipe;
 
 mod external;
+mod prev_release;
 
 #[derive(Debug, Parser)]
 struct Xtasks {
@@ -20,7 +21,9 @@ struct Xtasks {
 #[clap(name = "xtask")]
 enum XtaskCommands {
     /// Manage OpenAPI documents
-    Openapi(external::External),
+    Openapi(Box<external::External>),
+    /// Update ddm-*-prev test deps to point at last omicron release version.
+    UpdatePrevRelease,
 }
 
 #[expect(
@@ -32,8 +35,11 @@ enum XtaskCommands {
 async fn main() {
     let task = Xtasks::parse();
     if let Err(e) = match task.subcommand {
-        XtaskCommands::Openapi(external) => external
+        XtaskCommands::Openapi(external) => (*external)
             .exec_bin("maghemite-dropshot-apis", "maghemite-dropshot-apis"),
+        XtaskCommands::UpdatePrevRelease => {
+            prev_release::run().await.map_err(Into::into)
+        }
     } {
         eprintln_nopipe!("failed: {e}");
         std::process::exit(-1);

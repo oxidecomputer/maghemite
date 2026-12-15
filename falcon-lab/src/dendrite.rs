@@ -5,8 +5,8 @@
 use crate::illumos::IllumosNode;
 use anyhow::{Result, anyhow};
 use dpd_client::{
-    Client,
-    types::{LinkCreate, LinkId, PortId, PortSpeed},
+    Client, PortSpeed,
+    types::{LinkCreate, LinkId, PortId},
 };
 use libfalcon::{NodeRef, Runner};
 use slog::{Logger, debug, info};
