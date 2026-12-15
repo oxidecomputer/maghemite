@@ -351,6 +351,9 @@ fn handle_msg(
         // The peer router is on a protocol version this router supports. Clamp
         // the version to this router's current version. The min clamp is
         // symmetric and will result in both routers being on the same version.
+        // This results in newer routers stepping down to the version of older
+        // routers, and all advertisements in the session new->old or old->new
+        // will carry the older version.
         Ok(v) => v.min(Version::CURRENT),
 
         Err(_) if msg.version > Version::CURRENT.into() => {
