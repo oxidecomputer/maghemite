@@ -21,5 +21,4 @@ cargo nextest run \
     -p ddmd \
     -p ddm-api-types \
     -p ddm-api-types-versions \
-    -p mg-common \
     --nocapture

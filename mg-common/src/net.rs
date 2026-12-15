@@ -44,36 +44,32 @@ const AOBJ_TAG_MAX_LEN: usize = IPADM_AOBJ_USTRSIZ - 1;
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InterfaceName(String);
 
+// Rejected names are printed with `Display` in single quotes, following
+// dendrite's dpd-types parse errors, e.g.
+// <https://github.com/oxidecomputer/dendrite/blob/ec3d83e5c6b59a8938efc0835be51e88fb6cc406/dpd-types/versions/src/mcast_external_scope/mcast.rs#L341>.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InterfaceNameError {
     #[error("interface name is empty")]
     Empty,
 
-    #[error("interface name {0:?} contains non-ASCII characters")]
+    #[error("interface name '{0}' contains non-ASCII characters")]
     NonAscii(String),
 
     #[error(
-        "interface name {name:?} is {len} bytes, longer than \
-         the {max}-byte limit"
+        "interface name '{name}' is {len} bytes, longer than the {INTERFACE_MAX_LEN}-byte limit"
     )]
-    TooLong {
-        name: String,
-        len: usize,
-        max: usize,
-    },
+    TooLong { name: String, len: usize },
 
-    #[error("interface name {0:?} does not start with an ASCII letter")]
+    #[error("interface name '{0}' does not start with an ASCII letter")]
     InvalidStart(String),
 
     #[error(
-        "interface name {0:?} contains characters other than ASCII letters, \
-         digits, '.' or '_'"
+        "interface name '{0}' contains characters other than ASCII letters, digits, '.' or '_'"
     )]
     InvalidCharacter(String),
 
     #[error(
-        "interface name {0:?} must end in a unit number (PPA) with no \
-         leading zero"
+        "interface name '{0}' must end in a unit number with no leading zero"
     )]
     InvalidUnitNumber(String),
 }
@@ -91,32 +87,30 @@ pub enum InterfaceNameError {
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AddrObj {
     interface: InterfaceName,
-    tag: String,
+    name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AddrObjError {
-    #[error("address object name {0:?} is not of the form <interface>/<tag>")]
+    #[error("address object name '{0}' is not of the form <interface>/<tag>")]
     InvalidFormat(String),
 
     #[error(transparent)]
     Interface(#[from] InterfaceNameError),
 
-    #[error("address object tag {0:?} contains non-ASCII characters")]
+    #[error("address object tag '{0}' contains non-ASCII characters")]
     NonAscii(String),
 
     #[error("address object tag is empty")]
     EmptyTag,
 
     #[error(
-        "address object tag {tag:?} is {len} bytes, longer than the \
-         {max}-byte limit"
+        "address object tag '{tag}' is {len} bytes, longer than the {AOBJ_TAG_MAX_LEN}-byte limit"
     )]
-    TagTooLong { tag: String, len: usize, max: usize },
+    TagTooLong { tag: String, len: usize },
 
     #[error(
-        "address object tag {0:?} matches neither [A-Za-z][A-Za-z0-9]* nor \
-         _[a-z]+"
+        "address object tag '{0}' matches neither [A-Za-z][A-Za-z0-9]* nor _[a-z]+"
     )]
     InvalidTag(String),
 }
@@ -124,11 +118,11 @@ pub enum AddrObjError {
 impl AddrObj {
     pub fn new(
         interface: InterfaceName,
-        tag: impl Into<String>,
+        tag: &str,
     ) -> Result<Self, AddrObjError> {
-        let tag = tag.into();
-        validate_tag(&tag)?;
-        Ok(Self { interface, tag })
+        validate_tag(tag)?;
+        let name = format!("{interface}/{tag}");
+        Ok(Self { interface, name })
     }
 
     pub fn interface(&self) -> &InterfaceName {
@@ -136,7 +130,11 @@ impl AddrObj {
     }
 
     pub fn tag(&self) -> &str {
-        &self.tag
+        &self.name[self.interface.as_str().len() + 1..]
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.name
     }
 }
 
@@ -151,7 +149,6 @@ fn validate_tag(tag: &str) -> Result<(), AddrObjError> {
         return Err(AddrObjError::TagTooLong {
             tag: tag.to_owned(),
             len: tag.len(),
-            max: AOBJ_TAG_MAX_LEN,
         });
     }
     let usr = tag.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -197,23 +194,27 @@ impl TryFrom<&str> for AddrObj {
 
 impl From<AddrObj> for String {
     fn from(aobj: AddrObj) -> Self {
-        aobj.to_string()
+        aobj.name
     }
 }
 
 impl fmt::Display for AddrObj {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.interface, self.tag)
+        f.write_str(&self.name)
     }
 }
 
 impl fmt::Debug for AddrObj {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.to_string(), f)
+        fmt::Debug::fmt(&self.name, f)
     }
 }
 
 impl InterfaceName {
+    pub fn new(name: impl Into<String>) -> Result<Self, InterfaceNameError> {
+        Self::try_from(name.into())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -245,7 +246,6 @@ impl TryFrom<String> for InterfaceName {
             return Err(InterfaceNameError::TooLong {
                 len: name.len(),
                 name,
-                max: INTERFACE_MAX_LEN,
             });
         }
         if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
@@ -469,7 +469,6 @@ mod proptest {
                 Err(AddrObjError::Interface(InterfaceNameError::TooLong {
                     name: long_iface,
                     len: 32,
-                    max: 31,
                 }))
             );
 
@@ -479,7 +478,6 @@ mod proptest {
                 Err(AddrObjError::TagTooLong {
                     tag: long_tag,
                     len: 32,
-                    max: 31,
                 })
             );
         }
@@ -527,7 +525,6 @@ mod proptest {
                 Err(InterfaceNameError::TooLong {
                     len: name.len(),
                     name: name.clone(),
-                    max: INTERFACE_MAX_LEN,
                 })
             );
         }

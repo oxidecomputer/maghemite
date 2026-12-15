@@ -309,7 +309,7 @@ fn ifname_for_port_link(
     port_id: &PortId,
     link_id: &LinkId,
 ) -> Result<InterfaceName, InterfaceNameError> {
-    InterfaceName::try_from(format!("tfport{port_id}_{}", link_id.0))
+    InterfaceName::new(format!("tfport{port_id}_{}", link_id.0))
 }
 
 #[cfg(test)]

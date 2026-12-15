@@ -249,14 +249,25 @@ fn neighbor(
                     ctx.config.addrobj_name,
                     "stopping discovery neighbor thread",
                 );
-                let event = ctx.event.clone();
-                let log = ctx.log.clone();
-                let addrobj_name = ctx.config.addrobj_name.clone();
-                let wait = ctx.config.discovery_read_timeout;
-                drop(ctx);
+                // Drop the socket handles held by this thread before sleeping.
+                // The other threads then get time to exit before the next
+                // handler tries binding the same unicast address.
+                //
+                // We keep `config` for the timeout and address object name, and
+                // `event` and `log` for use in `emit_solicit_fail`.
+                let DiscoveryHandlerContext {
+                    hostname,
+                    config,
+                    mc_socket,
+                    uc_socket,
+                    advertisements: adv_tx,
+                    log,
+                    event,
+                } = ctx;
+                drop((hostname, mc_socket, uc_socket, adv_tx));
                 // Ensure read handlers have registered the stop event.
-                sleep(wait);
-                emit_solicit_fail(event, log, &addrobj_name);
+                sleep(config.discovery_read_timeout);
+                emit_solicit_fail(event, log, &config.addrobj_name);
                 break;
             }
         }

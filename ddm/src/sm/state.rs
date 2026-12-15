@@ -69,7 +69,6 @@ impl State for Init {
         event: Receiver<Event>,
     ) -> (Option<Box<dyn State>>, Receiver<Event>) {
         self.ctx.iface.transition(FsmState::Init);
-        let name = self.ctx.config.addrobj_name.to_string();
         loop {
             // Check for shutdown or new peers
             while let Ok(e) = event.try_recv() {
@@ -92,7 +91,8 @@ impl State for Init {
                     }
                 }
             }
-            let info = match get_ipaddr_info(&name) {
+            let name = self.ctx.config.addrobj_name.as_str();
+            let info = match get_ipaddr_info(name) {
                 Ok(info) => info,
                 Err(e) => {
                     wrn!(
