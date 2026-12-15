@@ -159,7 +159,7 @@ pub enum Error {
     ParseManifest(#[from] toml_edit::TomlError),
     #[error("{MANIFEST} has no [dependencies]")]
     NoDependencies,
-    #[error("{MANIFEST} has no {0} dependency table")]
+    #[error("{MANIFEST} has no {0} dependency")]
     NoDependency(&'static str),
     #[error("{0} has no rev")]
     NoRev(&'static str),
