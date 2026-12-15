@@ -127,6 +127,8 @@ lazy_static = "1.5"
 sled = "0.34"
 camino = "1.2.6"
 cargo_toml = "0.22"
+toml = "1.1"
+toml_edit = "0.25"
 http = "1.5.0"
 http-body-util = "0.1"
 rand = "0.10.4"
@@ -164,11 +166,11 @@ rev = "b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
 
 [workspace.dependencies.dpd-client]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
+rev = "84867e9596d0d95f044c46da80ef3217cfca3b2c"
 
 [workspace.dependencies.dpd-types-versions]
 git = "https://github.com/oxidecomputer/dendrite"
-rev = "ec3d83e5c6b59a8938efc0835be51e88fb6cc406"
+rev = "84867e9596d0d95f044c46da80ef3217cfca3b2c"
 
 # XXX remove when oxnet#110 lands in a release
 [patch.crates-io]
