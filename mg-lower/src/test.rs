@@ -1,10 +1,8 @@
 use std::{collections::HashMap, net::Ipv6Addr, sync::Arc};
 
 use ddm_api_types_versions::latest::net::TunnelOrigin;
-use dpd_client::types::{
-    Ipv4Route, Ipv6Route, LinkId, LinkState, PortId, PortMedia, PortPrbsMode,
-    PortSpeed, Route,
-};
+use dpd_client::types::{Ipv4Route, Ipv6Route, LinkId, PortId, Route};
+use dpd_client::{LinkState, PortMedia, PortPrbsMode, PortSpeed};
 use mg_api_types::rdb::path::Path;
 use oxnet::{IpNet, Ipv4Net};
 use rdb::{Rib, RibPrefix};
