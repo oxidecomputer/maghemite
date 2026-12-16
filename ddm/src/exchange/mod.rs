@@ -22,12 +22,19 @@
 
 use thiserror::Error;
 
+#[cfg(any(test, all(feature = "backend", target_os = "illumos")))]
+mod mcast;
+
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 mod runtime;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
+pub(crate) use mcast::refresh_multicast_update;
+
+#[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    announce_tunnel, announce_underlay, do_pull, handler, pull,
+    PullOutcome, PullSections, announce_multicast, announce_tunnel,
+    announce_underlay, do_pull, handler, pull, withdraw_multicast,
     withdraw_tunnel, withdraw_underlay,
 };
 

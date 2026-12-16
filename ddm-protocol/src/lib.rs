@@ -8,70 +8,30 @@ use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 
 pub mod v2;
 pub mod v3;
-pub mod v4;
-
-impl From<v3::Update> for v4::Update {
-    fn from(value: v3::Update) -> Self {
-        Self {
-            underlay: value.underlay,
-            tunnel: value.tunnel,
-            // v3 has no multicast field.
-            multicast: None,
-        }
-    }
-}
-
-impl From<v4::Update> for v3::Update {
-    fn from(value: v4::Update) -> Self {
-        // The multicast field is not representable in the v3 form and is
-        // dropped outright.
-        let v4::Update {
-            underlay,
-            tunnel,
-            multicast: _,
-        } = value;
-        Self { underlay, tunnel }
-    }
-}
-
-impl From<v3::PullResponse> for v4::PullResponse {
-    fn from(value: v3::PullResponse) -> Self {
-        Self {
-            underlay: value.underlay,
-            tunnel: value.tunnel,
-            // v3 has no multicast field.
-            multicast: None,
-        }
-    }
-}
-
-impl From<v4::PullResponse> for v3::PullResponse {
-    fn from(value: v4::PullResponse) -> Self {
-        // The multicast field is not representable in the v3 form and is
-        // dropped outright.
-        let v4::PullResponse {
-            underlay,
-            tunnel,
-            multicast: _,
-        } = value;
-        Self { underlay, tunnel }
-    }
-}
 
 impl From<v2::Update> for v3::Update {
     fn from(value: v2::Update) -> Self {
         Self {
             tunnel: value.tunnel.map(v3::TunnelUpdate::from),
             underlay: value.underlay.map(v3::UnderlayUpdate::from),
+            // v2 has no multicast field.
+            multicast: None,
         }
     }
 }
 
 impl From<v3::Update> for v2::Update {
     fn from(value: v3::Update) -> Self {
+        // The multicast field is not representable in the v2 form and is
+        // dropped outright.
+        let v3::Update {
+            underlay,
+            tunnel,
+            multicast: _,
+        } = value;
         Self {
-            tunnel: value.tunnel.map(v2::TunnelUpdate::from),
-            underlay: value.underlay.map(v2::UnderlayUpdate::from),
+            tunnel: tunnel.map(v2::TunnelUpdate::from),
+            underlay: underlay.map(v2::UnderlayUpdate::from),
         }
     }
 }
@@ -86,6 +46,8 @@ impl From<v2::PullResponse> for v3::PullResponse {
                 .map(|x| x.into_iter().map(v3::PathVector::from).collect()),
             tunnel: tunnel
                 .map(|x| x.into_iter().map(v3::TunnelOrigin::from).collect()),
+            // v2 has no multicast field.
+            multicast: None,
         }
     }
 }
@@ -93,7 +55,13 @@ impl From<v2::PullResponse> for v3::PullResponse {
 impl From<v3::PullResponse> for v2::PullResponse {
     fn from(value: v3::PullResponse) -> Self {
         // compilation barrier. if fields ever change, this destructure fails.
-        let v3::PullResponse { underlay, tunnel } = value;
+        // The multicast field is not representable in the v2 form and is
+        // dropped outright.
+        let v3::PullResponse {
+            underlay,
+            tunnel,
+            multicast: _,
+        } = value;
 
         Self {
             underlay: underlay

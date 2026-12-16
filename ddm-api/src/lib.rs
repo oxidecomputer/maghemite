@@ -29,6 +29,7 @@ api_versions!([
     // |  example for the next person.
     // v
     // (next_int, IDENT),
+    (6, MULTICAST_GROUPS),
     (5, PEER_STATS),
     (4, OPENAPI_LINT),
     (3, EXTERNAL_PEERS),
@@ -232,6 +233,47 @@ pub trait DdmAdminApi {
     ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
         Self::withdraw_tunnel_endpoints(ctx, request).await
     }
+
+    #[endpoint {
+        method = GET,
+        path = "/originated-multicast-groups",
+        versions = VERSION_MULTICAST_GROUPS..
+    }]
+    async fn get_originated_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<
+        HttpResponseOk<HashSet<latest::net::MulticastDestination>>,
+        HttpError,
+    >;
+
+    #[endpoint {
+        method = GET,
+        path = "/multicast-groups",
+        versions = VERSION_MULTICAST_GROUPS..
+    }]
+    async fn get_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<HashSet<latest::db::MulticastRoute>>, HttpError>;
+
+    #[endpoint {
+        method = PUT,
+        path = "/multicast-group",
+        versions = VERSION_MULTICAST_GROUPS..
+    }]
+    async fn advertise_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<latest::net::MulticastDestination>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
+
+    #[endpoint {
+        method = DELETE,
+        path = "/multicast-group",
+        versions = VERSION_MULTICAST_GROUPS..
+    }]
+    async fn withdraw_multicast_groups(
+        ctx: RequestContext<Self::Context>,
+        request: TypedBody<HashSet<latest::net::MulticastDestination>>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError>;
 
     #[endpoint {
         method = PUT,

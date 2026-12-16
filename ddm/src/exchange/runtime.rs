@@ -8,13 +8,16 @@
 //! and converge the forwarding platform. illumos-only.
 
 use super::ExchangeError;
-use crate::db::Route;
+use crate::db::{MulticastImportSource, Route};
 use crate::discovery::Version;
-use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
+use crate::sm::{
+    Config, Event, ExchangeSession, PeerEvent, PeerIdentity, SmContext,
+};
 use crate::{err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
 use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
+use dropshot::ClientErrorStatusCode;
 use dropshot::ConfigDropshot;
 use dropshot::ConfigLogging;
 use dropshot::ConfigLoggingLevel;
@@ -22,6 +25,7 @@ use dropshot::HttpError;
 use dropshot::HttpResponseOk;
 use dropshot::HttpResponseUpdatedNoContent;
 use dropshot::HttpServerStarter;
+use dropshot::Query;
 use dropshot::RequestContext;
 use dropshot::TypedBody;
 use dropshot::{ApiDescriptionRegisterError, endpoint};
@@ -29,6 +33,9 @@ use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use mcast::{collect_multicast, handle_multicast_update};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use slog::{Logger, o};
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -38,12 +45,81 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
+mod mcast;
+
+pub(crate) use mcast::{announce_multicast, withdraw_multicast};
+
 const UNIT_EXCHANGE_SERVER: &str = "exchange_server";
+
+// Dropshot applies this limit to incoming pushes on v2 and v3. It
+// doesn't limit the size of a pull response.
+//
+// A multicast path vector with 5-7 hops of 64-byte router IDs
+// serializes to roughly 400-700 bytes and 1 MiB holds around 1.5-2.5k routes.
+// The switch holds at most 8192 IPv4 and 4096 IPv6 external groups, about 12k
+// routes, which fits within 10 MiB with headroom.
+//
+// TODO: Enforce multicast route limits in Omicron based on the switch's
+// IPv4 and IPv6 table capacities (see
+// <https://github.com/oxidecomputer/dendrite/blob/84867e9596d0d95f044c46da80ef3217cfca3b2c/dpd/p4/constants.p4#L20-L31>).
+pub(crate) const MAX_EXCHANGE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PullSections {
+    #[default]
+    All,
+    Multicast,
+}
+
+impl PullSections {
+    fn retain(self, pr: &mut v3::PullResponse) {
+        if self == PullSections::Multicast {
+            pr.underlay = None;
+            pr.tunnel = None;
+        }
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    Serialize,
+    Deserialize,
+)]
+struct PullQuery {
+    #[serde(default)]
+    sections: PullSections,
+}
+
+const PULL_MULTICAST_SECTIONS_QUERY: &str = "sections=multicast";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PullOutcome {
+    Done,
+    MulticastSuperseded,
+}
 
 #[derive(Clone)]
 pub struct ExchangeHandlerContext {
     ctx: SmContext,
     peer: PeerIdentity,
+    session: Arc<ExchangeSession>,
 }
 
 pub(crate) fn announce_underlay(
@@ -97,14 +173,27 @@ pub(crate) fn withdraw_tunnel(
 pub(crate) fn do_pull(
     ctx: &SmContext,
     addr: Ipv6Addr,
+    sections: PullSections,
     rt: &Arc<tokio::runtime::Handle>,
 ) -> Result<v3::PullResponse, ExchangeError> {
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/pull",
-        addr, ctx.config.if_index, ctx.config.exchange_port,
+    let mut uri = format!(
+        "http://[{addr}%{}]:{}/v3/pull",
+        ctx.config.if_index, ctx.config.exchange_port,
     );
-    let body = do_pull_common(uri, rt)?;
-    Ok(serde_json::from_slice(&body)?)
+    if sections == PullSections::Multicast {
+        uri = format!("{uri}?{PULL_MULTICAST_SECTIONS_QUERY}");
+    }
+    let body = rt.block_on(do_pull_common(uri))?;
+    let (pr, dropped) = decode_v3_pull(&body)?;
+    if let Some(e) = dropped.first() {
+        wrn!(
+            ctx.log,
+            ctx.config.if_name,
+            "exchange pull: dropped {} invalid multicast entries, first: {e}",
+            dropped.len(),
+        );
+    }
+    Ok(pr)
 }
 
 pub(crate) fn do_pull_v2(
@@ -113,17 +202,44 @@ pub(crate) fn do_pull_v2(
     rt: &Arc<tokio::runtime::Handle>,
 ) -> Result<v2::PullResponse, ExchangeError> {
     let uri = format!(
-        "http://[{}%{}]:{}/v2/pull",
-        addr, ctx.config.if_index, ctx.config.exchange_port,
+        "http://[{addr}%{}]:{}/v2/pull",
+        ctx.config.if_index, ctx.config.exchange_port,
     );
-    let body = do_pull_common(uri, rt)?;
+    let body = rt.block_on(do_pull_common(uri))?;
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn do_pull_common(
-    uri: String,
-    rt: &Arc<tokio::runtime::Handle>,
-) -> Result<Bytes, ExchangeError> {
+#[derive(Deserialize)]
+struct RawPullResponse {
+    underlay: Option<HashSet<v3::PathVector>>,
+    tunnel: Option<HashSet<v3::TunnelOrigin>>,
+    multicast: Option<Vec<serde_json::Value>>,
+}
+
+fn decode_v3_pull(
+    body: &[u8],
+) -> Result<(v3::PullResponse, Vec<serde_json::Error>), serde_json::Error> {
+    let entries: RawPullResponse = serde_json::from_slice(body)?;
+    let mut dropped = Vec::new();
+    let multicast = entries.multicast.map(|values| {
+        values
+            .into_iter()
+            .filter_map(|v| {
+                serde_json::from_value::<v3::MulticastPathVector>(v)
+                    .map_err(|e| dropped.push(e))
+                    .ok()
+            })
+            .collect()
+    });
+    let pr = v3::PullResponse {
+        underlay: entries.underlay,
+        tunnel: entries.tunnel,
+        multicast,
+    };
+    Ok((pr, dropped))
+}
+
+async fn do_pull_common(uri: String) -> Result<Bytes, ExchangeError> {
     let client = Client::builder(TokioExecutor::new()).build_http();
 
     let req = hyper::Request::builder()
@@ -132,43 +248,77 @@ fn do_pull_common(
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
 
-    let resp = client.request(req);
-
     // TODO: Add a counter for pull failures.
     //
     // Note that this will require not using ? or moving the entire clause
     // into a separate function and then checking for an error return. See
     // https://github.com/oxidecomputer/maghemite/issues/1045
-    rt.block_on(async move {
-        let resp = timeout(Duration::from_millis(250), resp).await??;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ExchangeError::Http(status));
-        }
-        Ok(resp.into_body().collect().await?.to_bytes())
-    })
+    let resp =
+        timeout(Duration::from_millis(250), client.request(req)).await??;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ExchangeError::Http(status));
+    }
+    Ok(resp.into_body().collect().await?.to_bytes())
 }
 
 pub(crate) fn pull(
     ctx: &SmContext,
     peer: &PeerIdentity,
+    session: &Arc<ExchangeSession>,
     rt: Arc<tokio::runtime::Handle>,
     stop: Arc<AtomicBool>,
-) -> Result<(), ExchangeError> {
+    sections: PullSections,
+) -> Result<PullOutcome, ExchangeError> {
+    let generation = session.mcast_generation();
+
     let pr: v3::PullResponse = match peer.version {
         Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
-        Version::V3 => do_pull(ctx, peer.addr, &rt)?,
+        Version::V3 => do_pull(ctx, peer.addr, sections, &rt)?,
     };
 
     if stop.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(PullOutcome::Done);
     }
+
+    Ok(import_pull(ctx, peer, session, sections, generation, pr))
+}
+
+fn import_pull(
+    ctx: &SmContext,
+    peer: &PeerIdentity,
+    session: &Arc<ExchangeSession>,
+    sections: PullSections,
+    generation: u64,
+    mut pr: v3::PullResponse,
+) -> PullOutcome {
+    sections.retain(&mut pr);
 
     let update = v3::Update::announce(pr);
 
-    handle_update(&update, ctx, peer);
+    let mcast_superseded = handle_update(
+        &update,
+        ctx,
+        peer,
+        session,
+        MulticastImportSource::Pull {
+            nexthop: peer.addr,
+            ifname: &ctx.config.if_name,
+        },
+        || session.mcast_generation() == generation,
+    );
 
-    Ok(())
+    if mcast_superseded {
+        inf!(
+            ctx.log,
+            ctx.config.if_name,
+            "dropping multicast section of pull from {peer}: \
+             a multicast push from the peer superseded it mid-pull",
+        );
+        return PullOutcome::MulticastSuperseded;
+    }
+
+    PullOutcome::Done
 }
 
 fn send_update(
@@ -179,12 +329,24 @@ fn send_update(
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
+    if peer.version < Version::V3
+        && update.underlay.is_none()
+        && update.tunnel.is_none()
+    {
+        return Ok(());
+    }
     ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
     match peer.version {
         Version::V2 => {
             send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
         }
-        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
+        Version::V3 => {
+            let uri = format!(
+                "http://[{}%{}]:{}/v3/push",
+                peer.addr, config.if_index, config.exchange_port,
+            );
+            send_update_v3(ctx, config, update, uri, rt, log)
+        }
     }
 }
 
@@ -204,19 +366,17 @@ fn send_update_v2(
     send_update_common(ctx, uri, payload, config, rt, log)
 }
 
+/// Push a v3 update to `uri`. This takes the full URI in order for tests to
+/// point it at a fixture server.
 fn send_update_v3(
     ctx: &SmContext,
     config: Config,
     update: v3::Update,
-    addr: Ipv6Addr,
+    uri: String,
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
     let payload = serde_json::to_string(&update)?;
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/push",
-        addr, config.if_index, config.exchange_port,
-    );
     send_update_common(ctx, uri, payload, config, rt, log)
 }
 
@@ -286,17 +446,20 @@ pub fn handler(
     ctx: SmContext,
     addr: Ipv6Addr,
     peer: PeerIdentity,
+    session: Arc<ExchangeSession>,
     log: Logger,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     let context = Arc::new(Mutex::new(ExchangeHandlerContext {
         ctx: ctx.clone(),
         peer,
+        session,
     }));
 
     let sa = SocketAddrV6::new(addr, ctx.config.exchange_port, 0, 0);
 
     let config = ConfigDropshot {
         bind_address: sa.into(),
+        default_request_body_max_bytes: MAX_EXCHANGE_BODY_BYTES,
         ..Default::default()
     };
 
@@ -385,8 +548,17 @@ async fn push_handler_common(
 ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
     let ctx = ctx.context().lock().await.clone();
 
+    if update.multicast.is_some() && ctx.peer.version < Version::V3 {
+        return Err(HttpError::for_client_error(
+            None,
+            ClientErrorStatusCode::CONFLICT,
+            "multicast exchange requires both peers to run DDM protocol v3"
+                .into(),
+        ));
+    }
+
     tokio::task::spawn_blocking(move || {
-        handle_update(&update, &ctx.ctx, &ctx.peer);
+        handle_push(&update, &ctx.ctx, &ctx.peer, &ctx.session);
     })
     .await
     .map_err(|e| {
@@ -408,14 +580,33 @@ async fn pull_handler_v2(
         .map(|res| res.map(Into::into))
 }
 
+/// Peers that advertise version 2 may still call this endpoint, so the
+/// multicast section is only filled in for peers we exchange with at v3.
 #[endpoint {
     method = GET,
     path = "/v3/pull",
 }]
 async fn pull_handler(
     ctx: RequestContext<Arc<Mutex<ExchangeHandlerContext>>>,
+    query: Query<PullQuery>,
 ) -> Result<HttpResponseOk<v3::PullResponse>, HttpError> {
-    pull_handler_common(ctx).await
+    let query = query.into_inner();
+    let handler = ctx.context().lock().await.clone();
+    let multicast = (handler.peer.version >= Version::V3)
+        .then(|| collect_multicast(&handler));
+
+    let (underlay, tunnel) = if query.sections == PullSections::All {
+        let HttpResponseOk(pr) = pull_handler_common(ctx).await?;
+        (pr.underlay, pr.tunnel)
+    } else {
+        (None, None)
+    };
+
+    Ok(HttpResponseOk(v3::PullResponse {
+        underlay,
+        tunnel,
+        multicast,
+    }))
 }
 
 async fn pull_handler_common(
@@ -479,15 +670,62 @@ async fn pull_handler_common(
         } else {
             Some(tunnel)
         },
+        multicast: None,
     }))
 }
 
-fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
+fn handle_push(
+    update: &v3::Update,
+    ctx: &SmContext,
+    peer: &PeerIdentity,
+    session: &Arc<ExchangeSession>,
+) {
+    if update.multicast.as_ref().is_some_and(|m| !m.is_empty()) {
+        session.bump_mcast_generation();
+    }
+    handle_update(
+        update,
+        ctx,
+        peer,
+        session,
+        MulticastImportSource::Push,
+        || true,
+    );
+}
+
+fn handle_update(
+    update: &v3::Update,
+    ctx: &SmContext,
+    peer: &PeerIdentity,
+    session: &Arc<ExchangeSession>,
+    mcast_source: MulticastImportSource,
+    mcast_still_current: impl FnOnce() -> bool,
+) -> bool {
     ctx.stats.updates_received.fetch_add(1, Ordering::Relaxed);
 
-    if update.is_empty() {
-        return;
+    let mcast_snapshot = update.multicast.is_some()
+        && matches!(mcast_source, MulticastImportSource::Pull { .. });
+    if update.is_empty() && !mcast_snapshot {
+        return false;
     }
+
+    let _update_guard = {
+        let current_session = ctx.iface.session();
+        if session.is_canceled()
+            || !current_session
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, session))
+        {
+            inf!(
+                ctx.log,
+                ctx.config.if_name,
+                "discarding update from stale peer {}",
+                peer.addr,
+            );
+            return false;
+        }
+        session.update_guard()
+    };
 
     if let Some(underlay_update) = &update.underlay {
         handle_underlay_update(underlay_update, ctx, peer);
@@ -497,12 +735,38 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
         handle_tunnel_update(tunnel_update, ctx, peer);
     }
 
+    let multicast = update.multicast.as_ref().map(|multicast_update| {
+        handle_multicast_update(
+            multicast_update,
+            ctx,
+            peer,
+            mcast_source,
+            mcast_still_current,
+        )
+    });
+
+    let mcast_superseded = matches!(multicast, Some(None));
+
     // distribute updates, unless there is nothing to distribute
 
-    if ctx.config.kind == RouterKind::Transit
-        && let Err(e) = ctx
-            .tx
-            .send(Event::Peer(PeerEvent::Redistribute(update.clone())))
+    if ctx.config.kind != RouterKind::Transit {
+        return mcast_superseded;
+    }
+
+    let mut redistribute = v3::Update {
+        underlay: update.underlay.clone(),
+        tunnel: update.tunnel.clone(),
+        multicast: multicast.flatten().filter(|m| !m.is_empty()),
+    };
+    if session.is_canceled() {
+        redistribute = redistribute.withdrawals_only();
+    }
+
+    if !redistribute.is_empty()
+        && let Err(e) = ctx.tx.send(Event::Peer(PeerEvent::Redistribute {
+            update: Arc::new(redistribute),
+            session: session.clone(),
+        }))
     {
         wrn!(
             ctx.log,
@@ -510,6 +774,8 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
             "failed to send update to SM: {e:?}"
         );
     }
+
+    mcast_superseded
 }
 
 fn handle_tunnel_update(
