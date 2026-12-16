@@ -32,6 +32,10 @@ use std::net::IpAddr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::v14::rdb::rib::AddressFamily;
+use crate::validated::validated;
 
 pub use dpd_types_versions::v8::mcast::{
     UnderlayMulticastError, UnderlayMulticastIpv6,
@@ -297,14 +301,198 @@ impl MulticastRoute {
     }
 }
 
+impl fmt::Display for MulticastRoute {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} underlay={} origin={}",
+            self.key, self.underlay_group, self.source_protocol
+        )
+    }
+}
+
+impl fmt::Display for MulticastSourceProtocol {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static { group_id } => {
+                write!(f, "static group_id={group_id}")
+            }
+        }
+    }
+}
+
 /// Protocol that originated a multicast route entry.
+//
+// TODO: Add a route-origin filter to MRIB queries in the API version
+// introducing dynamic origins (e.g., IGMP or MLD).
 #[derive(
     Debug, Copy, Clone, Serialize, Deserialize, JsonSchema, Eq, PartialEq,
 )]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum MulticastSourceProtocol {
     /// Static route configured via API.
-    Static,
+    Static {
+        /// ID of the Nexus multicast group that added this route.
+        ///
+        /// Deletion requests match this ID to distinguish groups that reuse
+        /// a multicast address.
+        group_id: Uuid,
+    },
+}
+
+/// A static multicast route.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct StaticMulticastRoute {
+    /// The multicast route key `(S,G)` or `(*,G)`.
+    pub key: MulticastRouteKey,
+    /// Underlay multicast group address (`ff04::/64`).
+    pub underlay_group: UnderlayMulticastIpv6,
+    /// ID of the Nexus multicast group that added this route.
+    pub group_id: Uuid,
+}
+
+/// Request body for adding static multicast routes to the MRIB.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MribAddStaticRequest {
+    /// List of static multicast routes to add.
+    pub routes: Vec<StaticMulticastRoute>,
+}
+
+/// Request body for deleting static multicast routes from the MRIB.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MribDeleteStaticRequest {
+    /// List of route keys to delete.
+    pub keys: Vec<MulticastRouteKey>,
+    /// Only routes added under this group ID are removed.
+    pub group_id: Uuid,
+}
+
+/// A multicast group scoped to the Nexus group that added its routes. It
+/// matches all sources for that group.
+#[derive(
+    Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash,
+)]
+pub struct StaticMulticastGroupKey {
+    /// Overlay multicast group address.
+    pub group: ExternalMulticastIp,
+    /// ID of the Nexus multicast group.
+    pub group_id: Uuid,
+}
+
+/// Request body for deleting every static route of a multicast group.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MribDeleteStaticGroupRequest {
+    /// Groups to delete. Each covers `(*,G)` and every `(S,G)` added under its
+    /// group ID.
+    pub groups: Vec<StaticMulticastGroupKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MribQueryError {
+    #[error("Address {addr} is not in address family {address_family:?}")]
+    AddressFamilyMismatch {
+        addr: IpAddr,
+        address_family: AddressFamily,
+    },
+
+    #[error(transparent)]
+    Route(#[from] MulticastRouteError),
+}
+
+validated! {
+    /// Filters for MRIB routes.
+    ///
+    /// An unfiltered query matches all routes, while each supplied filter
+    /// narrows the result.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+    pub struct MribQuery {
+        /// Filter by multicast group address.
+        #[serde(default)]
+        group: Option<ExternalMulticastIp>,
+        /// Filter by unicast source address.
+        ///
+        /// Omit to match both `(*,G)` and `(S,G)` routes.
+        #[serde(default)]
+        source: Option<IpAddr>,
+        /// Filter by address family.
+        ///
+        /// An explicit family must agree with any supplied group or source.
+        #[serde(default)]
+        address_family: Option<AddressFamily>,
+    }
+
+    type Error = MribQueryError;
+
+    fn validate_family_filter(query) {
+        let Some(address_family) = query.address_family else {
+            return Ok(());
+        };
+        let in_family = |addr: &IpAddr| match address_family {
+            AddressFamily::Ipv4 => addr.is_ipv4(),
+            AddressFamily::Ipv6 => addr.is_ipv6(),
+        };
+
+        match query
+            .group
+            .map(|g| g.ip())
+            .into_iter()
+            .chain(query.source)
+            .find(|addr| !in_family(addr))
+        {
+            Some(addr) => Err(MribQueryError::AddressFamilyMismatch {
+                addr,
+                address_family,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn validate_source_filter(query) {
+        let Some(source) = query.source else {
+            return Ok(());
+        };
+
+        match (source, query.group.map(|g| g.ip())) {
+            (IpAddr::V4(_), Some(group @ IpAddr::V6(_)))
+            | (IpAddr::V6(_), Some(group @ IpAddr::V4(_))) => {
+                Err(MulticastRouteError::SourceFamilyMismatch {
+                    source_ip: source,
+                    group,
+                }
+                .into())
+            }
+            (IpAddr::V4(s), _) => {
+                UnicastAddrV4::new(s).map_err(MulticastRouteError::from)?;
+                Ok(())
+            }
+            (IpAddr::V6(s), _) => {
+                UnicastAddrV6::new(s).map_err(MulticastRouteError::from)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl MribQuery {
+    pub fn family(&self) -> Option<AddressFamily> {
+        let family_of = |addr: IpAddr| {
+            if addr.is_ipv4() {
+                AddressFamily::Ipv4
+            } else {
+                AddressFamily::Ipv6
+            }
+        };
+        self.address_family
+            .or_else(|| self.group.map(|g| family_of(g.ip())))
+            .or_else(|| self.source.map(family_of))
+    }
+
+    pub fn matches(&self, key: &MulticastRouteKey) -> bool {
+        self.group.is_none_or(|group| key.group() == group)
+            && self
+                .source
+                .is_none_or(|source| key.source() == Some(source))
+    }
 }
 
 #[cfg(test)]

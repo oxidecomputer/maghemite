@@ -4441,6 +4441,7 @@ dependencies = [
  "gateway-client",
  "hostname 0.4.2",
  "http",
+ "mg-admin-client 0.1.0",
  "mg-api",
  "mg-api-types",
  "mg-api-types-versions",
@@ -4460,7 +4461,6 @@ dependencies = [
  "slog",
  "slog-error-chain",
  "smf 0.10.0 (git+https://github.com/illumos/smf-rs?branch=main)",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -6632,6 +6632,7 @@ dependencies = [
  "slog",
  "tempfile",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

@@ -38,11 +38,14 @@ mod bfd_admin;
 mod bgp_admin;
 mod error;
 mod log;
+mod mrib_admin;
 mod oxstats;
 mod rib_admin;
 mod signal;
 mod smf;
 mod static_admin;
+#[cfg(test)]
+mod test;
 mod unnumbered_manager;
 mod validation;
 
