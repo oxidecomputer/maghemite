@@ -3,8 +3,8 @@
 source .github/buildomat/common.sh
 
 export MAGHEMITE_VERSION=`git rev-parse HEAD`
-export SOFTNPU_VERSION=77ba891f8b8c2288ac8d01d3c372892ad1111592
-export SIDECAR_LITE_VERSION=2e7bd9b52a90224fb227e72c27623beb5b827e57
+export SOFTNPU_VERSION=8b7ee615ed52f71766cfabccb47b9daadd483a23
+export SIDECAR_LITE_VERSION=4d57f3a1fac7e5ed2a63ab5bc54b9b18b7b2cf73
 # ddm version associated with last omicron release. tests/Cargo.toml updated by
 # renovate.
 export DDM_PREV_VERSION=`sed -n 's/^ddm-admin-client-prev = .*rev = "\(.*\)".*/\1/p' tests/Cargo.toml`
