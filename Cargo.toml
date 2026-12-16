@@ -116,7 +116,7 @@ colored = "3.1"
 strum = { version = "0.28", features = ["derive"] }
 ztest = { git = "https://github.com/oxidecomputer/falcon", branch = "main" }
 libfalcon = { git = "https://github.com/oxidecomputer/falcon", branch = "main" }
-anstyle = "1.0.14"
+anstyle = "1.0.15"
 nom = "8.0"
 num_enum = "0.7.6"
 openapiv3 = "2.2.0"
