@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+dpd-types-versions.workspace = true
+mg-api-types-versions.workspace = true
 oxnet.workspace = true
 schemars.workspace = true
 serde.workspace = true

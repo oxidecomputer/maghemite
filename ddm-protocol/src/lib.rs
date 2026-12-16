@@ -8,6 +8,55 @@ use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 
 pub mod v2;
 pub mod v3;
+pub mod v4;
+
+impl From<v3::Update> for v4::Update {
+    fn from(value: v3::Update) -> Self {
+        Self {
+            underlay: value.underlay,
+            tunnel: value.tunnel,
+            // v3 has no multicast field.
+            multicast: None,
+        }
+    }
+}
+
+impl From<v4::Update> for v3::Update {
+    fn from(value: v4::Update) -> Self {
+        // The multicast field is not representable in the v3 form and is
+        // dropped outright.
+        let v4::Update {
+            underlay,
+            tunnel,
+            multicast: _,
+        } = value;
+        Self { underlay, tunnel }
+    }
+}
+
+impl From<v3::PullResponse> for v4::PullResponse {
+    fn from(value: v3::PullResponse) -> Self {
+        Self {
+            underlay: value.underlay,
+            tunnel: value.tunnel,
+            // v3 has no multicast field.
+            multicast: None,
+        }
+    }
+}
+
+impl From<v4::PullResponse> for v3::PullResponse {
+    fn from(value: v4::PullResponse) -> Self {
+        // The multicast field is not representable in the v3 form and is
+        // dropped outright.
+        let v4::PullResponse {
+            underlay,
+            tunnel,
+            multicast: _,
+        } = value;
+        Self { underlay, tunnel }
+    }
+}
 
 impl From<v2::Update> for v3::Update {
     fn from(value: v2::Update) -> Self {

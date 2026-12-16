@@ -13,7 +13,7 @@ reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 slog.workspace = true
-slog-error-chain.workspace = true
+slog-error-chain = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 # illumos-only deps used by the dataplane backends. Gated by the `backend`
