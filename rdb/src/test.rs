@@ -4,11 +4,22 @@
 
 //! Test utilities for rdb tests.
 
+#[cfg(test)]
+use crate::types::UnderlayMulticastIpv6;
 use crate::{Db, error::Error};
 use client_common::eprintln_nopipe;
 use slog::Logger;
+#[cfg(test)]
+use std::net::Ipv6Addr;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Create an underlay multicast group address for tests.
+#[cfg(test)]
+pub(crate) fn underlay_group() -> UnderlayMulticastIpv6 {
+    UnderlayMulticastIpv6::new(Ipv6Addr::new(0xff04, 0, 0, 0, 0, 0, 0, 1))
+        .expect("valid test underlay address")
+}
 
 /// A test database wrapper that automatically cleans up the database directory
 /// when dropped, but only if the test succeeded.
@@ -100,7 +111,9 @@ impl Drop for TestDb {
 /// // Create some example static routes
 /// let routes = vec![
 ///     StaticRouteKey {
-///         prefix: "10.0.0.0/24".parse().unwrap(),
+///         prefix: rdb::RibPrefix::with_host_cleared(
+///             "10.0.0.0/24".parse().unwrap(),
+///         ),
 ///         nexthop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
 ///         vlan_id: None,
 ///         rib_priority: 0,

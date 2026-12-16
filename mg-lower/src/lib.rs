@@ -16,10 +16,9 @@ use ddm_api_types_versions::latest::net::TunnelOrigin;
 use dendrite::link_is_up;
 use log::mgl_log;
 use mg_common::stats::MgLowerStats as Stats;
-use oxnet::IpNet;
 use platform::{Ddm, Dpd, SwitchZone};
 use rdb::Rib;
-use rdb::{DEFAULT_ROUTE_PRIORITY, Db, PrefixChangeNotification};
+use rdb::{DEFAULT_ROUTE_PRIORITY, Db, PrefixChangeNotification, RibPrefix};
 use slog::Logger;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -201,30 +200,31 @@ fn handle_change(
 pub(crate) fn sync_prefix(
     tep: Ipv6Addr,
     rib_loc: &Rib,
-    prefix: &IpNet,
+    prefix: &RibPrefix,
     dpd: &impl Dpd,
     ddm: &impl Ddm,
     sw: &impl SwitchZone,
     log: &Logger,
     rt: &Arc<tokio::runtime::Handle>,
 ) -> Result<(), Error> {
+    let net = prefix.net();
     // The current routes that are on the ASIC.
     let dpd_current =
-        get_routes_for_prefix(dpd, prefix, rt.clone(), log.clone())?;
+        get_routes_for_prefix(dpd, &net, rt.clone(), log.clone())?;
 
     // The current tunnel routes in ddm
     let ddm_current = rt
         .block_on(async { ddm.get_originated_tunnel_endpoints().await })?
         .into_inner()
         .into_iter()
-        .filter(|x| x.overlay_prefix == *prefix)
+        .filter(|x| x.overlay_prefix == net)
         .collect::<HashSet<_>>();
 
     // The best routes in the RIB
     let mut best: HashSet<RouteHash> = HashSet::new();
     if let Some(paths) = rib_loc.get(prefix) {
         for path in paths {
-            best.insert(RouteHash::for_prefix_path(sw, *prefix, path.clone())?);
+            best.insert(RouteHash::for_prefix_path(sw, net, path.clone())?);
         }
     }
 

@@ -317,6 +317,12 @@ impl From<oxnet::Ipv6Net> for Prefix6 {
     }
 }
 
+// TODO: `Prefix4` and `Prefix6` accept any `u8` length, which makes
+// legacy requests (outdated versions) with a width past 32 (or 128)
+// panic here before the handler can validate it.
+//
+// A `TryFrom` would let the handler return a 400 while keeping the
+// published request types.
 impl From<Prefix4> for oxnet::Ipv4Net {
     fn from(value: Prefix4) -> Self {
         Self::new(value.value, value.length).unwrap()
