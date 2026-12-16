@@ -294,9 +294,42 @@ impl ImportedMulticast {
     }
 
     // TODO: For multirack, revisit advertising a single vector per
-    // destination (RFD 488). Servers announce groups with an empty path,
-    // but when transit routers peer across racks, we may learn different
-    // paths for the same group.
+    // destination to each peer. RFD 488 (Multicast Between Instances
+    // Across Racks) defers the choice of replication strategy to a future RFD.
+    //
+    // Servers announce groups with an empty path without redistributing
+    // subscriptions. Within a rack, a transit router advertises itself as
+    // the root of a multicast subtree. We advertise the same vector
+    // (i.e., our router ID) whichever subscribing server we select.
+    //
+    // Each transit router checks path eligibility for its own set of peers.
+    // Advertising one path to a transit can hide the only path it could
+    // advertise to another. In Nicolas's example on #976, S1 and S2
+    // subscribe to the same group.
+    //
+    //       S1
+    //        |
+    //        A
+    //       / \
+    //      B   C
+    //       \ /
+    //        D
+    //        |
+    //       S2
+    //
+    // D learns [A, B] via B, [A, C] via C and [] via S2. If B and C both
+    // sort ahead of S2 by nexthop, D advertises [A, C, D] to B (skipping
+    // B's own route) and [A, B, D] to C.
+    //
+    // B and C each filter the path from D when advertising to A because
+    // it includes A. This hides S2's subscription from A.
+    //
+    // As Ry noted on #976, a forwarding loop can form even with loop-free
+    // advertisements. Suppose racks X and Y each have two switches and a
+    // subscriber to the same group. If we replicate over all four links
+    // between racks, a packet can follow X0 -> Y0 -> X1 -> Y1 -> X0.
+    // At Y0, for example, Dendrite drops the replica for the ingress port
+    // (the link to X0) and forwards the replica toward X1.
     fn eligible_route(
         &self,
         destination: &MulticastDestination,
