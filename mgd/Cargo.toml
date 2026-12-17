@@ -16,7 +16,6 @@ bgp.workspace = true
 rdb.workspace = true
 anyhow.workspace = true
 camino.workspace = true
-port-file.workspace = true
 clap.workspace = true
 slog.workspace = true
 slog-error-chain.workspace = true

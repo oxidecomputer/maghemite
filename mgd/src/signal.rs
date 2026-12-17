@@ -6,14 +6,17 @@ use crate::admin::HandlerContext;
 use crate::log::sig_log;
 use crate::smf::smf_refresh;
 use slog::Logger;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 
 const UNIT_SIG: &str = "signal";
 
 pub(crate) async fn handle_signals(
     mut ch: Receiver<Arc<HandlerContext>>,
+    addr_tx: watch::Sender<Vec<SocketAddr>>,
     log: Logger,
 ) -> anyhow::Result<()> {
     let mut sigusr1 = signal(SignalKind::user_defined1())?;
@@ -29,7 +32,9 @@ pub(crate) async fn handle_signals(
 
         loop {
             sigusr1.recv().await;
-            if let Err(e) = smf_refresh(ctx.clone(), log.clone()).await {
+            if let Err(e) =
+                smf_refresh(ctx.clone(), &addr_tx, log.clone()).await
+            {
                 sig_log!(log, error, "smf update on sigusr1 failed: {e}";
                     "error" => format!("{e}")
                 );
