@@ -13,9 +13,9 @@ use ddm::defaults::{
 };
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use ddm::reconciler::{ServerReconciler, TransitReconciler};
+use ddm::sm::StateMachine;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
-use ddm::sm::{Interface, InterfaceState};
-use ddm::sm::{SmContext, StateMachine};
+use ddm::sm::{Interface, InterfaceState, SmContext};
 use ddm_api_types::DEFAULT_ADMIN_PORT;
 use ddm_api_types::db::RouterKind;
 use mg_common::api_server::{
