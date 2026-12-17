@@ -314,6 +314,38 @@ impl Exchange {
         Err(InitialSyncError::MaxAttemptsExceeded)
     }
 
+    /// Spawn a background thread to periodically send the peer Pull messages.
+    fn spawn_periodic_pull(
+        &self,
+        pull_stop: Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        let peer = self.peer.clone();
+        let rt = self.ctx.rt.clone();
+        let log = self.log.clone();
+        let interval = self.ctx.config.exchange_pull_interval;
+        let if_name = self.ctx.config.if_name.clone();
+        let ctx = self.ctx.clone();
+
+        spawn(move || {
+            loop {
+                if pull_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                if let Err(e) = crate::exchange::pull(
+                    &ctx,
+                    &peer,
+                    rt.clone(),
+                    pull_stop.clone(),
+                ) {
+                    wrn!(log, if_name, "exchange periodic pull error: {e}");
+                }
+
+                sleep(interval);
+            }
+        })
+    }
+
     fn wait_for_exchange_server_to_start(&self) {
         inf!(
             self.log,
@@ -349,11 +381,21 @@ impl Exchange {
         &mut self,
         exchange_thread: &tokio::task::JoinHandle<()>,
         pull_stop: &AtomicBool,
+        periodic_pull_handle: Option<JoinHandle<()>>,
     ) {
         // Stop other threads that may update the rib after we clear for expiry.
         pull_stop.store(true, Ordering::Relaxed);
-
         exchange_thread.abort();
+        if let Some(handle) = periodic_pull_handle
+            && let Err(e) = handle.join()
+        {
+            err!(
+                self.log,
+                self.ctx.config.if_name,
+                "failed to join periodic pull thread: {e:?}",
+            );
+        }
+
         let (mut to_remove, to_remove_tnl) =
             self.ctx.db.remove_nexthop_routes(self.peer.addr);
 
@@ -518,7 +560,7 @@ impl State for Exchange {
                 self.ctx.config.if_name,
                 "initial sync failed: {e}"
             );
-            self.expire_peer(&exchange_thread, &pull_stop);
+            self.expire_peer(&exchange_thread, &pull_stop, None);
             return (
                 Some(Box::new(Solicit::new(
                     self.ctx.clone(),
@@ -529,7 +571,7 @@ impl State for Exchange {
         }
 
         if self.send_pending().is_err() {
-            self.expire_peer(&exchange_thread, &pull_stop);
+            self.expire_peer(&exchange_thread, &pull_stop, None);
             return (
                 Some(Box::new(Solicit::new(
                     self.ctx.clone(),
@@ -549,6 +591,8 @@ impl State for Exchange {
                 &mut self.ctx.event_channels,
             );
         }
+
+        let periodic_pull = self.spawn_periodic_pull(pull_stop.clone());
 
         loop {
             let e = match event.recv() {
@@ -592,7 +636,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed announce",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -629,7 +677,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel announce",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -667,7 +719,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed withdraw",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -705,7 +761,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel withdraw",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -726,7 +786,11 @@ impl State for Exchange {
                         "administratively expiring peer {}",
                         peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),
@@ -786,7 +850,11 @@ impl State for Exchange {
                     if let Some(x) = self.ctx.discovery_stop.as_mut() {
                         x.store(true, Ordering::Relaxed);
                     }
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
                     return (None, event);
                 }
                 Event::Peer(PeerEvent::Push(update)) => {
@@ -804,7 +872,11 @@ impl State for Exchange {
 
                     if self.do_push(push).is_err() {
                         update_pending(&mut self.ctx.pending_update, &update);
-                        self.expire_peer(&exchange_thread, &pull_stop);
+                        self.expire_peer(
+                            &exchange_thread,
+                            &pull_stop,
+                            Some(periodic_pull),
+                        );
                         return (
                             Some(Box::new(Solicit::new(
                                 self.ctx.clone(),
@@ -860,7 +932,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed solicit",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
                     return (
                         Some(Box::new(Init::new(
                             self.ctx.clone(),
@@ -885,7 +961,11 @@ impl State for Exchange {
                         "discovered peer changed to {peer}, expiring peer {}",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),
@@ -902,7 +982,11 @@ impl State for Exchange {
                         "peer {} expired by discovery subsystem",
                         self.peer,
                     );
-                    self.expire_peer(&exchange_thread, &pull_stop);
+                    self.expire_peer(
+                        &exchange_thread,
+                        &pull_stop,
+                        Some(periodic_pull),
+                    );
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),

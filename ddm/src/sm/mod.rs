@@ -170,6 +170,9 @@ pub struct Config {
     /// How long to wait for a response to exchange messages.
     pub exchange_timeout: Duration,
 
+    /// How long to wait between each periodic Pull message sent to a peer.
+    pub exchange_pull_interval: Duration,
+
     /// The kind of router this is, server or transit.
     pub kind: RouterKind,
 

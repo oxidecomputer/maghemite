@@ -7,6 +7,8 @@ use camino::Utf8PathBuf;
 use clap::{ArgGroup, Parser};
 use ddm::admin::{ApiHandlerContext, RouterStats, Tunables};
 use ddm::db::Db;
+#[cfg(all(feature = "backend", target_os = "illumos"))]
+use ddm::defaults::EXCHANGE_PULL_INTERVAL;
 use ddm::defaults::{
     DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL, millis_u64,
@@ -70,6 +72,11 @@ struct Arg {
     /// How long to wait for a response to exchange messages (milliseconds).
     #[arg(long, default_value_t = millis_u64(EXCHANGE_TIMEOUT))]
     pub exchange_timeout: u64,
+
+    /// How long to wait between pulls from a peer (milliseconds). Defaults to
+    /// `EXCHANGE_PULL_INTERVAL`.
+    #[arg(long)]
+    pub exchange_pull_interval: Option<u64>,
 
     /// Address to listen on for the admin API.
     #[arg(long, default_value_t = Ipv6Addr::UNSPECIFIED.into())]
@@ -338,6 +345,10 @@ fn start_state_machines(
             ),
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
+            exchange_pull_interval: arg
+                .exchange_pull_interval
+                .map(Duration::from_millis)
+                .unwrap_or(EXCHANGE_PULL_INTERVAL),
             exchange_port: arg.exchange_port,
             aobj_name: name.clone(),
             if_name: String::new(),

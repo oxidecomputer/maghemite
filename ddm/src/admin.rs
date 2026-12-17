@@ -4,8 +4,8 @@
 
 use crate::db::Db;
 use crate::defaults::{
-    DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
-    EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL,
+    DISCOVERY_READ_TIMEOUT, EXCHANGE_PULL_INTERVAL, EXCHANGE_TCP_PORT,
+    EXCHANGE_TIMEOUT, EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL,
 };
 use crate::oxstats::StatsServer;
 use crate::sm::{
@@ -523,6 +523,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 discovery_read_timeout: ctx.tunables.discovery_read_timeout,
                 ip_addr_wait: ctx.tunables.ip_addr_wait,
                 exchange_timeout: ctx.tunables.exchange_timeout,
+                exchange_pull_interval: EXCHANGE_PULL_INTERVAL,
                 exchange_port: ctx.tunables.exchange_tcp_port,
                 aobj_name: addr_obj.clone(),
                 if_name: String::default(), // initialized in state machine

@@ -9,6 +9,7 @@ pub const EXPIRE_THRESHOLD: Duration = Duration::from_millis(5000);
 pub const DISCOVERY_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const IP_ADDR_WAIT: Duration = Duration::from_millis(1000);
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(3000);
+pub const EXCHANGE_PULL_INTERVAL: Duration = Duration::from_millis(30000);
 
 pub const EXCHANGE_TCP_PORT: u16 = 0xdddd;
 
