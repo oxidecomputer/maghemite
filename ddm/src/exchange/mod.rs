@@ -52,13 +52,3 @@ pub enum ExchangeError {
     #[error("json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
 }
-
-#[cfg(all(feature = "backend", target_os = "illumos"))]
-#[derive(Error, Debug)]
-pub enum InitialSyncError {
-    #[error("Pull stop signal received")]
-    PullStopSignaled,
-
-    #[error("Initial Sync exceeded the maximum attempts")]
-    MaxAttemptsExceeded,
-}

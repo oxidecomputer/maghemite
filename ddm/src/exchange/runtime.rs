@@ -33,7 +33,7 @@ use slog::{Logger, o};
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -153,16 +153,11 @@ pub(crate) fn pull(
     ctx: &SmContext,
     peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
-    stop: Arc<AtomicBool>,
 ) -> Result<(), ExchangeError> {
     let pr: v3::PullResponse = match peer.version {
         Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
         Version::V3 => do_pull(ctx, peer.addr, &rt)?,
     };
-
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
 
     let update = v3::Update::announce(pr);
 
