@@ -485,20 +485,25 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
         return;
     }
 
+    // Redistribute only what changed in the db. Most of a periodic pull is
+    // routes we already have, and pushing those to every other peer again
+    // tells them nothing new.
+    let mut changes = v3::Update::default();
+
     if let Some(underlay_update) = &update.underlay {
-        handle_underlay_update(underlay_update, ctx, peer);
+        changes.underlay = handle_underlay_update(underlay_update, ctx, peer);
     }
 
     if let Some(tunnel_update) = &update.tunnel {
-        handle_tunnel_update(tunnel_update, ctx, peer);
+        changes.tunnel = handle_tunnel_update(tunnel_update, ctx, peer);
     }
 
     // distribute updates, unless there is nothing to distribute
 
     if ctx.config.kind == RouterKind::Transit
-        && let Err(e) = ctx
-            .tx
-            .send(Event::Peer(PeerEvent::Redistribute(update.clone())))
+        && !changes.is_empty()
+        && let Err(e) =
+            ctx.tx.send(Event::Peer(PeerEvent::Redistribute(changes)))
     {
         wrn!(
             ctx.log,
@@ -508,11 +513,14 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which tunnel origins are reachable, or `None` if
+/// nothing changed.
 fn handle_tunnel_update(
     update: &v3::TunnelUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::TunnelUpdate> {
     let mut import = HashSet::new();
     let mut remove = HashSet::new();
     let db = &ctx.db;
@@ -528,7 +536,7 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.import_tunnel(&import);
+    let announced = db.import_tunnel(&import);
 
     for x in &update.withdraw {
         remove.insert(TunnelRoute {
@@ -541,14 +549,27 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.delete_import_tunnel(&remove);
+    let withdrawn = db.delete_import_tunnel(&remove);
+
+    let changes = v3::TunnelUpdate {
+        announce: announced,
+        withdraw: withdrawn,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which path vectors are reachable, or `None` if
+/// nothing changed.
 fn handle_underlay_update(
     update: &v3::UnderlayUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::UnderlayUpdate> {
     let mut import = HashSet::new();
     let db = &ctx.db;
 
@@ -565,7 +586,7 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.import(&import);
+    let announced = db.import(&import);
 
     let mut withdraw = HashSet::new();
     for prefix in &update.withdraw {
@@ -576,5 +597,15 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.delete_import(&withdraw);
+    let withdrawn = db.delete_import(&withdraw);
+
+    let changes = v3::UnderlayUpdate {
+        announce: announced,
+        withdraw: withdrawn,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }
