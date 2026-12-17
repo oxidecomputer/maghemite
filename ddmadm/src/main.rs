@@ -439,8 +439,7 @@ async fn peer_stats(client: &Client, args: PeerStats) -> Result<()> {
     }
 
     if let Some(addrobj) = &args.addrobj {
-        let addrobj = addrobj.to_string();
-        sessions.retain(|name, _| *name == addrobj);
+        sessions.retain(|name, _| name == addrobj.as_str());
         if sessions.is_empty() {
             return Err(anyhow!("no session on address object {addrobj}"));
         }

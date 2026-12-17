@@ -565,7 +565,7 @@ fn handle_underlay_update(
         import.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.addrobj_name.interface().clone(),
+            ifname: ctx.config.addrobj_name.to_interface(),
             path: prefix.path.clone(),
         });
     }
@@ -576,7 +576,7 @@ fn handle_underlay_update(
         withdraw.insert(Route {
             destination: prefix.destination,
             nexthop: peer.addr,
-            ifname: ctx.config.addrobj_name.interface().clone(),
+            ifname: ctx.config.addrobj_name.to_interface(),
             path: prefix.path.clone(),
         });
     }

@@ -56,10 +56,8 @@ pub struct ServerReconciler {
 
 impl ServerReconciler {
     pub fn new(db: Db, log: Logger, valid_addrobjs: &[AddrObj]) -> Self {
-        let routable_interfaces = valid_addrobjs
-            .iter()
-            .map(|addrobj| addrobj.interface().clone())
-            .collect();
+        let routable_interfaces =
+            valid_addrobjs.iter().map(AddrObj::to_interface).collect();
         Self {
             backend: Arc::new(IllumosBackend::new(&log, routable_interfaces)),
             db,

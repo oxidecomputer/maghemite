@@ -31,15 +31,15 @@ const AOBJ_TAG_MAX_LEN: usize = IPADM_AOBJ_USTRSIZ - 1;
 
 /// An illumos IP interface name, e.g. `cxgbe0` or `tfportrear0_0.100`.
 ///
-/// Names follow the kernel's rule for plumbing an IP interface: a letter, then
-/// `[A-Za-z0-9._]*`, then a unit number (at most `LIFNAMSIZ - 1` bytes). The
-/// unit number is the entire trailing run of digits (the kernel's PPA),
-/// containing no leading zero.
+/// The kernel limits an interface name to `LIFNAMSIZ - 1` bytes. A name
+/// starts with a letter, followed by `[A-Za-z0-9._]*` and then a unit number,
+/// the PPA (physical point of attachment). The unit number is the entire
+/// trailing run of digits, without a leading zero, which is why the kernel
+/// rejects `net01`. We also reject logical interface names (e.g. `net0:1`).
 ///
-/// `net01` is rejected instead of being read as `net0` plus `1`. Logical
-/// interfaces (`net0:1`) are not interface names.
-///
-/// See `ill_get_ppa_ptr` in
+/// See `LIFNAMSIZ` in
+/// <https://github.com/illumos/illumos-gate/blob/45a931d1dc0d5f5aa8a69c6300fb06acafc77078/usr/src/uts/common/net/if.h#L339-L349>
+/// and `ill_get_ppa_ptr` in
 /// <https://github.com/illumos/illumos-gate/blob/45a931d1dc0d5f5aa8a69c6300fb06acafc77078/usr/src/uts/common/inet/ip/ip_if.c#L2858-L2898>.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InterfaceName(String);
@@ -86,8 +86,8 @@ pub enum InterfaceNameError {
 /// <https://github.com/illumos/illumos-gate/blob/45a931d1dc0d5f5aa8a69c6300fb06acafc77078/usr/src/cmd/cmd-inet/lib/ipmgmtd/ipmgmt_persist.c#L1058-L1132>.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AddrObj {
-    interface: InterfaceName,
     name: String,
+    interface_len: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -121,16 +121,20 @@ impl AddrObj {
         tag: &str,
     ) -> Result<Self, AddrObjError> {
         validate_tag(tag)?;
+        let interface_len = interface.as_str().len();
         let name = format!("{interface}/{tag}");
-        Ok(Self { interface, name })
+        Ok(Self {
+            name,
+            interface_len,
+        })
     }
 
-    pub fn interface(&self) -> &InterfaceName {
-        &self.interface
+    pub fn to_interface(&self) -> InterfaceName {
+        InterfaceName(self.name[..self.interface_len].to_owned())
     }
 
     pub fn tag(&self) -> &str {
-        &self.name[self.interface.as_str().len() + 1..]
+        &self.name[self.interface_len + "/".len()..]
     }
 
     pub fn as_str(&self) -> &str {
@@ -299,10 +303,18 @@ mod tests {
         let ll: AddrObj = "net0/ll".parse().unwrap();
         let sled: AddrObj = "net0/sled6".parse().unwrap();
         assert_ne!(ll, sled);
-        assert_eq!(ll.interface(), sled.interface());
+        assert_eq!(ll.to_interface(), sled.to_interface());
 
-        let interfaces = HashSet::from([ll.interface().clone()]);
-        assert_eq!(interfaces.get("net0"), Some(ll.interface()));
+        let interfaces = HashSet::from([ll.to_interface()]);
+        assert_eq!(interfaces.get("net0"), Some(&ll.to_interface()));
+    }
+
+    #[test]
+    fn addr_objs_sort_by_full_name() {
+        let vlan: AddrObj = "net0.1/x".parse().unwrap();
+        let base: AddrObj = "net0/x".parse().unwrap();
+        assert_eq!(vlan.cmp(&base), std::cmp::Ordering::Less);
+        assert!(vlan < base);
     }
 
     #[test]
@@ -382,7 +394,7 @@ mod tests {
     fn addr_obj_parses_vlan_interface() {
         let name = "tfportrear0_0.100/ll";
         let aobj: AddrObj = name.parse().unwrap();
-        assert_eq!(aobj.interface().as_str(), "tfportrear0_0.100");
+        assert_eq!(aobj.to_interface().as_str(), "tfportrear0_0.100");
         assert_eq!(aobj.tag(), "ll");
         assert_eq!(aobj.to_string(), name);
     }
@@ -451,7 +463,8 @@ mod proptest {
         ) {
             let name = format!("{iface}/{tag}");
             let aobj: AddrObj = name.parse().unwrap();
-            prop_assert_eq!(aobj.interface().as_str(), iface.as_str());
+            let interface = aobj.to_interface();
+            prop_assert_eq!(interface.as_str(), iface.as_str());
             prop_assert_eq!(aobj.tag(), tag.as_str());
             prop_assert_eq!(aobj.to_string(), name);
         }
