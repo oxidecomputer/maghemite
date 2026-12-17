@@ -20,6 +20,7 @@
 //! module. The runtime helpers that drive the HTTP exchange protocol live
 //! in the [`runtime`] submodule and are illumos-only.
 
+use slog_error_chain::InlineErrorChain;
 use thiserror::Error;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
@@ -39,7 +40,7 @@ pub enum ExchangeError {
     #[error("hyper error: {0}")]
     Hyper(#[from] hyper::Error),
 
-    #[error("hyper client error: {0}")]
+    #[error("hyper client error: {}", InlineErrorChain::new(.0))]
     HyperClient(#[from] hyper_util::client::legacy::Error),
 
     #[error("timeout error: {0}")]
