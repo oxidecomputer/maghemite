@@ -11,6 +11,7 @@ use super::{
     AdminEvent, DiscoveryEvent, Event, FsmState, PeerEvent, PeerIdentity,
     PrefixSet, SmContext, SmError, StateMachine,
 };
+use crate::sm::update_pending;
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
@@ -81,6 +82,9 @@ impl State for Init {
                         tx,
                     }) => {
                         self.ctx.event_channels.insert(aobj_name, tx);
+                    }
+                    Event::Peer(PeerEvent::Push(e)) => {
+                        update_pending(&mut self.ctx.pending_update, &e);
                     }
                     _ => {
                         wrn!(
@@ -243,6 +247,9 @@ impl State for Solicit {
                         e
                     );
                 }
+                Event::Peer(PeerEvent::Push(e)) => {
+                    update_pending(&mut self.ctx.pending_update, &e);
+                }
                 Event::Peer(e) => {
                     wrn!(
                         self.log,
@@ -404,6 +411,16 @@ impl Exchange {
             &mut self.ctx.event_channels,
         );
     }
+
+    fn send_pending(&mut self) {
+        self.ctx
+            .tx
+            .send(Event::Peer(PeerEvent::Push(
+                self.ctx.pending_update.clone(),
+            )))
+            .unwrap(); // TODO self.ctx.tx should never be hanging?
+        self.ctx.pending_update = Update::default();
+    }
 }
 
 impl State for Exchange {
@@ -439,6 +456,8 @@ impl State for Exchange {
         self.wait_for_exchange_server_to_start();
 
         let pull_stop = Arc::new(AtomicBool::new(false));
+
+        self.send_pending();
 
         // Do an initial pull, in the event that exchange events are fired while
         // this pull is taking place, they will be queued and handled in the

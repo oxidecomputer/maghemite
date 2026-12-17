@@ -346,6 +346,7 @@ pub struct SmContext {
     pub log: Logger,
     pub discovery_stop: Option<Arc<AtomicBool>>,
     pub first_run: bool,
+    pub pending_update: ddm_protocol::v3::Update,
 }
 
 impl SmContext {
@@ -391,4 +392,46 @@ pub(crate) fn send(
     event_channels: &mut BTreeMap<String, Sender<Event>>,
 ) {
     event_channels.retain(|_, tx| tx.send(e.clone()).is_ok());
+}
+
+pub(crate) fn update_pending(
+    pending: &mut ddm_protocol::v3::Update,
+    update: &ddm_protocol::v3::Update,
+) {
+    if let Some(underlay) = &update.underlay {
+        update_underlay(pending, underlay);
+    }
+    if let Some(tunnel) = &update.tunnel {
+        update_tunnel(pending, tunnel);
+    }
+}
+
+fn update_underlay(
+    pending: &mut ddm_protocol::v3::Update,
+    update: &ddm_protocol::v3::UnderlayUpdate,
+) {
+    match &mut pending.underlay {
+        Some(u) => {
+            u.announce.extend(update.announce.clone().into_iter());
+            u.withdraw.extend(update.withdraw.clone().into_iter());
+        }
+        None => {
+            pending.underlay = Some(update.clone());
+        }
+    }
+}
+
+fn update_tunnel(
+    pending: &mut ddm_protocol::v3::Update,
+    update: &ddm_protocol::v3::TunnelUpdate,
+) {
+    match &mut pending.tunnel {
+        Some(t) => {
+            t.announce.extend(update.announce.clone().into_iter());
+            t.withdraw.extend(update.withdraw.clone().into_iter());
+        }
+        None => {
+            pending.tunnel = Some(update.clone());
+        }
+    }
 }

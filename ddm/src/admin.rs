@@ -576,6 +576,7 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 stats: Arc::new(SessionStats::default()),
                 discovery_stop: None,
                 first_run: true,
+                pending_update: ddm_protocol::v3::Update::default(),
             };
             let mut sm = StateMachine {
                 ctx: sm_ctx.clone(),
