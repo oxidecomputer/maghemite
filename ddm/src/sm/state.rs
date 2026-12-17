@@ -11,6 +11,7 @@ use super::{
     AdminEvent, DiscoveryEvent, Event, FsmState, PeerEvent, PeerIdentity,
     PrefixSet, SmContext, SmError, StateMachine,
 };
+use crate::exchange::InitialSyncError;
 use crate::sm::update_pending;
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
@@ -274,25 +275,43 @@ impl Exchange {
         Self { ctx, peer, log }
     }
 
-    fn initial_pull(&mut self, stop: Arc<AtomicBool>) -> JoinHandle<()> {
-        let peer = self.peer.clone();
-        let rt = self.ctx.rt.clone();
-        let log = self.log.clone();
-        let interval = self.ctx.config.solicit_interval;
-        let if_name = self.ctx.config.if_name.clone();
-        let ctx = self.ctx.clone();
+    /// Synchronize with the peer upon entry into Exchange.
+    ///
+    /// Returns:
+    ///  - Err(InitialSyncError::Timeout) if the sync exceeds its time limit
+    ///  - Ok(()) if the sync succeeded
+    fn initial_sync(
+        &self,
+        pull_stop: Arc<AtomicBool>,
+    ) -> Result<(), InitialSyncError> {
+        // The default exchange timeout is 3s.
+        // This effectively puts the upper bound at 15 seconds.
+        const INITIAL_SYNC_ATTEMPTS: u8 = 5;
 
-        spawn(move || {
-            while let Err(e) =
-                crate::exchange::pull(&ctx, &peer, rt.clone(), stop.clone())
-            {
-                sleep(interval);
-                wrn!(log, if_name, "exchange pull: {}", e);
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
+        for _ in 0..INITIAL_SYNC_ATTEMPTS {
+            if pull_stop.load(Ordering::Relaxed) {
+                return Err(InitialSyncError::PullStopSignaled);
             }
-        })
+
+            if let Err(e) = crate::exchange::pull(
+                &self.ctx,
+                &self.peer,
+                self.ctx.rt.clone(),
+                pull_stop.clone(),
+            ) {
+                sleep(self.ctx.config.exchange_timeout);
+                wrn!(
+                    self.log,
+                    self.ctx.config.if_name,
+                    "exchange initial sync error: {e}"
+                );
+                continue;
+            }
+
+            return Ok(());
+        }
+
+        Err(InitialSyncError::MaxAttemptsExceeded)
     }
 
     fn wait_for_exchange_server_to_start(&self) {
@@ -330,17 +349,9 @@ impl Exchange {
         &mut self,
         exchange_thread: &tokio::task::JoinHandle<()>,
         pull_stop: &AtomicBool,
-        initial_pull: JoinHandle<()>,
     ) {
         // Stop other threads that may update the rib after we clear for expiry.
         pull_stop.store(true, Ordering::Relaxed);
-        if let Err(e) = initial_pull.join() {
-            err!(
-                self.log,
-                self.ctx.config.if_name,
-                "failed to join initial pull thread: {e:?}",
-            );
-        }
 
         exchange_thread.abort();
         let (mut to_remove, to_remove_tnl) =
@@ -497,13 +508,28 @@ impl State for Exchange {
 
         let pull_stop = Arc::new(AtomicBool::new(false));
 
-        // Do an initial pull, in the event that exchange events are fired while
-        // this pull is taking place, they will be queued and handled in the
-        // loop below.
-        let initial_pull = self.initial_pull(pull_stop.clone());
+        // Perform an initial sync with the peer.
+        // This provides a buffer period for errors to be taken in stride while
+        // the peer's Exchange Server is still coming online. Afterwards, errors
+        // encountered during regular Exchange operations are handled strictly.
+        if let Err(e) = self.initial_sync(pull_stop.clone()) {
+            err!(
+                self.log,
+                self.ctx.config.if_name,
+                "initial sync failed: {e}"
+            );
+            self.expire_peer(&exchange_thread, &pull_stop);
+            return (
+                Some(Box::new(Solicit::new(
+                    self.ctx.clone(),
+                    self.log.clone(),
+                ))),
+                event,
+            );
+        }
 
         if self.send_pending().is_err() {
-            self.expire_peer(&exchange_thread, &pull_stop, initial_pull);
+            self.expire_peer(&exchange_thread, &pull_stop);
             return (
                 Some(Box::new(Solicit::new(
                     self.ctx.clone(),
@@ -566,11 +592,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed announce",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -607,11 +629,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel announce",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -649,11 +667,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed withdraw",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -691,11 +705,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel withdraw",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
 
                     return (
                         Some(Box::new(Solicit::new(
@@ -716,11 +726,7 @@ impl State for Exchange {
                         "administratively expiring peer {}",
                         peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),
@@ -780,11 +786,7 @@ impl State for Exchange {
                     if let Some(x) = self.ctx.discovery_stop.as_mut() {
                         x.store(true, Ordering::Relaxed);
                     }
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
                     return (None, event);
                 }
                 Event::Peer(PeerEvent::Push(update)) => {
@@ -802,11 +804,7 @@ impl State for Exchange {
 
                     if self.do_push(push).is_err() {
                         update_pending(&mut self.ctx.pending_update, &update);
-                        self.expire_peer(
-                            &exchange_thread,
-                            &pull_stop,
-                            initial_pull,
-                        );
+                        self.expire_peer(&exchange_thread, &pull_stop);
                         return (
                             Some(Box::new(Solicit::new(
                                 self.ctx.clone(),
@@ -862,11 +860,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed solicit",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
                     return (
                         Some(Box::new(Init::new(
                             self.ctx.clone(),
@@ -891,11 +885,7 @@ impl State for Exchange {
                         "discovered peer changed to {peer}, expiring peer {}",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),
@@ -912,11 +902,7 @@ impl State for Exchange {
                         "peer {} expired by discovery subsystem",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
+                    self.expire_peer(&exchange_thread, &pull_stop);
                     return (
                         Some(Box::new(Solicit::new(
                             self.ctx.clone(),
