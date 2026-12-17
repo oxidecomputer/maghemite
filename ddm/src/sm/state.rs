@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::{JoinHandle, sleep, spawn};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl StateMachine {
     pub fn run(&mut self) -> Result<(), SmError> {
@@ -319,6 +319,8 @@ impl Exchange {
         &self,
         pull_stop: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
+        const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
         let peer = self.peer.clone();
         let rt = self.ctx.rt.clone();
         let log = self.log.clone();
@@ -341,7 +343,13 @@ impl Exchange {
                     wrn!(log, if_name, "exchange periodic pull error: {e}");
                 }
 
-                sleep(interval);
+                let next_pull = Instant::now() + interval;
+                while Instant::now() < next_pull {
+                    if pull_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    sleep(STOP_CHECK_INTERVAL);
+                }
             }
         })
     }
