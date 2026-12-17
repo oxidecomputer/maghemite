@@ -401,9 +401,7 @@ pub(crate) fn update_pending(
     if let Some(underlay) = &update.underlay {
         update_underlay(pending, underlay);
     }
-    if let Some(tunnel) = &update.tunnel {
-        update_tunnel(pending, tunnel);
-    }
+    // NOTE: tunnel routes do not go through redistribution currently.
 }
 
 fn update_underlay(
@@ -412,26 +410,17 @@ fn update_underlay(
 ) {
     match &mut pending.underlay {
         Some(u) => {
-            u.announce.extend(update.announce.clone().into_iter());
-            u.withdraw.extend(update.withdraw.clone().into_iter());
+            for x in &update.announce {
+                u.withdraw.remove(x);
+                u.announce.insert(x.clone());
+            }
+            for x in &update.withdraw {
+                u.announce.remove(x);
+                u.withdraw.insert(x.clone());
+            }
         }
         None => {
             pending.underlay = Some(update.clone());
-        }
-    }
-}
-
-fn update_tunnel(
-    pending: &mut ddm_protocol::v3::Update,
-    update: &ddm_protocol::v3::TunnelUpdate,
-) {
-    match &mut pending.tunnel {
-        Some(t) => {
-            t.announce.extend(update.announce.clone().into_iter());
-            t.withdraw.extend(update.withdraw.clone().into_iter());
-        }
-        None => {
-            pending.tunnel = Some(update.clone());
         }
     }
 }
