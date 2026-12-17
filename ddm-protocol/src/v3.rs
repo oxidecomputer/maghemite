@@ -29,6 +29,18 @@ impl Update {
         }
     }
 
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Update) {
+        let Self { underlay, tunnel } = other;
+        if let Some(u) = underlay {
+            self.underlay.get_or_insert_default().merge(u);
+        }
+        if let Some(t) = tunnel {
+            self.tunnel.get_or_insert_default().merge(t);
+        }
+    }
+
     /// Whether this update announces or withdraws nothing.
     pub fn is_empty(&self) -> bool {
         // compilation barrier. a new route class must be checked here.
@@ -57,6 +69,19 @@ pub struct TunnelUpdate {
 }
 
 impl TunnelUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<TunnelOrigin>) -> Self {
         Self {
             announce: prefixes,
@@ -95,6 +120,19 @@ pub struct TunnelOrigin {
 }
 
 impl UnderlayUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<PathVector>) -> Self {
         Self {
             announce: prefixes,
