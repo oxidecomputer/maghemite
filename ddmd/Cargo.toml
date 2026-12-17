@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 ddm = { path = "../ddm", default-features = false }
+ddm-protocol.workspace = true
 mg-common = { path = "../mg-common" }
 anyhow.workspace = true
 camino.workspace = true

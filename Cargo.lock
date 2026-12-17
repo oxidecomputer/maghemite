@@ -1688,6 +1688,7 @@ dependencies = [
  "clap",
  "ddm",
  "ddm-api-types",
+ "ddm-protocol 0.1.0",
  "dpd-client",
  "hostname 0.4.2",
  "mg-common",
