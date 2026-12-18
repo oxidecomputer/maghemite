@@ -60,16 +60,20 @@ struct DiscoveryPacket {
 impl DiscoveryPacket {
     fn new_solicitation(hostname: String, kind: RouterKind) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: Version::CURRENT.into(),
             flags: SOLICIT,
             hostname,
             kind,
         }
     }
 
-    fn new_advertisement(hostname: String, kind: RouterKind) -> Self {
+    fn new_advertisement(
+        hostname: String,
+        kind: RouterKind,
+        version: Version,
+    ) -> Self {
         Self {
-            version: Version::V2 as u8,
+            version: version.into(),
             flags: ADVERTISE,
             hostname,
             kind,
@@ -355,20 +359,58 @@ fn handle_msg(
     stop: &AtomicBool,
     stats: &Arc<SessionStats>,
 ) {
+    let version = match Version::try_from(msg.version) {
+        // The peer router is on a protocol version this router supports. Clamp
+        // the version to this router's current version. The min clamp is
+        // symmetric and will result in both routers being on the same version.
+        // This results in newer routers stepping down to the version of older
+        // routers, and all advertisements in the session new->old or old->new
+        // will carry the older version.
+        Ok(v) => v.min(Version::CURRENT),
+
+        Err(_) if msg.version > Version::CURRENT.into() => {
+            if msg.is_advertisement() {
+                // Advertisements are always responses to solicitations. If
+                // we are here it means the peer has ignored the version in
+                // our solicitation.
+                wrn!(
+                    ctx.log,
+                    ctx.config.addrobj_name,
+                    "protocol error: advertisement version {} > {}",
+                    msg.version,
+                    u8::from(Version::CURRENT),
+                );
+                return;
+            } else {
+                // The peer router is on a protocol version beyond what this
+                // router supports. The highest common version is therefore this
+                // router's current version.
+                Version::CURRENT
+            }
+        }
+
+        // The peer router is sending us a dead version. Log a warning and drop.
+        Err(e) => {
+            wrn!(
+                ctx.log,
+                ctx.config.addrobj_name,
+                "dead protocol version: {e}"
+            );
+            return;
+        }
+    };
+
     if msg.is_solicitation() {
-        handle_solicitation(ctx, source_ip, msg.hostname.clone(), stats);
+        handle_solicitation(
+            ctx,
+            source_ip,
+            msg.hostname.clone(),
+            stats,
+            version,
+        );
     }
 
     if msg.is_advertisement() {
-        let Ok(version) = Version::try_from(msg.version).inspect_err(|e| {
-            err!(
-                ctx.log,
-                ctx.config.addrobj_name,
-                "unsupported DDM version: {e}"
-            );
-        }) else {
-            return;
-        };
         let sender = PeerIdentity {
             addr: *source_ip,
             hostname: msg.hostname,
@@ -384,11 +426,12 @@ fn handle_solicitation(
     sender: &Ipv6Addr,
     hostname: String,
     stats: &Arc<SessionStats>,
+    version: Version,
 ) {
     trc!(&ctx.log, ctx.config.addrobj_name, "solicit from {hostname}");
     stats.solicitations_received.fetch_add(1, Ordering::Relaxed);
 
-    if let Err(e) = advertise(ctx, Some(*sender), stats) {
+    if let Err(e) = advertise(ctx, Some(*sender), stats, version) {
         err!(ctx.log, ctx.config.addrobj_name, "icmp advertise: {e}");
     }
 }
@@ -519,10 +562,12 @@ fn advertise(
     ctx: &DiscoveryHandlerContext,
     dst: Option<Ipv6Addr>,
     stats: &Arc<SessionStats>,
+    version: Version,
 ) -> Result<usize, DiscoveryError> {
     let msg = DiscoveryPacket::new_advertisement(
         ctx.hostname.clone(),
         ctx.config.kind,
+        version,
     );
     let data = ispf::to_bytes_be(&msg)?;
     let addr = match dst {

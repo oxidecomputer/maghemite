@@ -17,6 +17,11 @@ backoff.workspace = true
 smf.workspace = true
 uuid.workspace = true
 libc.workspace = true
+dropshot.workspace = true
+camino.workspace = true
+port-file.workspace = true
+slog-error-chain.workspace = true
+tokio.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

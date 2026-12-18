@@ -11,6 +11,8 @@ use crate::db::Db;
 use crate::discovery::{self, Version};
 use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
 use ddm_api_types::net::TunnelOrigin;
+#[cfg(all(feature = "backend", target_os = "illumos"))]
+use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate};
 use iddqd::{IdOrdItem, id_upcast};
 use mg_common::net::AddrObj;
 use oxnet::Ipv6Net;
@@ -59,6 +61,47 @@ pub enum AdminEvent {
 pub enum PrefixSet {
     Underlay(HashSet<Ipv6Net>),
     Tunnel(HashSet<TunnelOrigin>),
+}
+
+#[cfg(all(feature = "backend", target_os = "illumos"))]
+impl PrefixSet {
+    /// Returns the update announcing this set as originated by `router_id`.
+    fn into_announcement(self, router_id: &str) -> ddm_protocol::v3::Update {
+        match self {
+            PrefixSet::Underlay(prefixes) => UnderlayUpdate::announce(
+                prefixes
+                    .into_iter()
+                    .map(|destination| PathVector {
+                        destination,
+                        path: vec![router_id.to_string()],
+                    })
+                    .collect(),
+            )
+            .into(),
+            PrefixSet::Tunnel(endpoints) => {
+                TunnelUpdate::announce(endpoints).into()
+            }
+        }
+    }
+
+    /// Returns the update withdrawing this set as originated by `router_id`.
+    fn into_withdrawal(self, router_id: &str) -> ddm_protocol::v3::Update {
+        match self {
+            PrefixSet::Underlay(prefixes) => UnderlayUpdate::withdraw(
+                prefixes
+                    .into_iter()
+                    .map(|destination| PathVector {
+                        destination,
+                        path: vec![router_id.to_string()],
+                    })
+                    .collect(),
+            )
+            .into(),
+            PrefixSet::Tunnel(endpoints) => {
+                TunnelUpdate::withdraw(endpoints).into()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +210,21 @@ pub struct Config {
 
     /// How long to wait for a response to exchange messages.
     pub exchange_timeout: Duration,
+
+    /// How long to wait between Pull attempts until a Pull to the peer
+    /// first succeeds.
+    pub exchange_initial_pull_interval: Duration,
+
+    /// How many consecutive Pull attempts may fail before the first success
+    /// before we expire the peer and return to Solicit.
+    pub exchange_initial_pull_attempts: u32,
+
+    /// How long to wait between each periodic Pull message sent to a peer.
+    pub exchange_periodic_pull_interval: Duration,
+
+    /// How long the Exchange state waits for an event before checking
+    /// whether a pull is due.
+    pub exchange_event_timeout: Duration,
 
     /// The kind of router this is, server or transit.
     pub kind: RouterKind,
@@ -341,6 +399,7 @@ pub struct SmContext {
     pub log: Logger,
     pub discovery_stop: Option<Arc<AtomicBool>>,
     pub first_run: bool,
+    pub pending_update: ddm_protocol::v3::Update,
 }
 
 impl SmContext {

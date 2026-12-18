@@ -130,6 +130,11 @@ struct PeerStats {
     /// router is not asked.
     #[arg(long)]
     producer_addr: Option<SocketAddr>,
+
+    /// Print the metrics as JSON, keyed by address object and then by metric
+    /// name.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -443,6 +448,11 @@ async fn peer_stats(client: &Client, args: PeerStats) -> Result<()> {
         if sessions.is_empty() {
             return Err(anyhow!("no session on address object {addrobj}"));
         }
+    }
+
+    if args.json {
+        println_nopipe!("{}", serde_json::to_string_pretty(&sessions)?);
+        return Ok(());
     }
 
     let mut tw = TabWriter::new(stdout());

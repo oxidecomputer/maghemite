@@ -15,7 +15,7 @@ use std::env;
 use std::net::Ipv6Addr;
 use std::ops::{Deref, DerefMut};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zone::Zlogin;
 use ztest::*;
 
@@ -150,6 +150,7 @@ struct RouterZone<'a> {
     transit: bool,
     testname: String,
     port_map: BTreeMap<String, String>,
+    prev_release: bool,
 }
 
 impl<'a> RouterZone<'a> {
@@ -202,6 +203,7 @@ impl<'a> RouterZone<'a> {
             transit,
             testname: testname.into(),
             port_map: BTreeMap::default(),
+            prev_release: false,
         })
     }
 
@@ -209,11 +211,37 @@ impl<'a> RouterZone<'a> {
         self.port_map = pm;
     }
 
+    /// Read the router's per-session counters, keyed by address object and
+    /// then by metric name.
+    fn peer_stats(&self) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
+        let out = self.zone.zexec("/opt/ddmadm peer-stats --json")?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    /// The number of updates the router has pushed on the session for
+    /// `addrobj`.
+    fn updates_sent(&self, addrobj: &str) -> Result<u64> {
+        self.peer_stats()?
+            .get(addrobj)
+            .and_then(|session| session.get("updates_sent"))
+            .copied()
+            .ok_or_else(|| anyhow!("no updates_sent for session {addrobj}"))
+    }
+
     fn stop_router(&self) -> Result<String> {
         self.zone.zexec("pkill ddmd")
     }
 
     fn start_router(&self, restart_dpd: bool) -> Result<()> {
+        self.start_router_with_args(restart_dpd, "")
+    }
+
+    /// Start ddmd with `more_args` appended to the usual arguments.
+    fn start_router_with_args(
+        &self,
+        restart_dpd: bool,
+        more_args: &str,
+    ) -> Result<()> {
         let mapped_ports = self.ifx[1..]
             .iter()
             .map(|x| x.to_string())
@@ -244,11 +272,24 @@ impl<'a> RouterZone<'a> {
         let ddm = "/opt/ddmd";
 
         // Tighter solicit interval and expire threshold are to speed up tests.
-        let extra_args = format!(
-            "--rack-uuid {} --sled-uuid {} --solicit-interval 200 --expire-threshold 500",
+        // Stats let tests read the per-session counters with ddmadm.
+        let mut extra_args = format!(
+            "--rack-uuid {} --sled-uuid {} --solicit-interval 200 --expire-threshold 500 --with-stats",
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
         );
+        // A short periodic pull interval lets tests observe periodic pulls
+        // within seconds, and a short initial pull interval keeps peering as
+        // fast as the solicit interval allows. The previous release doesn't
+        // have these options.
+        if !self.prev_release {
+            extra_args.push_str(
+                " --exchange-periodic-pull-interval 1000 \
+                 --exchange-initial-pull-interval 200",
+            );
+        }
+        extra_args.push(' ');
+        extra_args.push_str(more_args);
 
         if self.transit {
             if restart_dpd {
@@ -331,10 +372,12 @@ impl<'a> RouterZone<'a> {
             )?;
         }
 
+        // ddmd's stats server listens on the address object whose name ends
+        // in "sled6", as it is named on a real sled.
         self.zone.zcmd(
             &z,
             &format!(
-                "ipadm create-addr -t -T static -a fd00:{}::1/64 lo0/u6",
+                "ipadm create-addr -t -T static -a fd00:{}::1/64 lo0/sled6",
                 index,
             ),
         )?;
@@ -372,8 +415,18 @@ impl<'a> RouterZone<'a> {
             )?;
         }
 
-        self.zfs.copy_bin_to_zone(&self.zone.name, "ddmd")?;
-        self.zfs.copy_bin_to_zone(&self.zone.name, "ddmadm")?;
+        if self.prev_release {
+            for bin in ["ddmd", "ddmadm"] {
+                self.zfs.copy_workspace_to_zone(
+                    &self.zone.name,
+                    &format!("download/{bin}-prev"),
+                    &format!("opt/{bin}"),
+                )?;
+            }
+        } else {
+            self.zfs.copy_bin_to_zone(&self.zone.name, "ddmd")?;
+            self.zfs.copy_bin_to_zone(&self.zone.name, "ddmadm")?;
+        }
 
         self.start_router(true)?;
 
@@ -438,10 +491,18 @@ macro_rules! run_topo {
 
 #[tokio::test]
 async fn test_trio_v3() -> Result<()> {
-    test_trio().await
+    test_trio(false).await
 }
 
-async fn test_trio() -> Result<()> {
+// Trio test with s2 run as the maghemite version from the previous Omicron
+// release. This is to ensure the main maghemite branch interoperates with the
+// most recent omicron release.
+#[tokio::test]
+async fn test_trio_prev_release() -> Result<()> {
+    test_trio(true).await
+}
+
+async fn test_trio(prev_release_s2: bool) -> Result<()> {
     // A trio. Two server routers and one transit router.
     //
     //                                                    sled1
@@ -488,7 +549,9 @@ async fn test_trio() -> Result<()> {
     println_nopipe!("start zone s1");
     let s1 = RouterZone::server("s1.trio", &zfs, &mg2.name, &[&sl0_sw0.end_a])?;
     println_nopipe!("start zone s2");
-    let s2 = RouterZone::server("s2.trio", &zfs, &mg3.name, &[&sl1_sw1.end_a])?;
+    let mut s2 =
+        RouterZone::server("s2.trio", &zfs, &mg3.name, &[&sl1_sw1.end_a])?;
+    s2.prev_release = prev_release_s2;
     println_nopipe!("start zone t1");
     let t1 = RouterZone::transit(
         "t1.trio",
@@ -510,6 +573,117 @@ async fn test_trio() -> Result<()> {
     run_topo!(run_trio_tests(&s1, &s2, &t1, &sidecar).await)
 }
 
+/// Admin access to a server router in a topology test. A router running the
+/// last release has an older admin API than our client accepts, so it's driven
+/// with the admin client from that release instead.
+enum ServerAdmin {
+    Current(Client),
+    Prev(ddm_admin_client_prev::Client),
+}
+
+impl ServerAdmin {
+    fn new(
+        zone: &RouterZone<'_>,
+        endpoint: &str,
+        log: &Logger,
+    ) -> Result<Self> {
+        Ok(if zone.prev_release {
+            Self::Prev(ddm_admin_client_prev::Client::new(
+                endpoint,
+                log.clone(),
+            ))
+        } else {
+            Self::Current(Client::new(endpoint, log.clone())?)
+        })
+    }
+
+    async fn advertise_prefixes(&self, prefixes: &[Ipv6Net]) -> Result<()> {
+        match self {
+            Self::Current(c) => {
+                c.advertise_prefixes(&prefixes.to_vec()).await?;
+            }
+            Self::Prev(c) => {
+                c.advertise_prefixes(&prefixes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn withdraw_prefixes(&self, prefixes: &[Ipv6Net]) -> Result<()> {
+        match self {
+            Self::Current(c) => {
+                c.withdraw_prefixes(&prefixes.to_vec()).await?;
+            }
+            Self::Prev(c) => {
+                c.withdraw_prefixes(&prefixes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the topology tests count on a router.
+trait RouterCounts {
+    async fn peer_count(&self) -> Result<usize>;
+    async fn prefix_count(&self) -> Result<usize>;
+    async fn tunnel_endpoint_count(&self) -> Result<usize>;
+}
+
+impl RouterCounts for Client {
+    async fn peer_count(&self) -> Result<usize> {
+        Ok(self
+            .get_peers()
+            .await?
+            .values()
+            .filter(|x| exchange_peer(x).is_some())
+            .count())
+    }
+
+    async fn prefix_count(&self) -> Result<usize> {
+        Ok(self
+            .get_prefixes()
+            .await?
+            .values()
+            .map(|x| x.len())
+            .sum::<usize>())
+    }
+
+    async fn tunnel_endpoint_count(&self) -> Result<usize> {
+        Ok(self.get_tunnel_endpoints().await?.len())
+    }
+}
+
+impl RouterCounts for ServerAdmin {
+    async fn peer_count(&self) -> Result<usize> {
+        use ddm_api_types_versions_prev::latest::db::PeerStatus as PrevPeerStatus;
+        match self {
+            Self::Current(c) => c.peer_count().await,
+            Self::Prev(c) => Ok(c
+                .get_peers()
+                .await?
+                .values()
+                .filter(|x| matches!(x.status, PrevPeerStatus::Exchange(_)))
+                .count()),
+        }
+    }
+
+    async fn prefix_count(&self) -> Result<usize> {
+        match self {
+            Self::Current(c) => c.prefix_count().await,
+            Self::Prev(c) => {
+                Ok(c.get_prefixes().await?.values().map(|x| x.len()).sum())
+            }
+        }
+    }
+
+    async fn tunnel_endpoint_count(&self) -> Result<usize> {
+        match self {
+            Self::Current(c) => c.tunnel_endpoint_count().await,
+            Self::Prev(c) => Ok(c.get_tunnel_endpoints().await?.len()),
+        }
+    }
+}
+
 async fn run_trio_tests(
     zs1: &RouterZone<'_>,
     zs2: &RouterZone<'_>,
@@ -517,8 +691,8 @@ async fn run_trio_tests(
     softnpu: &SoftnpuZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
-    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
-    let s2 = Client::new("http://10.0.0.2:8000", log.clone())?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
+    let s2 = ServerAdmin::new(zs2, "http://10.0.0.2:8000", &log)?;
     let t1 = Client::new("http://10.0.0.3:8000", log.clone())?;
 
     // If we never get a response from a server, return 99 as a sentinel value.
@@ -528,7 +702,74 @@ async fn run_trio_tests(
 
     println_nopipe!("initial peering test passed");
 
-    s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+    // Reproducer for maghemite#1062. While s2 advertises a steady stream of
+    // prefixes, administratively expire t1 on s1. s1 tears down its exchange
+    // server and returns to solicit, while t1 stays in exchange with s1. A push
+    // from t1 to s1 in that gap fails, and t1 expires the session. t1 drops
+    // the redistribution updates for s1 that arrive while its session is down.
+    // s1 does its initial pull on re-entering exchange and never learns those
+    // prefixes. Hitting the window is timing dependent, so go round until t1
+    // logs a failed announce to s1.
+    // Bound the reproducer so a run that never hits the window fails and
+    // tears down its zones instead of needing a ctrl-c and manual cleanup.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let s1c = Client::new("http://10.0.0.1:8000", log.clone())?;
+        let failed_announces = || -> Result<usize> {
+            Ok(zt1
+                .zexec(
+                    "grep -c 'tfportrear0_0/v6] expiring peer \
+                    .* failed announce' /opt/ddmd.log || true",
+                )?
+                .trim()
+                .parse()?)
+        };
+        let mut hit = false;
+        for round in 0..20u16 {
+            let before = failed_announces()?;
+            let t1_addr = s1c
+                .get_peers()
+                .await?
+                .values()
+                .find_map(exchange_peer)
+                .ok_or(anyhow!("expected s1 to be peered with t1"))?
+                .addr;
+            // One prefix per advertisement keeps each push under the exchange
+            // server's request body limit.
+            let mut churn: Vec<Ipv6Net> = Vec::new();
+            for i in 0..20u16 {
+                if i == 5 {
+                    s1c.expire_peer(&t1_addr).await?;
+                }
+                let p: Ipv6Net =
+                    format!("fd00:1062:{round:x}:{i:x}::/64").parse()?;
+                s2.advertise_prefixes(&[p]).await?;
+                churn.push(p);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            wait_for_eq!(peer_count(&s1).await?, 1);
+            wait_for_eq!(peer_count(&t1).await?, 2);
+            wait_for_eq!(prefix_count(&t1).await?, churn.len());
+            wait_for_eq!(prefix_count(&s1).await?, churn.len());
+            for p in &churn {
+                s2.withdraw_prefixes(&[*p]).await?;
+            }
+            wait_for_eq!(prefix_count(&s1).await?, 0);
+            wait_for_eq!(prefix_count(&t1).await?, 0);
+            if failed_announces()? > before {
+                println_nopipe!("hit the 1062 window in round {round}");
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "never hit the 1062 window");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("1062 reproducer timed out"))??;
+
+    println_nopipe!("issue 1062 reproducer passed");
+
+    s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 0);
@@ -537,7 +778,7 @@ async fn run_trio_tests(
 
     println_nopipe!("advertise from one passed");
 
-    s2.advertise_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.advertise_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -573,7 +814,7 @@ async fn run_trio_tests(
     // After restarting a server router we must re-advertise its prefixes via
     // the client API. This simulates the omicron ddm reconciler doing its job.
     wait_for_eq!(
-        s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+        s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
             .await
             .is_ok(),
         true
@@ -585,7 +826,7 @@ async fn run_trio_tests(
     softnpu_dump!(softnpu);
 
     // Re-advertising is idempotent
-    s1.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+    s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -636,7 +877,7 @@ async fn run_trio_tests(
         "1"
     );
 
-    s2.withdraw_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.withdraw_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 0);
@@ -654,7 +895,7 @@ async fn run_trio_tests(
 
     println_nopipe!("withdraw dataplane removal passed");
 
-    s2.advertise_prefixes(&vec!["fd00:2::/64".parse().unwrap()])
+    s2.advertise_prefixes(&["fd00:2::/64".parse().unwrap()])
         .await?;
 
     wait_for_eq!(prefix_count(&s1).await?, 1);
@@ -663,7 +904,7 @@ async fn run_trio_tests(
 
     println_nopipe!("peer expiration recovery passed");
 
-    s2.advertise_prefixes(&vec![
+    s2.advertise_prefixes(&[
         "fd00:2::/64".parse().unwrap(),
         "fd00:3::/64".parse().unwrap(),
         "fd00:4::/64".parse().unwrap(),
@@ -718,7 +959,7 @@ async fn run_trio_tests(
     sleep(Duration::from_secs(5));
     zs1.start_router(false)?;
     sleep(Duration::from_secs(5));
-    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
     wait_for_eq!(tunnel_endpoint_count(&s1).await?, 1);
 
     println_nopipe!("tunnel router restart passed");
@@ -737,6 +978,75 @@ async fn run_trio_tests(
     wait_for_eq!(tunnel_endpoint_count(&s2).await?, 0);
 
     println_nopipe!("tunnel endpoint withdraw passed");
+
+    // Restart s1 with an exchange port t1 doesn't use, so that each router
+    // still discovers the other but neither can pull from the other. Both
+    // should give up on the initial pulls and return to Solicit, rather than
+    // wait in Exchange indefinitely. Discovery puts them back into Exchange
+    // shortly after, so each session should enter Exchange repeatedly and
+    // never stay long. With initial pulls every 200ms, giving up takes about
+    // a second.
+    //
+    // Wait for t1 to leave Exchange with s1 before restarting it. Otherwise
+    // t1 keeps its session, whose first pull already succeeded, and failed
+    // periodic pulls don't take a session out of Exchange.
+    zs1.stop_router()?;
+    wait_for_eq!(
+        t1.get_peers()
+            .await?
+            .get("tfportrear0_0/v6")
+            .and_then(exchange_peer)
+            .is_some(),
+        false
+    );
+    zs1.start_router_with_args(false, "--exchange-port 56798")?;
+    let s1c = Client::new("http://10.0.0.1:8000", log.clone())?;
+    wait_for_eq!(
+        s1c.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+            .await
+            .is_ok(),
+        true
+    );
+    for (router, client, addrobj) in
+        [("s1", &s1c, "sl0/v6"), ("t1", &t1, "tfportrear0_0/v6")]
+    {
+        let visits =
+            watch_exchange(client, addrobj, Duration::from_secs(10)).await;
+        println_nopipe!(
+            "{router} entered exchange {} times, longest stay {:?}",
+            visits.entries,
+            visits.longest,
+        );
+        assert!(visits.entries >= 2, "{router} did not re-enter exchange");
+        assert!(
+            visits.longest < Duration::from_secs(3),
+            "{router} stayed in exchange without a successful pull",
+        );
+    }
+
+    // While pulls fail in both directions, neither router learns anything
+    // from the other: s1 holds its prefix in its pending update, and t1 has
+    // only the three prefixes from s2.
+    wait_for_eq!(prefix_count(&s1c).await?, 0);
+    wait_for_eq!(prefix_count(&t1).await?, 3);
+
+    // With matching ports again, s1 peers normally.
+    zs1.stop_router()?;
+    zs1.start_router(false)?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
+    wait_for_eq!(
+        s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
+            .await
+            .is_ok(),
+        true
+    );
+    // s1 learns the three prefixes s2 advertised in the redundant advertise
+    // test, s2 learns s1's prefix, and t1 learns all four.
+    wait_for_eq!(prefix_count(&s1).await.unwrap_or(99), 3);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
+    wait_for_eq!(prefix_count(&t1).await?, 4);
+
+    println_nopipe!("initial pull give-up passed");
 
     Ok(())
 }
@@ -1088,7 +1398,7 @@ async fn run_sextet_tests(
     _zs2: &RouterZone<'_>,
     _zs3: &RouterZone<'_>,
     _zs4: &RouterZone<'_>,
-    _zt1: &RouterZone<'_>,
+    zt1: &RouterZone<'_>,
     _zt2: &RouterZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
@@ -1192,7 +1502,7 @@ async fn run_sextet_tests(
                 stringify!($client),
                 $count
             );
-            wait_for_eq!(peer_count(&$client).await.ok(), Some($count));
+            wait_for_eq!(peer_count(&*$client).await.ok(), Some($count));
         }};
     }
 
@@ -1215,19 +1525,7 @@ async fn run_sextet_tests(
                 $reach
             );
             wait_for_eq!(
-                $client
-                    .get_prefixes()
-                    .await
-                    .map(|x| x
-                        .values()
-                        .cloned()
-                        .into_iter()
-                        .flat_map(|x| x
-                            .clone()
-                            .into_iter()
-                            .map(|y| y.destination))
-                        .collect::<BTreeSet<_>>())
-                    .ok(),
+                reachable_destinations(&$client).await.ok(),
                 Some($reach)
             );
         }};
@@ -1241,6 +1539,25 @@ async fn run_sextet_tests(
             assert_peer_reach!(s4, $r.s4.clone());
             assert_peer_reach!(t1, $r.t1.clone());
             assert_peer_reach!(t2, $r.t2.clone());
+        }};
+    }
+
+    // Unlike assert_reach, which waits for the expected prefixes to appear,
+    // this fails if any router is missing any of them at any sample during
+    // the given duration.
+    macro_rules! assert_reach_stays {
+        ($r:expr, $duration:expr) => {{
+            println_nopipe!("ensure reachability holds for {:?}", $duration);
+            let deadline = Instant::now() + $duration;
+            while Instant::now() < deadline {
+                assert_eq!(reachable_destinations(&s1).await?, $r.s1);
+                assert_eq!(reachable_destinations(&s2).await?, $r.s2);
+                assert_eq!(reachable_destinations(&s3).await?, $r.s3);
+                assert_eq!(reachable_destinations(&s4).await?, $r.s4);
+                assert_eq!(reachable_destinations(&t1).await?, $r.t1);
+                assert_eq!(reachable_destinations(&t2).await?, $r.t2);
+                sleep(Duration::from_millis(100));
+            }
         }};
     }
 
@@ -1303,6 +1620,19 @@ async fn run_sextet_tests(
     //
 
     assert_peer_counts!(PeerCounts::default().server(1).transit(2));
+
+    //
+    // The per-session counters can be read from t1. The stats server starts
+    // asynchronously, so give it a few tries.
+    //
+
+    wait_for_eq!(
+        zt1.peer_stats()
+            .ok()
+            .and_then(|stats| stats.get("tfportrear0_0/v6").cloned())
+            .is_some_and(|session| session.contains_key("updates_sent")),
+        true
+    );
 
     //
     // Specifying two external peers should result in two additional peers for
@@ -1462,6 +1792,121 @@ async fn run_sextet_tests(
             reach
         };
 
+    //
+    // Withdraw and re-advertise a server's prefix while the transit routers
+    // are connected by both external links, and then by one. With two links,
+    // t1 learns of s3's withdrawal once over each link, and should pass it on
+    // to s1 and s2 only once neither link provides the route.
+    //
+
+    for (x, y) in [
+        (&ext_peers_both, &ext_peers_both),
+        (&ext_peers_qsfp0, &ext_peers_qsfp1),
+    ] {
+        t1.set_external_peers(x).await?;
+        t2.set_external_peers(y).await?;
+        assert_peer_counts!(expected_external_peerings(x, y));
+        let reach = expected_reachable_prefixes(x, y);
+        assert_reach!(reach);
+
+        s3.withdraw_prefixes(&s3_origin).await?;
+        let mut withdrawn = expected_reachable_prefixes(x, y);
+        for prefixes in [
+            &mut withdrawn.s1,
+            &mut withdrawn.s2,
+            &mut withdrawn.s3,
+            &mut withdrawn.s4,
+            &mut withdrawn.t1,
+            &mut withdrawn.t2,
+        ] {
+            for p in &s3_origin {
+                prefixes.remove(p);
+            }
+        }
+        assert_reach!(withdrawn);
+
+        s3.advertise_prefixes(&s3_origin).await?;
+        assert_reach!(reach);
+    }
+
+    //
+    // Dropping one of the two links between the transit routers should not
+    // interrupt reachability anywhere, because the other link still carries
+    // every route. The window covers the expiry of the peers on the dropped
+    // link.
+    //
+
+    t1.set_external_peers(&ext_peers_both).await?;
+    t2.set_external_peers(&ext_peers_both).await?;
+    assert_peer_counts!(expected_external_peerings(
+        &ext_peers_both,
+        &ext_peers_both
+    ));
+    let reach = expected_reachable_prefixes(&ext_peers_both, &ext_peers_both);
+    assert_reach!(reach);
+
+    t1.set_external_peers(&ext_peers_qsfp0).await?;
+    assert_reach_stays!(reach, Duration::from_secs(5));
+    assert_peer_counts!(expected_external_peerings(
+        &ext_peers_qsfp0,
+        &ext_peers_both
+    ));
+
+    //
+    // Once routing has converged, t1's periodic pulls bring in nothing new,
+    // so t1 should push nothing to its servers. Wait for pushes in flight to
+    // drain, then check that the push counts on t1's server-facing sessions
+    // hold steady across several pull intervals.
+    //
+
+    const T1_SERVER_SESSIONS: [&str; 2] =
+        ["tfportrear0_0/v6", "tfportrear1_0/v6"];
+    let t1_pushes = || -> Result<Vec<u64>> {
+        T1_SERVER_SESSIONS
+            .iter()
+            .map(|session| zt1.updates_sent(session))
+            .collect()
+    };
+
+    let mut converged = t1_pushes()?;
+    let mut drained = false;
+    for _ in 0..10 {
+        sleep(Duration::from_secs(2));
+        let now = t1_pushes()?;
+        if now == converged {
+            drained = true;
+            break;
+        }
+        converged = now;
+    }
+    if !drained {
+        return Err(anyhow!("t1 kept pushing to its servers: {converged:?}"));
+    }
+
+    sleep(Duration::from_secs(5));
+    assert_eq!(
+        t1_pushes()?,
+        converged,
+        "t1 pushed to its servers without any routing change",
+    );
+
+    // A new prefix from s3 does reach t1's servers, so the counts above
+    // were not holding steady just because nothing was counted.
+    let s3_extra: Vec<Ipv6Net> = [ip6_net!("fd00:33::/64")].into();
+    s3.advertise_prefixes(&s3_extra).await?;
+    wait_for_eq!(
+        t1_pushes()?
+            .iter()
+            .zip(&converged)
+            .all(|(now, then)| now > then),
+        true
+    );
+    s3.withdraw_prefixes(&s3_extra).await?;
+    assert_reach!(expected_reachable_prefixes(
+        &ext_peers_qsfp0,
+        &ext_peers_both
+    ));
+
     // The choices we have for each switch are none, one or both peers where the
     // one case can be either of the peers.
     let choices = [
@@ -1505,12 +1950,63 @@ async fn run_sextet_tests(
     Ok(())
 }
 
-async fn prefix_count(c: &Client) -> Result<usize> {
-    Ok(c.get_prefixes()
-        .await?
+/// How a session moved through Exchange while it was watched.
+struct ExchangeVisits {
+    /// How many separate times the session entered Exchange.
+    entries: usize,
+    /// The longest time the session was seen to stay in Exchange.
+    longest: Duration,
+}
+
+/// Watch the session on `addrobj` for `window`, sampling its state every
+/// 100ms. Failed samples, such as while the router is starting, are skipped.
+async fn watch_exchange(
+    c: &Client,
+    addrobj: &str,
+    window: Duration,
+) -> ExchangeVisits {
+    let mut visits = ExchangeVisits {
+        entries: 0,
+        longest: Duration::ZERO,
+    };
+    // How long the session had been in Exchange at the previous sample, or
+    // None if it wasn't in Exchange then.
+    let mut previous: Option<Duration> = None;
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        sleep(Duration::from_millis(100));
+        let Ok(peers) = c.get_peers().await else {
+            continue;
+        };
+        let current = peers
+            .get(addrobj)
+            .filter(|info| exchange_peer(info).is_some())
+            .map(|info| info.duration);
+        if let Some(duration) = current {
+            // A shorter time in Exchange than at the previous sample means the
+            // session left Exchange and came back in between.
+            if previous.is_none_or(|p| duration < p) {
+                visits.entries += 1;
+            }
+            visits.longest = visits.longest.max(duration);
+        }
+        previous = current;
+    }
+    visits
+}
+
+/// The destinations of every prefix the router has imported.
+async fn reachable_destinations(c: &Client) -> Result<BTreeSet<Ipv6Net>> {
+    let prefixes = c.get_prefixes().await?.into_inner();
+    Ok(prefixes
         .values()
-        .map(|x| x.len())
-        .sum::<usize>())
+        .flatten()
+        .map(|pv| pv.destination)
+        .collect())
+}
+
+async fn prefix_count(c: &impl RouterCounts) -> Result<usize> {
+    c.prefix_count().await
 }
 
 /// The peer a routing session is exchanging routes with, if any.
@@ -1522,16 +2018,12 @@ fn exchange_peer(info: &PeerInfo) -> Option<&Peer> {
 }
 
 /// The number of routing sessions that have discovered a peer.
-async fn peer_count(c: &Client) -> Result<usize> {
-    Ok(c.get_peers()
-        .await?
-        .values()
-        .filter(|x| exchange_peer(x).is_some())
-        .count())
+async fn peer_count(c: &impl RouterCounts) -> Result<usize> {
+    c.peer_count().await
 }
 
-async fn tunnel_endpoint_count(c: &Client) -> Result<usize> {
-    Ok(c.get_tunnel_endpoints().await?.len())
+async fn tunnel_endpoint_count(c: &impl RouterCounts) -> Result<usize> {
+    c.tunnel_endpoint_count().await
 }
 
 async fn tunnel_originated_endpoint_count(c: &Client) -> Result<usize> {

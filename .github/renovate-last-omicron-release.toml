@@ -1,0 +1,7 @@
+# Managed by Renovate: do not edit by hand.
+#
+# The last shipped omicron release. Renovate bumps it from the Oxide release
+# notes (see .github/renovate.json), then tools/renovate-post-upgrade.sh points
+# the ddm-*-prev dependencies in tests/Cargo.toml at the maghemite commit that
+# release shipped.
+release = 23

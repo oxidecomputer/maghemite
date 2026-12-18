@@ -8,23 +8,28 @@ use clap::{ArgGroup, Parser};
 use ddm::admin::{ApiHandlerContext, RouterStats, Tunables};
 use ddm::db::Db;
 use ddm::defaults::{
-    DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
+    DISCOVERY_READ_TIMEOUT, EXCHANGE_EVENT_TIMEOUT,
+    EXCHANGE_INITIAL_PULL_ATTEMPTS, EXCHANGE_INITIAL_PULL_INTERVAL,
+    EXCHANGE_PERIODIC_PULL_INTERVAL, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL, millis_u64,
 };
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use ddm::reconciler::{ServerReconciler, TransitReconciler};
+use ddm::sm::StateMachine;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
-use ddm::sm::{Interface, InterfaceState};
-use ddm::sm::{SmContext, StateMachine};
+use ddm::sm::{Interface, InterfaceState, SmContext};
 use ddm_api_types::DEFAULT_ADMIN_PORT;
 use ddm_api_types::db::RouterKind;
+use mg_common::api_server::{
+    ApiServerSet, spawn_api_server_manager, write_port_file,
+};
 use mg_common::lock;
 use mg_common::net::AddrObj;
 use signal::handle_signals;
 use slog::{Drain, Logger, error};
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -68,6 +73,26 @@ struct Arg {
     /// How long to wait for a response to exchange messages (milliseconds).
     #[arg(long, default_value_t = millis_u64(EXCHANGE_TIMEOUT))]
     pub exchange_timeout: u64,
+
+    /// How long to wait between pull attempts until a pull from a peer first
+    /// succeeds (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_INITIAL_PULL_INTERVAL))]
+    pub exchange_initial_pull_interval: u64,
+
+    /// How many consecutive pull attempts may fail before the first success
+    /// before the peer is expired.
+    #[arg(long, default_value_t = EXCHANGE_INITIAL_PULL_ATTEMPTS)]
+    pub exchange_initial_pull_attempts: u32,
+
+    /// How long to wait between pulls from a peer once a pull has succeeded
+    /// (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_PERIODIC_PULL_INTERVAL))]
+    pub exchange_periodic_pull_interval: u64,
+
+    /// How long to wait for an event before checking whether a pull from a
+    /// peer is due (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_EVENT_TIMEOUT))]
+    pub exchange_event_timeout: u64,
 
     /// Address to listen on for the admin API.
     #[arg(long, default_value_t = Ipv6Addr::UNSPECIFIED.into())]
@@ -154,8 +179,16 @@ async fn run() -> anyhow::Result<()> {
 
     let log = init_logger();
 
+    let listen_addresses = if mg_common::smf::is_smf_active() {
+        mg_common::smf::get_listen_addresses_from_smf()
+            .context("read listen addresses from smf")?
+    } else {
+        vec![SocketAddr::new(arg.admin_addr, arg.admin_port)]
+    };
+    let (addr_tx, mut addr_rx) = tokio::sync::watch::channel(listen_addresses);
+
     let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(1);
-    handle_signals(sig_rx, log.clone())
+    handle_signals(sig_rx, addr_tx, log.clone())
         .await
         .context("set up refresh signal handler")?;
 
@@ -233,6 +266,16 @@ async fn run() -> anyhow::Result<()> {
             ),
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
+            exchange_initial_pull_interval: Duration::from_millis(
+                arg.exchange_initial_pull_interval,
+            ),
+            exchange_initial_pull_attempts: arg.exchange_initial_pull_attempts,
+            exchange_periodic_pull_interval: Duration::from_millis(
+                arg.exchange_periodic_pull_interval,
+            ),
+            exchange_event_timeout: Duration::from_millis(
+                arg.exchange_event_timeout,
+            ),
             exchange_tcp_port: arg.exchange_port,
         },
         log: log.clone(),
@@ -267,15 +310,24 @@ async fn run() -> anyhow::Result<()> {
         error!(log, "send context to signal handler {e}");
     }
 
-    ddm::admin::handler(
-        arg.admin_addr,
-        arg.admin_port,
-        arg.admin_port_file,
-        context,
-        log.clone(),
-    )
-    .map_err(anyhow::Error::msg)
-    .context("start ddmd admin API server")?;
+    let params = ddm::admin::api_server_params(context)
+        .map_err(anyhow::Error::msg)
+        .context("build ddmd admin API server parameters")?;
+    let mut servers = ApiServerSet::new(params, &log);
+    let initial = addr_rx.borrow_and_update().clone();
+    servers.reconcile(&initial).await;
+
+    if let Some(path) = arg.admin_port_file {
+        let bound = *servers
+            .local_addrs()
+            .first()
+            .context("no ddmd admin API server running")?;
+        write_port_file(&path, bound)
+            .map_err(anyhow::Error::msg)
+            .context("write ddmd admin port file")?;
+    }
+
+    spawn_api_server_manager(servers, addr_rx);
 
     std::thread::park();
     Ok(())
@@ -319,6 +371,16 @@ fn start_state_machines(
             ),
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
+            exchange_initial_pull_interval: Duration::from_millis(
+                arg.exchange_initial_pull_interval,
+            ),
+            exchange_initial_pull_attempts: arg.exchange_initial_pull_attempts,
+            exchange_periodic_pull_interval: Duration::from_millis(
+                arg.exchange_periodic_pull_interval,
+            ),
+            exchange_event_timeout: Duration::from_millis(
+                arg.exchange_event_timeout,
+            ),
             exchange_port: arg.exchange_port,
             addrobj_name: name.clone(),
             if_index: 0,
@@ -340,6 +402,7 @@ fn start_state_machines(
             stats: Arc::new(ddm::sm::SessionStats::default()),
             discovery_stop: None,
             first_run: true,
+            pending_update: ddm_protocol::v3::Update::default(),
         };
 
         let sm = StateMachine { ctx, rx: Some(rx) };

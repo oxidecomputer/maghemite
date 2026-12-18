@@ -30,10 +30,11 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use slog::{Logger, o};
+use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -153,16 +154,11 @@ pub(crate) fn pull(
     ctx: &SmContext,
     peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
-    stop: Arc<AtomicBool>,
 ) -> Result<(), ExchangeError> {
     let pr: v3::PullResponse = match peer.version {
         Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
         Version::V3 => do_pull(ctx, peer.addr, &rt)?,
     };
-
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
 
     let update = v3::Update::announce(pr);
 
@@ -262,7 +258,7 @@ fn send_update_common(
                     config.addrobj_name,
                     "peer request error to {}: {}",
                     uri,
-                    e,
+                    InlineErrorChain::new(&e),
                 );
                 ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
                 Err(e.into())
@@ -297,6 +293,7 @@ pub fn handler(
 
     let config = ConfigDropshot {
         bind_address: sa.into(),
+        default_request_body_max_bytes: 1024 * 1024, // 1 MB
         ..Default::default()
     };
 
@@ -489,20 +486,25 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
         return;
     }
 
+    // Redistribute only what changed in the db. Most of a periodic pull is
+    // routes we already have, and pushing those to every other peer again
+    // tells them nothing new.
+    let mut changes = v3::Update::default();
+
     if let Some(underlay_update) = &update.underlay {
-        handle_underlay_update(underlay_update, ctx, peer);
+        changes.underlay = handle_underlay_update(underlay_update, ctx, peer);
     }
 
     if let Some(tunnel_update) = &update.tunnel {
-        handle_tunnel_update(tunnel_update, ctx, peer);
+        changes.tunnel = handle_tunnel_update(tunnel_update, ctx, peer);
     }
 
     // distribute updates, unless there is nothing to distribute
 
     if ctx.config.kind == RouterKind::Transit
-        && let Err(e) = ctx
-            .tx
-            .send(Event::Peer(PeerEvent::Redistribute(update.clone())))
+        && !changes.is_empty()
+        && let Err(e) =
+            ctx.tx.send(Event::Peer(PeerEvent::Redistribute(changes)))
     {
         wrn!(
             ctx.log,
@@ -512,11 +514,14 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which tunnel origins are reachable, or `None` if
+/// nothing changed.
 fn handle_tunnel_update(
     update: &v3::TunnelUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::TunnelUpdate> {
     let mut import = HashSet::new();
     let mut remove = HashSet::new();
     let db = &ctx.db;
@@ -532,7 +537,7 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.import_tunnel(&import);
+    let added_origins = db.import_tunnel(&import);
 
     for x in &update.withdraw {
         remove.insert(TunnelRoute {
@@ -545,14 +550,27 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.delete_import_tunnel(&remove);
+    let removed_origins = db.delete_import_tunnel(&remove);
+
+    let changes = v3::TunnelUpdate {
+        announce: added_origins,
+        withdraw: removed_origins,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which path vectors are reachable, or `None` if
+/// nothing changed.
 fn handle_underlay_update(
     update: &v3::UnderlayUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::UnderlayUpdate> {
     let mut import = HashSet::new();
     let db = &ctx.db;
 
@@ -569,7 +587,7 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.import(&import);
+    let added_paths = db.import(&import);
 
     let mut withdraw = HashSet::new();
     for prefix in &update.withdraw {
@@ -580,5 +598,15 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.delete_import(&withdraw);
+    let removed_paths = db.delete_import(&withdraw);
+
+    let changes = v3::UnderlayUpdate {
+        announce: added_paths,
+        withdraw: removed_paths,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }

@@ -9,6 +9,10 @@ zone = { git = "https://github.com/oxidecomputer/zone" }
 ddm-admin-client = { path = "../ddm-admin-client" }
 ddm-api-types-versions.workspace = true
 
+# ddm client from last Oxide release. Managed by renovate.
+ddm-admin-client-prev = { package = "ddm-admin-client", git = "https://github.com/oxidecomputer/maghemite", rev = "fc9563cea463926d1a7f57b9c920044246cc8b63" }
+ddm-api-types-versions-prev = { package = "ddm-api-types-versions", git = "https://github.com/oxidecomputer/maghemite", rev = "fc9563cea463926d1a7f57b9c920044246cc8b63" }
+
 anyhow.workspace = true
 slog.workspace = true
 slog-term.workspace = true
@@ -19,3 +23,4 @@ ztest.workspace = true
 uuid.workspace = true
 rand.workspace = true
 oxnet.workspace = true
+serde_json.workspace = true
