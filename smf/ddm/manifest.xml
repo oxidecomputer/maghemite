@@ -5,9 +5,15 @@
 
 <service name='oxide/mg-ddm' type='service' version='1'>
   <create_default_instance enabled='false' />
+
   <dependency name='network' grouping='require_all' restart_on='none'
     type='service'>
-  <service_fmri value='svc:/milestone/network:default' />
+    <service_fmri value='svc:/milestone/network:default' />
+  </dependency>
+
+  <!-- optional so this works for both the global zone and switch zone -->
+  <dependency name='zone_network_setup' grouping='optional_all' restart_on='none' type='service'>
+    <service_fmri value='svc:/oxide/zone-network-setup:default' />
   </dependency>
 
   <exec_method type='method' name='start'
