@@ -1001,6 +1001,12 @@ async fn run_trio_tests(
     );
     zs1.start_router_with_args(false, "--exchange-port 56798")?;
     let s1c = Client::new("http://10.0.0.1:8000", log.clone())?;
+    wait_for_eq!(
+        s1c.advertise_prefixes(&vec!["fd00:1::/64".parse().unwrap()])
+            .await
+            .is_ok(),
+        true
+    );
     for (router, client, addrobj) in
         [("s1", &s1c, "sl0/v6"), ("t1", &t1, "tfportrear0_0/v6")]
     {
@@ -1017,6 +1023,12 @@ async fn run_trio_tests(
             "{router} stayed in exchange without a successful pull",
         );
     }
+
+    // While pulls fail in both directions, neither router learns anything
+    // from the other: s1 holds its prefix in its pending update, and t1 has
+    // only the three prefixes from s2.
+    wait_for_eq!(prefix_count(&s1c).await?, 0);
+    wait_for_eq!(prefix_count(&t1).await?, 3);
 
     // With matching ports again, s1 peers normally.
     zs1.stop_router()?;
