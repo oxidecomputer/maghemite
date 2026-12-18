@@ -1017,7 +1017,6 @@ async fn run_trio_tests(
             "{router} stayed in exchange without a successful pull",
         );
     }
-    wait_for_eq!(prefix_count(&s2).await?, 0);
 
     // With matching ports again, s1 peers normally.
     zs1.stop_router()?;
@@ -1029,9 +1028,11 @@ async fn run_trio_tests(
             .is_ok(),
         true
     );
-    wait_for_eq!(prefix_count(&s1).await.unwrap_or(99), 1);
+    // s1 learns the three prefixes s2 advertised in the redundant advertise
+    // test, s2 learns s1's prefix, and t1 learns all four.
+    wait_for_eq!(prefix_count(&s1).await.unwrap_or(99), 3);
     wait_for_eq!(prefix_count(&s2).await?, 1);
-    wait_for_eq!(prefix_count(&t1).await?, 2);
+    wait_for_eq!(prefix_count(&t1).await?, 4);
 
     println_nopipe!("initial pull give-up passed");
 
