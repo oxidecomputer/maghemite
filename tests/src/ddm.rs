@@ -661,6 +661,73 @@ async fn run_trio_tests(
 
     println_nopipe!("initial peering test passed");
 
+    // Reproducer for maghemite#1062. While s2 advertises a steady stream of
+    // prefixes, administratively expire t1 on s1. s1 tears down its exchange
+    // server and returns to solicit, while t1 stays in exchange with s1. A push
+    // from t1 to s1 in that gap fails, and t1 expires the session. t1 drops
+    // the redistribution updates for s1 that arrive while its session is down.
+    // s1 does its initial pull on re-entering exchange and never learns those
+    // prefixes. Hitting the window is timing dependent, so go round until t1
+    // logs a failed announce to s1.
+    // Bound the reproducer so a run that never hits the window fails and
+    // tears down its zones instead of needing a ctrl-c and manual cleanup.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let s1c = Client::new("http://10.0.0.1:8000", log.clone())?;
+        let failed_announces = || -> Result<usize> {
+            Ok(zt1
+                .zexec(
+                    "grep -c 'tfportrear0_0] expiring peer .* failed announce' \
+                    /opt/ddmd.log || true",
+                )?
+                .trim()
+                .parse()?)
+        };
+        let mut hit = false;
+        for round in 0..20u16 {
+            let before = failed_announces()?;
+            let t1_addr = s1c
+                .get_peers()
+                .await?
+                .values()
+                .find_map(exchange_peer)
+                .ok_or(anyhow!("expected s1 to be peered with t1"))?
+                .addr;
+            // One prefix per advertisement keeps each push under the exchange
+            // server's request body limit.
+            let mut churn: Vec<Ipv6Net> = Vec::new();
+            for i in 0..20u16 {
+                if i == 5 {
+                    s1c.expire_peer(&t1_addr).await?;
+                }
+                let p: Ipv6Net =
+                    format!("fd00:1062:{round:x}:{i:x}::/64").parse()?;
+                s2.advertise_prefixes(&[p]).await?;
+                churn.push(p);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            wait_for_eq!(peer_count(&s1).await?, 1);
+            wait_for_eq!(peer_count(&t1).await?, 2);
+            wait_for_eq!(prefix_count(&t1).await?, churn.len());
+            wait_for_eq!(prefix_count(&s1).await?, churn.len());
+            for p in &churn {
+                s2.withdraw_prefixes(&[*p]).await?;
+            }
+            wait_for_eq!(prefix_count(&s1).await?, 0);
+            wait_for_eq!(prefix_count(&t1).await?, 0);
+            if failed_announces()? > before {
+                println_nopipe!("hit the 1062 window in round {round}");
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "never hit the 1062 window");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("1062 reproducer timed out"))??;
+
+    println_nopipe!("issue 1062 reproducer passed");
+
     s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
         .await?;
 

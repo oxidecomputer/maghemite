@@ -360,6 +360,7 @@ fn start_state_machines(
             stats: Arc::new(ddm::sm::SessionStats::default()),
             discovery_stop: None,
             first_run: true,
+            pending_update: ddm_protocol::v3::Update::default(),
         };
 
         let sm = StateMachine { ctx, rx: Some(rx) };

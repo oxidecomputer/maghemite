@@ -346,6 +346,7 @@ pub struct SmContext {
     pub log: Logger,
     pub discovery_stop: Option<Arc<AtomicBool>>,
     pub first_run: bool,
+    pub pending_update: ddm_protocol::v3::Update,
 }
 
 impl SmContext {
@@ -391,4 +392,35 @@ pub(crate) fn send(
     event_channels: &mut BTreeMap<String, Sender<Event>>,
 ) {
     event_channels.retain(|_, tx| tx.send(e.clone()).is_ok());
+}
+
+pub(crate) fn update_pending(
+    pending: &mut ddm_protocol::v3::Update,
+    update: &ddm_protocol::v3::Update,
+) {
+    if let Some(underlay) = &update.underlay {
+        update_underlay(pending, underlay);
+    }
+    // NOTE: tunnel routes do not go through redistribution currently.
+}
+
+fn update_underlay(
+    pending: &mut ddm_protocol::v3::Update,
+    update: &ddm_protocol::v3::UnderlayUpdate,
+) {
+    match &mut pending.underlay {
+        Some(u) => {
+            for x in &update.announce {
+                u.withdraw.remove(x);
+                u.announce.insert(x.clone());
+            }
+            for x in &update.withdraw {
+                u.announce.remove(x);
+                u.withdraw.insert(x.clone());
+            }
+        }
+        None => {
+            pending.underlay = Some(update.clone());
+        }
+    }
 }

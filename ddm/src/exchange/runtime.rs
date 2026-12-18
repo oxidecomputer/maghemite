@@ -297,6 +297,7 @@ pub fn handler(
 
     let config = ConfigDropshot {
         bind_address: sa.into(),
+        default_request_body_max_bytes: 1024 * 1024, // 1 MB
         ..Default::default()
     };
 

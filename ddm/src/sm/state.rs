@@ -11,6 +11,7 @@ use super::{
     AdminEvent, DiscoveryEvent, Event, FsmState, PeerEvent, PeerIdentity,
     PrefixSet, SmContext, SmError, StateMachine,
 };
+use crate::sm::update_pending;
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::TunnelOrigin;
@@ -81,6 +82,9 @@ impl State for Init {
                         tx,
                     }) => {
                         self.ctx.event_channels.insert(aobj_name, tx);
+                    }
+                    Event::Peer(PeerEvent::Push(e)) => {
+                        update_pending(&mut self.ctx.pending_update, &e);
                     }
                     _ => {
                         wrn!(
@@ -243,6 +247,9 @@ impl State for Solicit {
                         e
                     );
                 }
+                Event::Peer(PeerEvent::Push(e)) => {
+                    update_pending(&mut self.ctx.pending_update, &e);
+                }
                 Event::Peer(e) => {
                     wrn!(
                         self.log,
@@ -404,6 +411,56 @@ impl Exchange {
             &mut self.ctx.event_channels,
         );
     }
+
+    fn send_pending(&mut self) -> Result<(), ()> {
+        if let Some(push) = &self.ctx.pending_update.underlay {
+            self.do_push(push)?;
+            self.ctx.pending_update = Update::default();
+        }
+        Ok(())
+    }
+
+    fn do_push(&self, push: &UnderlayUpdate) -> Result<(), ()> {
+        if !push.announce.is_empty()
+            && let Err(e) = crate::exchange::announce_underlay(
+                &self.ctx,
+                self.ctx.config.clone(),
+                push.announce.clone(),
+                &self.peer,
+                self.ctx.rt.clone(),
+                self.log.clone(),
+            )
+        {
+            err!(self.log, self.ctx.config.if_name, "announce: {}", e,);
+            wrn!(
+                self.log,
+                self.ctx.config.if_name,
+                "expiring peer {} due to failed announce",
+                self.peer,
+            );
+            return Err(());
+        }
+        if !push.withdraw.is_empty()
+            && let Err(e) = crate::exchange::withdraw_underlay(
+                &self.ctx,
+                self.ctx.config.clone(),
+                push.withdraw.clone(),
+                &self.peer,
+                self.ctx.rt.clone(),
+                self.log.clone(),
+            )
+        {
+            err!(self.log, self.ctx.config.if_name, "withdraw: {}", e,);
+            wrn!(
+                self.log,
+                self.ctx.config.if_name,
+                "expiring peer {} due to failed withdraw",
+                self.peer,
+            );
+            return Err(());
+        }
+        Ok(())
+    }
 }
 
 impl State for Exchange {
@@ -444,6 +501,17 @@ impl State for Exchange {
         // this pull is taking place, they will be queued and handled in the
         // loop below.
         let initial_pull = self.initial_pull(pull_stop.clone());
+
+        if self.send_pending().is_err() {
+            self.expire_peer(&exchange_thread, &pull_stop, initial_pull);
+            return (
+                Some(Box::new(Solicit::new(
+                    self.ctx.clone(),
+                    self.log.clone(),
+                ))),
+                event,
+            );
+        };
 
         if self.ctx.iface.snapshot().external && self.ctx.first_run {
             self.ctx.first_run = false;
@@ -728,67 +796,12 @@ impl State for Exchange {
                         update,
                     );
 
-                    let Some(push) = update.underlay else {
+                    let Some(push) = &update.underlay else {
                         continue;
                     };
 
-                    if !push.announce.is_empty()
-                        && let Err(e) = crate::exchange::announce_underlay(
-                            &self.ctx,
-                            self.ctx.config.clone(),
-                            push.announce,
-                            &self.peer,
-                            self.ctx.rt.clone(),
-                            self.log.clone(),
-                        )
-                    {
-                        err!(
-                            self.log,
-                            self.ctx.config.if_name,
-                            "announce: {}",
-                            e,
-                        );
-                        wrn!(
-                            self.log,
-                            self.ctx.config.if_name,
-                            "expiring peer {} due to failed announce",
-                            self.peer,
-                        );
-                        self.expire_peer(
-                            &exchange_thread,
-                            &pull_stop,
-                            initial_pull,
-                        );
-                        return (
-                            Some(Box::new(Solicit::new(
-                                self.ctx.clone(),
-                                self.log.clone(),
-                            ))),
-                            event,
-                        );
-                    }
-                    if !push.withdraw.is_empty()
-                        && let Err(e) = crate::exchange::withdraw_underlay(
-                            &self.ctx,
-                            self.ctx.config.clone(),
-                            push.withdraw,
-                            &self.peer,
-                            self.ctx.rt.clone(),
-                            self.log.clone(),
-                        )
-                    {
-                        err!(
-                            self.log,
-                            self.ctx.config.if_name,
-                            "withdraw: {}",
-                            e,
-                        );
-                        wrn!(
-                            self.log,
-                            self.ctx.config.if_name,
-                            "expiring peer {} due to failed withdraw",
-                            self.peer,
-                        );
+                    if self.do_push(push).is_err() {
+                        update_pending(&mut self.ctx.pending_update, &update);
                         self.expire_peer(
                             &exchange_thread,
                             &pull_stop,
