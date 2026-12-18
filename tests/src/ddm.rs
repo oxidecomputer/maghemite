@@ -211,6 +211,23 @@ impl<'a> RouterZone<'a> {
         self.port_map = pm;
     }
 
+    /// Read the router's per-session counters, keyed by address object and
+    /// then by metric name.
+    fn peer_stats(&self) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
+        let out = self.zone.zexec("/opt/ddmadm peer-stats --json")?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    /// The number of updates the router has pushed on the session for
+    /// `addrobj`.
+    fn updates_sent(&self, addrobj: &str) -> Result<u64> {
+        self.peer_stats()?
+            .get(addrobj)
+            .and_then(|session| session.get("updates_sent"))
+            .copied()
+            .ok_or_else(|| anyhow!("no updates_sent for session {addrobj}"))
+    }
+
     fn stop_router(&self) -> Result<String> {
         self.zone.zexec("pkill ddmd")
     }
@@ -246,11 +263,17 @@ impl<'a> RouterZone<'a> {
         let ddm = "/opt/ddmd";
 
         // Tighter solicit interval and expire threshold are to speed up tests.
-        let extra_args = format!(
-            "--rack-uuid {} --sled-uuid {} --solicit-interval 200 --expire-threshold 500",
+        // Stats let tests read the per-session counters with ddmadm.
+        let mut extra_args = format!(
+            "--rack-uuid {} --sled-uuid {} --solicit-interval 200 --expire-threshold 500 --with-stats",
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
         );
+        // A short pull interval lets tests observe periodic pulls within
+        // seconds. The previous release doesn't have this option.
+        if !self.prev_release {
+            extra_args.push_str(" --exchange-pull-interval 1000");
+        }
 
         if self.transit {
             if restart_dpd {
@@ -333,10 +356,12 @@ impl<'a> RouterZone<'a> {
             )?;
         }
 
+        // ddmd's stats server listens on the address object whose name ends
+        // in "sled6", as it is named on a real sled.
         self.zone.zcmd(
             &z,
             &format!(
-                "ipadm create-addr -t -T static -a fd00:{}::1/64 lo0/u6",
+                "ipadm create-addr -t -T static -a fd00:{}::1/64 lo0/sled6",
                 index,
             ),
         )?;
@@ -1288,7 +1313,7 @@ async fn run_sextet_tests(
     _zs2: &RouterZone<'_>,
     _zs3: &RouterZone<'_>,
     _zs4: &RouterZone<'_>,
-    _zt1: &RouterZone<'_>,
+    zt1: &RouterZone<'_>,
     _zt2: &RouterZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
@@ -1512,6 +1537,19 @@ async fn run_sextet_tests(
     assert_peer_counts!(PeerCounts::default().server(1).transit(2));
 
     //
+    // The per-session counters can be read from t1. The stats server starts
+    // asynchronously, so give it a few tries.
+    //
+
+    wait_for_eq!(
+        zt1.peer_stats()
+            .ok()
+            .and_then(|stats| stats.get("tfportrear0_0/v6").cloned())
+            .is_some_and(|session| session.contains_key("updates_sent")),
+        true
+    );
+
+    //
     // Specifying two external peers should result in two additional peers for
     // each transit router and no changes for the number of server router peers.
     //
@@ -1698,6 +1736,61 @@ async fn run_sextet_tests(
     t1.set_external_peers(&ext_peers_qsfp0).await?;
     assert_reach_stays!(reach, Duration::from_secs(5));
     assert_peer_counts!(expected_external_peerings(
+        &ext_peers_qsfp0,
+        &ext_peers_both
+    ));
+
+    //
+    // Once routing has converged, t1's periodic pulls bring in nothing new,
+    // so t1 should push nothing to its servers. Wait for pushes in flight to
+    // drain, then check that the push counts on t1's server-facing sessions
+    // hold steady across several pull intervals.
+    //
+
+    const T1_SERVER_SESSIONS: [&str; 2] =
+        ["tfportrear0_0/v6", "tfportrear1_0/v6"];
+    let t1_pushes = || -> Result<Vec<u64>> {
+        T1_SERVER_SESSIONS
+            .iter()
+            .map(|session| zt1.updates_sent(session))
+            .collect()
+    };
+
+    let mut converged = t1_pushes()?;
+    let mut drained = false;
+    for _ in 0..10 {
+        sleep(Duration::from_secs(2));
+        let now = t1_pushes()?;
+        if now == converged {
+            drained = true;
+            break;
+        }
+        converged = now;
+    }
+    if !drained {
+        return Err(anyhow!("t1 kept pushing to its servers: {converged:?}"));
+    }
+
+    sleep(Duration::from_secs(5));
+    assert_eq!(
+        t1_pushes()?,
+        converged,
+        "t1 pushed to its servers without any routing change",
+    );
+
+    // A new prefix from s3 does reach t1's servers, so the counts above
+    // were not holding steady just because nothing was counted.
+    let s3_extra: Vec<Ipv6Net> = [ip6_net!("fd00:33::/64")].into();
+    s3.advertise_prefixes(&s3_extra).await?;
+    wait_for_eq!(
+        t1_pushes()?
+            .iter()
+            .zip(&converged)
+            .all(|(now, then)| now > then),
+        true
+    );
+    s3.withdraw_prefixes(&s3_extra).await?;
+    assert_reach!(expected_reachable_prefixes(
         &ext_peers_qsfp0,
         &ext_peers_both
     ));

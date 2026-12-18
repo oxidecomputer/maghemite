@@ -15,6 +15,7 @@ oxide-tokio-rt.workspace = true
 oximeter.workspace = true
 oxnet.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 slog-async.workspace = true
 slog-envlogger.workspace = true
 slog-term.workspace = true
