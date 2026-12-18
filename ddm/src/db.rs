@@ -442,6 +442,7 @@ pub fn effective_route_set(
 mod test {
     use super::*;
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
     use std::collections::HashSet;
 
     #[test]
@@ -694,5 +695,190 @@ mod test {
         db.import(&HashSet::from([route("fe80::1")]));
         db.delete_import(&HashSet::from([route("fe80::2")]));
         assert!(!rx.has_changed().unwrap());
+    }
+
+    /// An import or a delete of a batch of routes.
+    #[derive(Debug, Clone)]
+    enum Op<R> {
+        Import(HashSet<R>),
+        Delete(HashSet<R>),
+    }
+
+    /// The nexthops of the generated routes. There are more nexthops than
+    /// destinations or paths so that the same destination and path is often
+    /// learned through more than one nexthop.
+    const NEXTHOPS: [&str; 3] = ["fe80::1", "fe80::2", "fe80::3"];
+
+    fn route_strategy() -> impl Strategy<Value = Route> + Clone {
+        let destinations = ["fd00:1::/64", "fd00:2::/64"];
+        let paths = [vec!["server0"], vec!["server0", "transit0"]];
+        (0..destinations.len(), 0..paths.len(), 0..NEXTHOPS.len()).prop_map(
+            move |(d, p, n)| Route {
+                destination: destinations[d].parse().unwrap(),
+                nexthop: NEXTHOPS[n].parse().unwrap(),
+                // An interface goes with each nexthop, as it does for real
+                // peers.
+                ifname: format!("test{n}"),
+                path: paths[p].iter().map(|s| s.to_string()).collect(),
+            },
+        )
+    }
+
+    fn tunnel_route_strategy() -> impl Strategy<Value = TunnelRoute> + Clone {
+        let prefixes = ["10.0.0.0/24", "10.1.0.0/24"];
+        (0..prefixes.len(), 0..NEXTHOPS.len()).prop_map(move |(p, n)| {
+            TunnelRoute {
+                origin: TunnelOrigin {
+                    overlay_prefix: prefixes[p].parse().unwrap(),
+                    boundary_addr: "fd00:a::1".parse().unwrap(),
+                    vni: 99,
+                    metric: 100,
+                },
+                nexthop: NEXTHOPS[n].parse().unwrap(),
+            }
+        })
+    }
+
+    fn ops_strategy<R: std::hash::Hash + Eq + std::fmt::Debug + Clone>(
+        route: impl Strategy<Value = R> + Clone,
+    ) -> impl Strategy<Value = Vec<Op<R>>> {
+        let batch = proptest::collection::hash_set(route, 0..4);
+        let op = prop_oneof![
+            batch.clone().prop_map(Op::Import),
+            batch.prop_map(Op::Delete),
+        ];
+        proptest::collection::vec(op, 0..32)
+    }
+
+    fn path_vectors(routes: &HashSet<Route>) -> HashSet<PathVector> {
+        routes.iter().cloned().map(PathVector::from).collect()
+    }
+
+    fn origins(routes: &HashSet<TunnelRoute>) -> HashSet<TunnelOrigin> {
+        routes.iter().map(|r| r.origin).collect()
+    }
+
+    proptest! {
+        /// `import` returns exactly the path vectors that the call added to
+        /// the set of reachable path vectors, and `delete_import` returns
+        /// exactly the ones it removed. Watchers are notified only when the
+        /// imported set changed.
+        #[test]
+        fn prop_import_and_delete_return_reachability_changes(
+            ops in ops_strategy(route_strategy()),
+        ) {
+            let db = Db::new();
+            let mut rx = db.watch();
+            let mut model = HashSet::new();
+
+            for op in ops {
+                let model_before = model.clone();
+                let before = path_vectors(&model);
+                match op {
+                    Op::Import(routes) => {
+                        let announced = db.import(&routes);
+                        model.extend(routes);
+                        let after = path_vectors(&model);
+                        prop_assert_eq!(
+                            announced,
+                            after.difference(&before).cloned().collect(),
+                        );
+                    }
+                    Op::Delete(routes) => {
+                        let withdrawn = db.delete_import(&routes);
+                        model.retain(|r| !routes.contains(r));
+                        let after = path_vectors(&model);
+                        prop_assert_eq!(
+                            withdrawn,
+                            before.difference(&after).cloned().collect(),
+                        );
+                    }
+                }
+                prop_assert_eq!(db.imported(), model.clone());
+                prop_assert_eq!(rx.has_changed().unwrap(), model != model_before);
+                rx.mark_unchanged();
+            }
+        }
+
+        /// `import_tunnel` and `delete_import_tunnel` return exactly the
+        /// tunnel origins that the call made reachable or unreachable.
+        /// Watchers are notified only when the imported tunnel set changed.
+        #[test]
+        fn prop_tunnel_import_and_delete_return_reachability_changes(
+            ops in ops_strategy(tunnel_route_strategy()),
+        ) {
+            let db = Db::new();
+            let mut rx = db.watch();
+            let mut model = HashSet::new();
+
+            for op in ops {
+                let model_before = model.clone();
+                let before = origins(&model);
+                match op {
+                    Op::Import(routes) => {
+                        let announced = db.import_tunnel(&routes);
+                        model.extend(routes);
+                        let after = origins(&model);
+                        prop_assert_eq!(
+                            announced,
+                            after.difference(&before).copied().collect(),
+                        );
+                    }
+                    Op::Delete(routes) => {
+                        let withdrawn = db.delete_import_tunnel(&routes);
+                        model.retain(|r| !routes.contains(r));
+                        let after = origins(&model);
+                        prop_assert_eq!(
+                            withdrawn,
+                            before.difference(&after).copied().collect(),
+                        );
+                    }
+                }
+                prop_assert_eq!(db.imported_tunnel(), model.clone());
+                prop_assert_eq!(rx.has_changed().unwrap(), model != model_before);
+                rx.mark_unchanged();
+            }
+        }
+    }
+
+    /// Peers on different links import and withdraw the same path vector at
+    /// the same time, as the exchange servers for two links to the same
+    /// transit router do. Every announcement returned must be matched by
+    /// exactly one withdrawal, or a downstream peer would be told about a
+    /// path vector twice or never told it went away.
+    #[test]
+    fn test_concurrent_import_and_delete_balance() {
+        const ITERATIONS: usize = 10_000;
+        let db = Db::new();
+        let barrier = std::sync::Barrier::new(NEXTHOPS.len());
+
+        let (announced, withdrawn) = std::thread::scope(|s| {
+            let handles: Vec<_> = NEXTHOPS
+                .iter()
+                .map(|nexthop| {
+                    let db = &db;
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        let routes = HashSet::from([route(nexthop)]);
+                        let mut announced = 0;
+                        let mut withdrawn = 0;
+                        barrier.wait();
+                        for _ in 0..ITERATIONS {
+                            announced += db.import(&routes).len();
+                            withdrawn += db.delete_import(&routes).len();
+                        }
+                        (announced, withdrawn)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold((0, 0), |(a, w), (ta, tw)| (a + ta, w + tw))
+        });
+
+        assert!(db.imported().is_empty());
+        assert!(announced > 0);
+        assert_eq!(announced, withdrawn);
     }
 }

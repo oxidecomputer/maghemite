@@ -15,7 +15,7 @@ use std::env;
 use std::net::Ipv6Addr;
 use std::ops::{Deref, DerefMut};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zone::Zlogin;
 use ztest::*;
 
@@ -1415,19 +1415,7 @@ async fn run_sextet_tests(
                 $reach
             );
             wait_for_eq!(
-                $client
-                    .get_prefixes()
-                    .await
-                    .map(|x| x
-                        .values()
-                        .cloned()
-                        .into_iter()
-                        .flat_map(|x| x
-                            .clone()
-                            .into_iter()
-                            .map(|y| y.destination))
-                        .collect::<BTreeSet<_>>())
-                    .ok(),
+                reachable_destinations(&$client).await.ok(),
                 Some($reach)
             );
         }};
@@ -1441,6 +1429,25 @@ async fn run_sextet_tests(
             assert_peer_reach!(s4, $r.s4.clone());
             assert_peer_reach!(t1, $r.t1.clone());
             assert_peer_reach!(t2, $r.t2.clone());
+        }};
+    }
+
+    // Unlike assert_reach, which waits for the expected prefixes to appear,
+    // this fails if any router is missing any of them at any sample during
+    // the given duration.
+    macro_rules! assert_reach_stays {
+        ($r:expr, $duration:expr) => {{
+            println_nopipe!("ensure reachability holds for {:?}", $duration);
+            let deadline = Instant::now() + $duration;
+            while Instant::now() < deadline {
+                assert_eq!(reachable_destinations(&s1).await?, $r.s1);
+                assert_eq!(reachable_destinations(&s2).await?, $r.s2);
+                assert_eq!(reachable_destinations(&s3).await?, $r.s3);
+                assert_eq!(reachable_destinations(&s4).await?, $r.s4);
+                assert_eq!(reachable_destinations(&t1).await?, $r.t1);
+                assert_eq!(reachable_destinations(&t2).await?, $r.t2);
+                sleep(Duration::from_millis(100));
+            }
         }};
     }
 
@@ -1635,6 +1642,66 @@ async fn run_sextet_tests(
             reach
         };
 
+    //
+    // Withdraw and re-advertise a server's prefix while the transit routers
+    // are connected by both external links, and then by one. With two links,
+    // t1 learns of s3's withdrawal once over each link, and should pass it on
+    // to s1 and s2 only once neither link provides the route.
+    //
+
+    for (x, y) in [
+        (&ext_peers_both, &ext_peers_both),
+        (&ext_peers_qsfp0, &ext_peers_qsfp1),
+    ] {
+        t1.set_external_peers(x).await?;
+        t2.set_external_peers(y).await?;
+        assert_peer_counts!(expected_external_peerings(x, y));
+        let reach = expected_reachable_prefixes(x, y);
+        assert_reach!(reach);
+
+        s3.withdraw_prefixes(&s3_origin).await?;
+        let mut withdrawn = expected_reachable_prefixes(x, y);
+        for prefixes in [
+            &mut withdrawn.s1,
+            &mut withdrawn.s2,
+            &mut withdrawn.s3,
+            &mut withdrawn.s4,
+            &mut withdrawn.t1,
+            &mut withdrawn.t2,
+        ] {
+            for p in &s3_origin {
+                prefixes.remove(p);
+            }
+        }
+        assert_reach!(withdrawn);
+
+        s3.advertise_prefixes(&s3_origin).await?;
+        assert_reach!(reach);
+    }
+
+    //
+    // Dropping one of the two links between the transit routers should not
+    // interrupt reachability anywhere, because the other link still carries
+    // every route. The window covers the expiry of the peers on the dropped
+    // link.
+    //
+
+    t1.set_external_peers(&ext_peers_both).await?;
+    t2.set_external_peers(&ext_peers_both).await?;
+    assert_peer_counts!(expected_external_peerings(
+        &ext_peers_both,
+        &ext_peers_both
+    ));
+    let reach = expected_reachable_prefixes(&ext_peers_both, &ext_peers_both);
+    assert_reach!(reach);
+
+    t1.set_external_peers(&ext_peers_qsfp0).await?;
+    assert_reach_stays!(reach, Duration::from_secs(5));
+    assert_peer_counts!(expected_external_peerings(
+        &ext_peers_qsfp0,
+        &ext_peers_both
+    ));
+
     // The choices we have for each switch are none, one or both peers where the
     // one case can be either of the peers.
     let choices = [
@@ -1676,6 +1743,16 @@ async fn run_sextet_tests(
     }
 
     Ok(())
+}
+
+/// The destinations of every prefix the router has imported.
+async fn reachable_destinations(c: &Client) -> Result<BTreeSet<Ipv6Net>> {
+    let prefixes = c.get_prefixes().await?.into_inner();
+    Ok(prefixes
+        .values()
+        .flatten()
+        .map(|pv| pv.destination)
+        .collect())
 }
 
 async fn prefix_count(c: &impl RouterCounts) -> Result<usize> {

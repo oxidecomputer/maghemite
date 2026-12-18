@@ -1531,6 +1531,7 @@ dependencies = [
  "oximeter-producer",
  "oxnet",
  "pretty_assertions",
+ "proptest",
  "schemars 0.8.22",
  "serde",
  "serde_json",
