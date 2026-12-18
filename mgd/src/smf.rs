@@ -5,15 +5,18 @@
 use crate::admin::HandlerContext;
 use crate::log::smf_log;
 use mg_common::lock;
-use mg_common::smf::get_stats_server_props;
+use mg_common::smf::{get_listen_addresses, get_stats_server_props};
 use slog::Logger;
 use smf::PropertyGroup;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 const UNIT_SMF: &str = "smf";
 
 pub(crate) async fn smf_refresh(
     ctx: Arc<HandlerContext>,
+    addr_tx: &watch::Sender<Vec<SocketAddr>>,
     log: Logger,
 ) -> anyhow::Result<()> {
     smf_log!(log, info, "handling smf refresh");
@@ -40,9 +43,28 @@ pub(crate) async fn smf_refresh(
         }
     };
 
+    refresh_listen_addresses(addr_tx, &prop_group, &log);
     refresh_stats_server(&ctx, prop_group, &log)?;
 
     Ok(())
+}
+
+fn refresh_listen_addresses(
+    addr_tx: &watch::Sender<Vec<SocketAddr>>,
+    pg: &PropertyGroup<'_>,
+    log: &Logger,
+) {
+    match get_listen_addresses(pg) {
+        Ok(addrs) => {
+            smf_log!(log, info, "listen addresses on smf refresh: {addrs:?}");
+            addr_tx.send_replace(addrs);
+        }
+        Err(e) => {
+            smf_log!(log, error, "failed to get listen addresses on smf refresh: {e}";
+                "error" => format!("{e}")
+            );
+        }
+    }
 }
 
 fn refresh_stats_server(

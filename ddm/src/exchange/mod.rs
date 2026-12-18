@@ -27,38 +27,38 @@ mod runtime;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    PullStop, announce_tunnel, announce_underlay, do_pull, handler, pull,
+    announce_tunnel, announce_underlay, do_pull, handler, pull,
     withdraw_tunnel, withdraw_underlay,
 };
 
 #[derive(Error, Debug)]
 pub enum ExchangeError {
-    #[error("io error: {0}")]
+    #[error("io error")]
     Io(#[from] std::io::Error),
 
-    #[error("hyper error: {0}")]
+    #[error("hyper error")]
     Hyper(#[from] hyper::Error),
 
-    #[error("hyper client error: {0}")]
+    #[error("hyper client error")]
     HyperClient(#[from] hyper_util::client::legacy::Error),
 
-    #[error("timeout error: {0}")]
+    #[error("timeout error")]
     Timeout(#[from] tokio::time::error::Elapsed),
 
     #[error("peer responded with http status: {0}")]
     Http(hyper::StatusCode),
 
-    #[error("json error: {0}")]
+    #[error("json error")]
     SerdeJson(#[from] serde_json::Error),
-
-    #[error("pull cancelled")]
-    PullCancelled,
 
     #[error("no pull response headers within {0:?}")]
     PullHeaderTimeout(std::time::Duration),
 
     #[error("pull response body stalled for {0:?}")]
-    PullBodyStalled(std::time::Duration),
+    PullBodyIdleTimeout(std::time::Duration),
+
+    #[error("pull response did not complete within {0:?}")]
+    PullTotalTimeout(std::time::Duration),
 
     #[error("pull response body of at least {len} bytes exceeds {limit} bytes")]
     PullBodyTooLarge { len: usize, limit: usize },
