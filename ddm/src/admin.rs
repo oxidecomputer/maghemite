@@ -4,7 +4,9 @@
 
 use crate::db::Db;
 use crate::defaults::{
-    DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
+    DISCOVERY_READ_TIMEOUT, EXCHANGE_EVENT_TIMEOUT,
+    EXCHANGE_INITIAL_PULL_ATTEMPTS, EXCHANGE_INITIAL_PULL_INTERVAL,
+    EXCHANGE_PERIODIC_PULL_INTERVAL, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL,
 };
 use crate::oxstats::StatsServer;
@@ -146,6 +148,10 @@ pub struct Tunables {
     pub discovery_read_timeout: Duration,
     pub ip_addr_wait: Duration,
     pub exchange_timeout: Duration,
+    pub exchange_initial_pull_interval: Duration,
+    pub exchange_initial_pull_attempts: u32,
+    pub exchange_periodic_pull_interval: Duration,
+    pub exchange_event_timeout: Duration,
     pub exchange_tcp_port: u16,
 }
 
@@ -157,6 +163,10 @@ impl Default for Tunables {
             discovery_read_timeout: DISCOVERY_READ_TIMEOUT,
             ip_addr_wait: IP_ADDR_WAIT,
             exchange_timeout: EXCHANGE_TIMEOUT,
+            exchange_initial_pull_interval: EXCHANGE_INITIAL_PULL_INTERVAL,
+            exchange_initial_pull_attempts: EXCHANGE_INITIAL_PULL_ATTEMPTS,
+            exchange_periodic_pull_interval: EXCHANGE_PERIODIC_PULL_INTERVAL,
+            exchange_event_timeout: EXCHANGE_EVENT_TIMEOUT,
             exchange_tcp_port: EXCHANGE_TCP_PORT,
         }
     }
@@ -523,6 +533,16 @@ impl DdmAdminApi for DdmAdminApiImpl {
                 discovery_read_timeout: ctx.tunables.discovery_read_timeout,
                 ip_addr_wait: ctx.tunables.ip_addr_wait,
                 exchange_timeout: ctx.tunables.exchange_timeout,
+                exchange_initial_pull_interval: ctx
+                    .tunables
+                    .exchange_initial_pull_interval,
+                exchange_initial_pull_attempts: ctx
+                    .tunables
+                    .exchange_initial_pull_attempts,
+                exchange_periodic_pull_interval: ctx
+                    .tunables
+                    .exchange_periodic_pull_interval,
+                exchange_event_timeout: ctx.tunables.exchange_event_timeout,
                 exchange_port: ctx.tunables.exchange_tcp_port,
                 aobj_name: addr_obj.clone(),
                 if_name: String::default(), // initialized in state machine

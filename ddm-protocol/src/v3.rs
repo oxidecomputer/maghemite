@@ -29,6 +29,18 @@ impl Update {
         }
     }
 
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Update) {
+        let Self { underlay, tunnel } = other;
+        if let Some(u) = underlay {
+            self.underlay.get_or_insert_default().merge(u);
+        }
+        if let Some(t) = tunnel {
+            self.tunnel.get_or_insert_default().merge(t);
+        }
+    }
+
     /// Whether this update announces or withdraws nothing.
     pub fn is_empty(&self) -> bool {
         // compilation barrier. a new route class must be checked here.
@@ -57,6 +69,19 @@ pub struct TunnelUpdate {
 }
 
 impl TunnelUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<TunnelOrigin>) -> Self {
         Self {
             announce: prefixes,
@@ -95,6 +120,19 @@ pub struct TunnelOrigin {
 }
 
 impl UnderlayUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<PathVector>) -> Self {
         Self {
             announce: prefixes,
@@ -190,5 +228,115 @@ mod test {
             "tests/output/ddm_v3_protocol.json",
             &serde_json::to_string_pretty(&schema).unwrap(),
         );
+    }
+
+    fn path_vector(i: usize) -> PathVector {
+        PathVector {
+            destination: format!("fd00:{}::/64", i + 1).parse().unwrap(),
+            path: vec!["server0".to_string()],
+        }
+    }
+
+    fn tunnel_origin(i: usize) -> TunnelOrigin {
+        TunnelOrigin {
+            overlay_prefix: format!("10.{i}.0.0/24").parse().unwrap(),
+            boundary_addr: "fd00:a::1".parse().unwrap(),
+            vni: 99,
+            metric: 100,
+        }
+    }
+
+    /// An update that announces or withdraws path vector `i` and tunnel
+    /// origin `i`.
+    fn change(i: usize, announce: bool) -> Update {
+        let pv = HashSet::from([path_vector(i)]);
+        let origin = HashSet::from([tunnel_origin(i)]);
+        if announce {
+            Update {
+                underlay: Some(UnderlayUpdate::announce(pv)),
+                tunnel: Some(TunnelUpdate::announce(origin)),
+            }
+        } else {
+            Update {
+                underlay: Some(UnderlayUpdate::withdraw(pv)),
+                tunnel: Some(TunnelUpdate::withdraw(origin)),
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_announce_withdraw_announce_announces() {
+        let mut pending = Update::default();
+        pending.merge(change(0, true));
+        pending.merge(change(0, false));
+        pending.merge(change(0, true));
+
+        let underlay = pending.underlay.unwrap();
+        assert_eq!(underlay.announce, HashSet::from([path_vector(0)]));
+        assert!(underlay.withdraw.is_empty());
+        let tunnel = pending.tunnel.unwrap();
+        assert_eq!(tunnel.announce, HashSet::from([tunnel_origin(0)]));
+        assert!(tunnel.withdraw.is_empty());
+    }
+
+    #[test]
+    fn test_merge_announce_withdraw_withdraws() {
+        let mut pending = Update::default();
+        pending.merge(change(0, true));
+        pending.merge(change(0, false));
+
+        let underlay = pending.underlay.unwrap();
+        assert!(underlay.announce.is_empty());
+        assert_eq!(underlay.withdraw, HashSet::from([path_vector(0)]));
+        let tunnel = pending.tunnel.unwrap();
+        assert!(tunnel.announce.is_empty());
+        assert_eq!(tunnel.withdraw, HashSet::from([tunnel_origin(0)]));
+    }
+
+    const ENTRIES: usize = 3;
+
+    proptest::proptest! {
+        /// Merging any sequence of announcements and withdrawals leaves each
+        /// entry announced or withdrawn according to its most recent change,
+        /// and never both.
+        #[test]
+        fn prop_merge_keeps_most_recent_change(
+            changes in proptest::collection::vec(
+                (0..ENTRIES, proptest::bool::ANY),
+                0..32,
+            ),
+        ) {
+            let mut pending = Update::default();
+            let mut most_recent = std::collections::BTreeMap::new();
+            for (i, announce) in changes {
+                pending.merge(change(i, announce));
+                most_recent.insert(i, announce);
+            }
+
+            let entries = |announced: bool| {
+                most_recent
+                    .iter()
+                    .filter(move |(_, a)| **a == announced)
+                    .map(|(i, _)| *i)
+            };
+            let underlay = pending.underlay.unwrap_or_default();
+            proptest::prop_assert_eq!(
+                underlay.announce,
+                entries(true).map(path_vector).collect::<HashSet<_>>(),
+            );
+            proptest::prop_assert_eq!(
+                underlay.withdraw,
+                entries(false).map(path_vector).collect::<HashSet<_>>(),
+            );
+            let tunnel = pending.tunnel.unwrap_or_default();
+            proptest::prop_assert_eq!(
+                tunnel.announce,
+                entries(true).map(tunnel_origin).collect::<HashSet<_>>(),
+            );
+            proptest::prop_assert_eq!(
+                tunnel.withdraw,
+                entries(false).map(tunnel_origin).collect::<HashSet<_>>(),
+            );
+        }
     }
 }

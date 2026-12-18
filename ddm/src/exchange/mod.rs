@@ -33,21 +33,21 @@ pub(crate) use runtime::{
 
 #[derive(Error, Debug)]
 pub enum ExchangeError {
-    #[error("io error: {0}")]
+    #[error("io error")]
     Io(#[from] std::io::Error),
 
-    #[error("hyper error: {0}")]
+    #[error("hyper error")]
     Hyper(#[from] hyper::Error),
 
-    #[error("hyper client error: {0}")]
+    #[error("hyper client error")]
     HyperClient(#[from] hyper_util::client::legacy::Error),
 
-    #[error("timeout error: {0}")]
+    #[error("timeout error")]
     Timeout(#[from] tokio::time::error::Elapsed),
 
     #[error("peer responded with http status: {0}")]
     Http(hyper::StatusCode),
 
-    #[error("json error: {0}")]
+    #[error("json error")]
     SerdeJson(#[from] serde_json::Error),
 }
