@@ -30,6 +30,7 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use slog::{Logger, o};
+use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
@@ -257,7 +258,7 @@ fn send_update_common(
                     config.if_name,
                     "peer request error to {}: {}",
                     uri,
-                    e,
+                    InlineErrorChain::new(&e),
                 );
                 ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
                 Err(e.into())

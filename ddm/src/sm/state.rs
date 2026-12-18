@@ -16,6 +16,7 @@ use ddm_api_types::db::RouterKind;
 use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate, Update};
 use libnet::get_ipaddr_info;
 use slog::Logger;
+use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -319,7 +320,8 @@ impl Exchange {
                     wrn!(
                         self.log,
                         self.ctx.config.if_name,
-                        "exchange server not started: {e}",
+                        "exchange server not started: {}",
+                        InlineErrorChain::new(&e),
                     );
                     inf!(
                         self.log,
@@ -424,7 +426,12 @@ impl Exchange {
                     self.log.clone(),
                 )
             {
-                err!(self.log, self.ctx.config.if_name, "announce: {}", e,);
+                err!(
+                    self.log,
+                    self.ctx.config.if_name,
+                    "announce: {}",
+                    InlineErrorChain::new(&e),
+                );
                 wrn!(
                     self.log,
                     self.ctx.config.if_name,
@@ -443,7 +450,12 @@ impl Exchange {
                     self.log.clone(),
                 )
             {
-                err!(self.log, self.ctx.config.if_name, "withdraw: {}", e,);
+                err!(
+                    self.log,
+                    self.ctx.config.if_name,
+                    "withdraw: {}",
+                    InlineErrorChain::new(&e),
+                );
                 wrn!(
                     self.log,
                     self.ctx.config.if_name,
@@ -468,7 +480,7 @@ impl Exchange {
                     self.log,
                     self.ctx.config.if_name,
                     "announce tunnel: {}",
-                    e,
+                    InlineErrorChain::new(&e),
                 );
                 wrn!(
                     self.log,
@@ -492,7 +504,7 @@ impl Exchange {
                     self.log,
                     self.ctx.config.if_name,
                     "withdraw tunnel: {}",
-                    e,
+                    InlineErrorChain::new(&e),
                 );
                 wrn!(
                     self.log,
@@ -577,7 +589,8 @@ impl State for Exchange {
                         wrn!(
                             self.log,
                             self.ctx.config.if_name,
-                            "exchange periodic pull error: {e}"
+                            "exchange periodic pull error: {}",
+                            InlineErrorChain::new(&e),
                         );
                     }
                     Err(e) => {
@@ -589,9 +602,10 @@ impl State for Exchange {
                         wrn!(
                             self.log,
                             self.ctx.config.if_name,
-                            "exchange initial pull error ({}/{}): {e}",
+                            "exchange initial pull error ({}/{}): {}",
                             failed_initial_pulls,
                             self.ctx.config.exchange_initial_pull_attempts,
+                            InlineErrorChain::new(&e),
                         );
                         if failed_initial_pulls
                             >= self.ctx.config.exchange_initial_pull_attempts
@@ -689,7 +703,7 @@ impl State for Exchange {
                             self.log,
                             self.ctx.config.if_name,
                             "exchange pull: {}",
-                            e
+                            InlineErrorChain::new(&e),
                         );
                     }
 
