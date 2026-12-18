@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
@@ -74,11 +74,11 @@ pub(crate) struct TestServer {
 impl TestServer {
     pub(crate) fn start(name: &str) -> Self {
         let ctx = test_ctx(name);
-        let server = crate::admin::build_server(
-            &ctx.log,
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            0,
-            Arc::clone(&ctx),
+        let params =
+            crate::admin::api_server_params(&ctx.log, Arc::clone(&ctx));
+        let server = mg_common::api_server::launch_server(
+            &params,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
         )
         .expect("start admin server");
         let client = Client::new(
