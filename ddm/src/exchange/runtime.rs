@@ -536,7 +536,7 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    let announced = db.import_tunnel(&import);
+    let added_origins = db.import_tunnel(&import);
 
     for x in &update.withdraw {
         remove.insert(TunnelRoute {
@@ -549,11 +549,11 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    let withdrawn = db.delete_import_tunnel(&remove);
+    let removed_origins = db.delete_import_tunnel(&remove);
 
     let changes = v3::TunnelUpdate {
-        announce: announced,
-        withdraw: withdrawn,
+        announce: added_origins,
+        withdraw: removed_origins,
     };
     if changes.is_empty() {
         None
@@ -586,7 +586,7 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    let announced = db.import(&import);
+    let added_paths = db.import(&import);
 
     let mut withdraw = HashSet::new();
     for prefix in &update.withdraw {
@@ -597,11 +597,11 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    let withdrawn = db.delete_import(&withdraw);
+    let removed_paths = db.delete_import(&withdraw);
 
     let changes = v3::UnderlayUpdate {
-        announce: announced,
-        withdraw: withdrawn,
+        announce: added_paths,
+        withdraw: removed_paths,
     };
     if changes.is_empty() {
         None

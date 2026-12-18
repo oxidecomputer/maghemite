@@ -552,16 +552,14 @@ impl State for Exchange {
 
         let mut last_attempted_pull: Option<Instant> = None;
         let mut pull_has_succeeded = false;
-
-        // XXX: make this configurable?
-        const EVENT_RECV_TIMEOUT: Duration = Duration::from_millis(250);
+        let mut failed_initial_pulls = 0;
 
         loop {
             // Transition to slower interval after the first pull succeeds.
             let interval = if pull_has_succeeded {
-                self.ctx.config.exchange_pull_interval
+                self.ctx.config.exchange_periodic_pull_interval
             } else {
-                self.ctx.config.solicit_interval
+                self.ctx.config.exchange_initial_pull_interval
             };
 
             if last_attempted_pull.is_none_or(|time| time.elapsed() > interval)
@@ -574,13 +572,45 @@ impl State for Exchange {
                     Ok(()) => {
                         pull_has_succeeded = true;
                     }
-                    Err(e) => {
+                    Err(e) if pull_has_succeeded => {
                         // Periodic pulls do not drop the FSM out of Exchange.
                         wrn!(
                             self.log,
                             self.ctx.config.if_name,
                             "exchange periodic pull error: {e}"
                         );
+                    }
+                    Err(e) => {
+                        // Until a pull succeeds, we have no evidence that
+                        // the peer's Exchange Server is running, and we hold
+                        // all updates for it. Give up after a few attempts
+                        // rather than wait in Exchange indefinitely.
+                        failed_initial_pulls += 1;
+                        wrn!(
+                            self.log,
+                            self.ctx.config.if_name,
+                            "exchange initial pull error ({}/{}): {e}",
+                            failed_initial_pulls,
+                            self.ctx.config.exchange_initial_pull_attempts,
+                        );
+                        if failed_initial_pulls
+                            >= self.ctx.config.exchange_initial_pull_attempts
+                        {
+                            wrn!(
+                                self.log,
+                                self.ctx.config.if_name,
+                                "expiring peer {} due to failed initial pulls",
+                                self.peer,
+                            );
+                            self.expire_peer(&exchange_thread);
+                            return (
+                                Some(Box::new(Solicit::new(
+                                    self.ctx.clone(),
+                                    self.log.clone(),
+                                ))),
+                                event,
+                            );
+                        }
                     }
                 }
                 last_attempted_pull = Some(Instant::now());
@@ -602,7 +632,9 @@ impl State for Exchange {
                 );
             };
 
-            let e = match event.recv_timeout(EVENT_RECV_TIMEOUT) {
+            let e = match event
+                .recv_timeout(self.ctx.config.exchange_event_timeout)
+            {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Disconnected) => {
                     // This should never happen. `self.ctx` owns a Sender copy.

@@ -213,8 +213,20 @@ pub struct Config {
     /// How long to wait for a response to exchange messages.
     pub exchange_timeout: Duration,
 
+    /// How long to wait between Pull attempts until a Pull to the peer
+    /// first succeeds.
+    pub exchange_initial_pull_interval: Duration,
+
+    /// How many consecutive Pull attempts may fail before the first success
+    /// before we expire the peer and return to Solicit.
+    pub exchange_initial_pull_attempts: u32,
+
     /// How long to wait between each periodic Pull message sent to a peer.
-    pub exchange_pull_interval: Duration,
+    pub exchange_periodic_pull_interval: Duration,
+
+    /// How long the Exchange state waits for an event before checking
+    /// whether a pull is due.
+    pub exchange_event_timeout: Duration,
 
     /// The kind of router this is, server or transit.
     pub kind: RouterKind,

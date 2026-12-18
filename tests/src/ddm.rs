@@ -233,6 +233,15 @@ impl<'a> RouterZone<'a> {
     }
 
     fn start_router(&self, restart_dpd: bool) -> Result<()> {
+        self.start_router_with_args(restart_dpd, "")
+    }
+
+    /// Start ddmd with `more_args` appended to the usual arguments.
+    fn start_router_with_args(
+        &self,
+        restart_dpd: bool,
+        more_args: &str,
+    ) -> Result<()> {
         let mapped_ports = self.ifx[1..]
             .iter()
             .map(|x| x.to_string())
@@ -269,11 +278,18 @@ impl<'a> RouterZone<'a> {
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
         );
-        // A short pull interval lets tests observe periodic pulls within
-        // seconds. The previous release doesn't have this option.
+        // A short periodic pull interval lets tests observe periodic pulls
+        // within seconds, and a short initial pull interval keeps peering as
+        // fast as the solicit interval allows. The previous release doesn't
+        // have these options.
         if !self.prev_release {
-            extra_args.push_str(" --exchange-pull-interval 1000");
+            extra_args.push_str(
+                " --exchange-periodic-pull-interval 1000 \
+                 --exchange-initial-pull-interval 200",
+            );
         }
+        extra_args.push(' ');
+        extra_args.push_str(more_args);
 
         if self.transit {
             if restart_dpd {
@@ -962,6 +978,62 @@ async fn run_trio_tests(
     wait_for_eq!(tunnel_endpoint_count(&s2).await?, 0);
 
     println_nopipe!("tunnel endpoint withdraw passed");
+
+    // Restart s1 with an exchange port t1 doesn't use, so that each router
+    // still discovers the other but neither can pull from the other. Both
+    // should give up on the initial pulls and return to Solicit, rather than
+    // wait in Exchange indefinitely. Discovery puts them back into Exchange
+    // shortly after, so each session should enter Exchange repeatedly and
+    // never stay long. With initial pulls every 200ms, giving up takes about
+    // a second.
+    //
+    // Wait for t1 to leave Exchange with s1 before restarting it. Otherwise
+    // t1 keeps its session, whose first pull already succeeded, and failed
+    // periodic pulls don't take a session out of Exchange.
+    zs1.stop_router()?;
+    wait_for_eq!(
+        t1.get_peers()
+            .await?
+            .get("tfportrear0_0/v6")
+            .and_then(exchange_peer)
+            .is_some(),
+        false
+    );
+    zs1.start_router_with_args(false, "--exchange-port 56798")?;
+    let s1c = Client::new("http://10.0.0.1:8000", log.clone())?;
+    for (router, client, addrobj) in
+        [("s1", &s1c, "sl0/v6"), ("t1", &t1, "tfportrear0_0/v6")]
+    {
+        let visits =
+            watch_exchange(client, addrobj, Duration::from_secs(10)).await;
+        println_nopipe!(
+            "{router} entered exchange {} times, longest stay {:?}",
+            visits.entries,
+            visits.longest,
+        );
+        assert!(visits.entries >= 2, "{router} did not re-enter exchange");
+        assert!(
+            visits.longest < Duration::from_secs(3),
+            "{router} stayed in exchange without a successful pull",
+        );
+    }
+    wait_for_eq!(prefix_count(&s2).await?, 0);
+
+    // With matching ports again, s1 peers normally.
+    zs1.stop_router()?;
+    zs1.start_router(false)?;
+    let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
+    wait_for_eq!(
+        s1.advertise_prefixes(&["fd00:1::/64".parse().unwrap()])
+            .await
+            .is_ok(),
+        true
+    );
+    wait_for_eq!(prefix_count(&s1).await.unwrap_or(99), 1);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
+    wait_for_eq!(prefix_count(&t1).await?, 2);
+
+    println_nopipe!("initial pull give-up passed");
 
     Ok(())
 }
@@ -1836,6 +1908,51 @@ async fn run_sextet_tests(
     }
 
     Ok(())
+}
+
+/// How a session moved through Exchange while it was watched.
+struct ExchangeVisits {
+    /// How many separate times the session entered Exchange.
+    entries: usize,
+    /// The longest time the session was seen to stay in Exchange.
+    longest: Duration,
+}
+
+/// Watch the session on `addrobj` for `window`, sampling its state every
+/// 100ms. Failed samples, such as while the router is starting, are skipped.
+async fn watch_exchange(
+    c: &Client,
+    addrobj: &str,
+    window: Duration,
+) -> ExchangeVisits {
+    let mut visits = ExchangeVisits {
+        entries: 0,
+        longest: Duration::ZERO,
+    };
+    // How long the session had been in Exchange at the previous sample, or
+    // None if it wasn't in Exchange then.
+    let mut previous: Option<Duration> = None;
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        sleep(Duration::from_millis(100));
+        let Ok(peers) = c.get_peers().await else {
+            continue;
+        };
+        let current = peers
+            .get(addrobj)
+            .filter(|info| exchange_peer(info).is_some())
+            .map(|info| info.duration);
+        if let Some(duration) = current {
+            // A shorter time in Exchange than at the previous sample means the
+            // session left Exchange and came back in between.
+            if previous.is_none_or(|p| duration < p) {
+                visits.entries += 1;
+            }
+            visits.longest = visits.longest.max(duration);
+        }
+        previous = current;
+    }
+    visits
 }
 
 /// The destinations of every prefix the router has imported.

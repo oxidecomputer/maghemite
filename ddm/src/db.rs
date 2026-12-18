@@ -136,7 +136,7 @@ impl Db {
     /// Returns the path vectors that became reachable. Routes that were
     /// already imported change nothing and are not returned.
     pub fn import(&self, routes: &HashSet<Route>) -> HashSet<PathVector> {
-        let mut announced = HashSet::new();
+        let mut added_paths = HashSet::new();
         self.data.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
@@ -149,12 +149,12 @@ impl Db {
                 d.imported.insert(r.clone());
                 modified = true;
                 if !reachable {
-                    announced.insert(PathVector::from(r.clone()));
+                    added_paths.insert(PathVector::from(r.clone()));
                 }
             }
             modified
         });
-        announced
+        added_paths
     }
 
     /// Add `routes` to the imported tunnel set.
@@ -164,7 +164,7 @@ impl Db {
         &self,
         routes: &HashSet<TunnelRoute>,
     ) -> HashSet<TunnelOrigin> {
-        let mut announced = HashSet::new();
+        let mut added_origins = HashSet::new();
         self.data.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
@@ -176,12 +176,12 @@ impl Db {
                 d.imported_tunnel.insert(*r);
                 modified = true;
                 if !reachable {
-                    announced.insert(r.origin);
+                    added_origins.insert(r.origin);
                 }
             }
             modified
         });
-        announced
+        added_origins
     }
 
     /// Remove `routes` from the imported set.
@@ -192,7 +192,7 @@ impl Db {
         &self,
         routes: &HashSet<Route>,
     ) -> HashSet<PathVector> {
-        let mut withdrawn = HashSet::new();
+        let mut removed_paths = HashSet::new();
         self.data.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
@@ -204,12 +204,12 @@ impl Db {
                     x.destination == r.destination && x.path == r.path
                 });
                 if !reachable {
-                    withdrawn.insert(PathVector::from(r.clone()));
+                    removed_paths.insert(PathVector::from(r.clone()));
                 }
             }
             modified
         });
-        withdrawn
+        removed_paths
     }
 
     /// Remove `routes` from the imported tunnel set.
@@ -219,7 +219,7 @@ impl Db {
         &self,
         routes: &HashSet<TunnelRoute>,
     ) -> HashSet<TunnelOrigin> {
-        let mut withdrawn = HashSet::new();
+        let mut removed_origins = HashSet::new();
         self.data.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
@@ -230,12 +230,12 @@ impl Db {
                 let reachable =
                     d.imported_tunnel.iter().any(|x| x.origin == r.origin);
                 if !reachable {
-                    withdrawn.insert(r.origin);
+                    removed_origins.insert(r.origin);
                 }
             }
             modified
         });
-        withdrawn
+        removed_origins
     }
 
     /// Mark `prefixes` as originated.
@@ -776,20 +776,20 @@ mod test {
                 let before = path_vectors(&model);
                 match op {
                     Op::Import(routes) => {
-                        let announced = db.import(&routes);
+                        let added_paths = db.import(&routes);
                         model.extend(routes);
                         let after = path_vectors(&model);
                         prop_assert_eq!(
-                            announced,
+                            added_paths,
                             after.difference(&before).cloned().collect(),
                         );
                     }
                     Op::Delete(routes) => {
-                        let withdrawn = db.delete_import(&routes);
+                        let removed_paths = db.delete_import(&routes);
                         model.retain(|r| !routes.contains(r));
                         let after = path_vectors(&model);
                         prop_assert_eq!(
-                            withdrawn,
+                            removed_paths,
                             before.difference(&after).cloned().collect(),
                         );
                     }
@@ -816,20 +816,20 @@ mod test {
                 let before = origins(&model);
                 match op {
                     Op::Import(routes) => {
-                        let announced = db.import_tunnel(&routes);
+                        let added_origins = db.import_tunnel(&routes);
                         model.extend(routes);
                         let after = origins(&model);
                         prop_assert_eq!(
-                            announced,
+                            added_origins,
                             after.difference(&before).copied().collect(),
                         );
                     }
                     Op::Delete(routes) => {
-                        let withdrawn = db.delete_import_tunnel(&routes);
+                        let removed_origins = db.delete_import_tunnel(&routes);
                         model.retain(|r| !routes.contains(r));
                         let after = origins(&model);
                         prop_assert_eq!(
-                            withdrawn,
+                            removed_origins,
                             before.difference(&after).copied().collect(),
                         );
                     }
@@ -841,18 +841,19 @@ mod test {
         }
     }
 
-    /// Peers on different links import and withdraw the same path vector at
-    /// the same time, as the exchange servers for two links to the same
-    /// transit router do. Every announcement returned must be matched by
-    /// exactly one withdrawal, or a downstream peer would be told about a
-    /// path vector twice or never told it went away.
+    /// Several threads import and delete the same path vector through
+    /// different nexthops at the same time, as the exchange servers for two
+    /// links to the same transit router can. Over the whole run, the number of
+    /// times the path vector became reachable must equal the number of times
+    /// it became unreachable. If they differ, a downstream peer was told about
+    /// it twice or was never told it went away.
     #[test]
     fn test_concurrent_import_and_delete_balance() {
         const ITERATIONS: usize = 10_000;
         let db = Db::new();
         let barrier = std::sync::Barrier::new(NEXTHOPS.len());
 
-        let (announced, withdrawn) = std::thread::scope(|s| {
+        let (added_paths, removed_paths) = std::thread::scope(|s| {
             let handles: Vec<_> = NEXTHOPS
                 .iter()
                 .map(|nexthop| {
@@ -860,14 +861,14 @@ mod test {
                     let barrier = &barrier;
                     s.spawn(move || {
                         let routes = HashSet::from([route(nexthop)]);
-                        let mut announced = 0;
-                        let mut withdrawn = 0;
+                        let mut added_paths = 0;
+                        let mut removed_paths = 0;
                         barrier.wait();
                         for _ in 0..ITERATIONS {
-                            announced += db.import(&routes).len();
-                            withdrawn += db.delete_import(&routes).len();
+                            added_paths += db.import(&routes).len();
+                            removed_paths += db.delete_import(&routes).len();
                         }
-                        (announced, withdrawn)
+                        (added_paths, removed_paths)
                     })
                 })
                 .collect();
@@ -878,7 +879,7 @@ mod test {
         });
 
         assert!(db.imported().is_empty());
-        assert!(announced > 0);
-        assert_eq!(announced, withdrawn);
+        assert!(added_paths > 0);
+        assert_eq!(added_paths, removed_paths);
     }
 }

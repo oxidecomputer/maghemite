@@ -7,10 +7,10 @@ use camino::Utf8PathBuf;
 use clap::{ArgGroup, Parser};
 use ddm::admin::{ApiHandlerContext, RouterStats, Tunables};
 use ddm::db::Db;
-#[cfg(all(feature = "backend", target_os = "illumos"))]
-use ddm::defaults::EXCHANGE_PULL_INTERVAL;
 use ddm::defaults::{
-    DISCOVERY_READ_TIMEOUT, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
+    DISCOVERY_READ_TIMEOUT, EXCHANGE_EVENT_TIMEOUT,
+    EXCHANGE_INITIAL_PULL_ATTEMPTS, EXCHANGE_INITIAL_PULL_INTERVAL,
+    EXCHANGE_PERIODIC_PULL_INTERVAL, EXCHANGE_TCP_PORT, EXCHANGE_TIMEOUT,
     EXPIRE_THRESHOLD, IP_ADDR_WAIT, SOLICIT_INTERVAL, millis_u64,
 };
 #[cfg(all(feature = "backend", target_os = "illumos"))]
@@ -73,10 +73,25 @@ struct Arg {
     #[arg(long, default_value_t = millis_u64(EXCHANGE_TIMEOUT))]
     pub exchange_timeout: u64,
 
-    /// How long to wait between pulls from a peer (milliseconds). Defaults to
-    /// `EXCHANGE_PULL_INTERVAL`.
-    #[arg(long)]
-    pub exchange_pull_interval: Option<u64>,
+    /// How long to wait between pull attempts until a pull from a peer first
+    /// succeeds (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_INITIAL_PULL_INTERVAL))]
+    pub exchange_initial_pull_interval: u64,
+
+    /// How many consecutive pull attempts may fail before the first success
+    /// before the peer is expired.
+    #[arg(long, default_value_t = EXCHANGE_INITIAL_PULL_ATTEMPTS)]
+    pub exchange_initial_pull_attempts: u32,
+
+    /// How long to wait between pulls from a peer once a pull has succeeded
+    /// (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_PERIODIC_PULL_INTERVAL))]
+    pub exchange_periodic_pull_interval: u64,
+
+    /// How long to wait for an event before checking whether a pull from a
+    /// peer is due (milliseconds).
+    #[arg(long, default_value_t = millis_u64(EXCHANGE_EVENT_TIMEOUT))]
+    pub exchange_event_timeout: u64,
 
     /// Address to listen on for the admin API.
     #[arg(long, default_value_t = Ipv6Addr::UNSPECIFIED.into())]
@@ -250,6 +265,16 @@ async fn run() -> anyhow::Result<()> {
             ),
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
+            exchange_initial_pull_interval: Duration::from_millis(
+                arg.exchange_initial_pull_interval,
+            ),
+            exchange_initial_pull_attempts: arg.exchange_initial_pull_attempts,
+            exchange_periodic_pull_interval: Duration::from_millis(
+                arg.exchange_periodic_pull_interval,
+            ),
+            exchange_event_timeout: Duration::from_millis(
+                arg.exchange_event_timeout,
+            ),
             exchange_tcp_port: arg.exchange_port,
         },
         log: log.clone(),
@@ -345,10 +370,16 @@ fn start_state_machines(
             ),
             ip_addr_wait: Duration::from_millis(arg.ip_addr_wait),
             exchange_timeout: Duration::from_millis(arg.exchange_timeout),
-            exchange_pull_interval: arg
-                .exchange_pull_interval
-                .map(Duration::from_millis)
-                .unwrap_or(EXCHANGE_PULL_INTERVAL),
+            exchange_initial_pull_interval: Duration::from_millis(
+                arg.exchange_initial_pull_interval,
+            ),
+            exchange_initial_pull_attempts: arg.exchange_initial_pull_attempts,
+            exchange_periodic_pull_interval: Duration::from_millis(
+                arg.exchange_periodic_pull_interval,
+            ),
+            exchange_event_timeout: Duration::from_millis(
+                arg.exchange_event_timeout,
+            ),
             exchange_port: arg.exchange_port,
             aobj_name: name.clone(),
             if_name: String::new(),
