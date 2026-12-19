@@ -2,6 +2,74 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+//! Multicast routes originated locally as well as routes learned from DDM
+//! peers.
+//!
+//! We use a path to detect loops, and only transit routers redistribute
+//! multicast routes. A server announces a group with an empty path, and
+//! each transit router appends its own router ID when it redistributes
+//! (an underlay route differs: the originating router's ID is first in the
+//! path and this path is part of the route's key). A multicast route is
+//! keyed by destination, nexthop and interface.
+//!
+//! Two servers can advertise the same group with identical (empty) paths.
+//! A transit router retains both routes, one per `(nexthop, interface)`
+//! pair. For example, suppose transit router T has only S1's route. When S2
+//! subscribes, T can advertise the group to S1. If S2 withdraws, T withdraws
+//! the group from S1 and can continue to use S1's route to advertise the group
+//! toward a third server.
+//!
+//! Within a rack, a transit router advertises itself as the root of a
+//! multicast subtree. Whichever subscribing server T selects, the path
+//! it advertises is `[T]`.
+//!
+//! ## Multirack
+//!
+//! TODO: Revisit advertising a single vector per destination to each peer.
+//! The cross-rack section of RFD 488 defers the choice of replication
+//! strategy to a future RFD.
+//!
+//! Each transit router checks path eligibility for its own set of peers.
+//! Advertising one path to a transit router can hide the only path it
+//! could advertise to another. In the example from #976, S1 and S2
+//! subscribe to the same group.
+//!
+//! ```text
+//!       S1
+//!        |
+//!        A
+//!       / \
+//!      B   C
+//!       \ /
+//!        D
+//!        |
+//!       S2
+//! ```
+//!
+//! D prefers the empty path from S2 and advertises `[D]` to B and C.
+//! A can then learn `[D, B]` via B and `[D, C]` via C.
+//!
+//! Now put a transit router E between D and S2. Only E sees the empty
+//! path from S2. D learns `[E]` via E, `[A, B]` via B and `[A, C]` via C.
+//! If E sorts last by nexthop, D advertises `[A, C, D]` to B and
+//! `[A, B, D]` to C. Since both paths include A, B and C each filter out
+//! the path from D when advertising to A.
+//!
+//! If D had advertised `[E, D]` to B, B could have then advertised
+//! `[E, D, B]` to A. D sends `[E, D]` to neither peer, and A never
+//! learns of S2's subscription.
+//!
+//! Only transit routers append their IDs to paths. A server that receives
+//! its own subscription via a second transit router sees a path of transit
+//! IDs alone and can then import the route.
+//!
+//! As noted on #976, a forwarding loop can form even with loop-free
+//! advertisements. Suppose racks X and Y each have two switches and a
+//! subscriber to the same group. If we replicate over all four links
+//! between racks, a packet can follow `X0 -> Y0 -> X1 -> Y1 -> X0`.
+//! At Y0, for example, Dendrite drops the replica for the ingress port
+//! (the link to X0) and forwards the replica toward X1.
+
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 
@@ -17,7 +85,10 @@ pub struct MulticastDbData {
     pub originated_mcast: HashSet<MulticastDestination>,
 }
 
-/// Peer that a multicast advertisement is sent to, used for split horizon.
+/// The peer for which we select a multicast path.
+///
+/// We exclude routes learned from this peer on this interface and routes
+/// whose path contains its router ID.
 #[derive(Debug, Clone, Copy)]
 pub struct MulticastPeer<'a> {
     /// Router ID used in path vectors and advertised as `hostname` in
@@ -28,6 +99,15 @@ pub struct MulticastPeer<'a> {
     pub nexthop: Ipv6Addr,
     /// Interface the peer is reached through.
     pub ifname: &'a str,
+}
+
+#[cfg(test)]
+impl MulticastPeer<'static> {
+    pub(crate) const NO_PEER: Self = Self {
+        router_id: "",
+        nexthop: Ipv6Addr::UNSPECIFIED,
+        ifname: "",
+    };
 }
 
 impl MulticastDbData {
@@ -55,53 +135,6 @@ impl MulticastDbData {
             })
             .collect()
     }
-}
-
-impl MulticastPeer<'_> {
-    #[cfg(test)]
-    pub const NO_PEER: MulticastPeer<'static> = MulticastPeer {
-        router_id: "",
-        nexthop: Ipv6Addr::UNSPECIFIED,
-        ifname: "",
-    };
-
-    fn is_source_of(&self, route: &MulticastRoute) -> bool {
-        (route.nexthop == self.nexthop && route.ifname == self.ifname)
-            || route.path.iter().any(|id| id == self.router_id)
-    }
-}
-
-fn apply_mcast_update(
-    data: &mut MulticastDbData,
-    update: MulticastRibUpdate<'_>,
-) -> MulticastRibChanges {
-    let mut imported = HashSet::new();
-    for route in update.import {
-        if data.imported_mcast.insert(route) {
-            imported.insert(route.clone());
-        }
-    }
-
-    let removed: HashSet<_> = match update.source {
-        MulticastImportSource::Push => update
-            .remove
-            .iter()
-            .filter_map(|route| data.imported_mcast.remove(route))
-            .collect(),
-        MulticastImportSource::Pull { nexthop, ifname } => {
-            let keep: HashSet<_> = update
-                .import
-                .iter()
-                .map(|route| &route.destination)
-                .collect();
-            data.imported_mcast
-                .retain_nexthop_routes(nexthop, ifname, |dst| {
-                    keep.contains(dst)
-                })
-        }
-    };
-
-    MulticastRibChanges { imported, removed }
 }
 
 impl Db {
@@ -132,27 +165,26 @@ impl Db {
 
     /// Update the multicast routes learned from a peer.
     ///
-    /// We check `still_current` under the write lock. If it's not current,
-    /// we bypass the update and return `None`.
-    ///
-    /// A `Some` can hold no changes, e.g., if we pulled the same routes prior
-    /// to a push.
+    /// Routes in `remove` are matched via destination, nexthop, and interface.
     pub fn update_imported_mcast(
         &self,
-        update: MulticastRibUpdate<'_>,
-        still_current: impl FnOnce() -> bool,
-    ) -> Option<MulticastRibChanges> {
-        let mut applied = None;
+        import: &HashSet<MulticastRoute>,
+        remove: &HashSet<MulticastRoute>,
+    ) -> MulticastRibChanges {
+        let mut changes = MulticastRibChanges::default();
         self.mcast.send_if_modified(|data| {
-            if !still_current() {
-                return false;
+            for route in import {
+                if data.imported_mcast.insert(route) {
+                    changes.imported.insert(route.clone());
+                }
             }
-            let changes = apply_mcast_update(data, update);
-            let modified = !changes.is_empty();
-            applied = Some(changes);
-            modified
+            changes.removed = remove
+                .iter()
+                .filter_map(|route| data.imported_mcast.remove(route))
+                .collect();
+            !changes.is_empty()
         });
-        applied
+        changes
     }
 
     pub fn originate_mcast(
@@ -161,8 +193,8 @@ impl Db {
     ) {
         self.mcast.send_if_modified(|data| {
             let mut modified = false;
-            for destination in destinations {
-                modified |= data.originated_mcast.insert(*destination);
+            for dst in destinations {
+                modified |= data.originated_mcast.insert(*dst);
             }
             modified
         });
@@ -175,8 +207,8 @@ impl Db {
     pub fn withdraw_mcast(&self, destinations: &HashSet<MulticastDestination>) {
         self.mcast.send_if_modified(|data| {
             let mut modified = false;
-            for destination in destinations {
-                modified |= data.originated_mcast.remove(destination);
+            for dst in destinations {
+                modified |= data.originated_mcast.remove(dst);
             }
             modified
         });
@@ -193,6 +225,12 @@ impl Db {
         }
     }
 
+    /// Return an empty path for each requested destination this router
+    /// originates.
+    ///
+    /// A server uses this to refresh a push. Once the local subscription
+    /// has been withdrawn, the server sends a withdrawal even if it still
+    /// has an imported route for that destination.
     pub fn snapshot_local_mcast_paths<'a>(
         &self,
         destinations: impl IntoIterator<Item = &'a MulticastDestination>,
@@ -220,6 +258,11 @@ impl Db {
     }
 }
 
+/// Imported multicast routes by destination.
+///
+/// Each destination has at least one route, where routes are sorted and
+/// unique via the `(nexthop, ifname)` pairing, and `insert`, `remove` and
+/// `remove_nexthop` find a route over binary search.
 #[derive(Debug, Default, Clone)]
 pub struct ImportedMulticast(
     HashMap<MulticastDestination, Vec<MulticastRoute>>,
@@ -272,20 +315,9 @@ impl ImportedMulticast {
         nexthop: Ipv6Addr,
         ifname: &str,
     ) -> HashSet<MulticastRoute> {
-        self.retain_nexthop_routes(nexthop, ifname, |_| false)
-    }
-
-    fn retain_nexthop_routes(
-        &mut self,
-        nexthop: Ipv6Addr,
-        ifname: &str,
-        mut keep: impl FnMut(&MulticastDestination) -> bool,
-    ) -> HashSet<MulticastRoute> {
         let mut removed = HashSet::new();
-        self.0.retain(|destination, nexthops| {
-            if let Ok(idx) = find_nexthop(nexthops, nexthop, ifname)
-                && !keep(destination)
-            {
+        self.0.retain(|_, nexthops| {
+            if let Ok(idx) = find_nexthop(nexthops, nexthop, ifname) {
                 removed.insert(nexthops.remove(idx));
             }
             !nexthops.is_empty()
@@ -293,73 +325,35 @@ impl ImportedMulticast {
         removed
     }
 
-    // TODO: For multirack, revisit advertising a single vector per
-    // destination to each peer. RFD 488 (Multicast Between Instances
-    // Across Racks) defers the choice of replication strategy to a future RFD.
-    //
-    // Servers announce groups with an empty path without redistributing
-    // subscriptions. Within a rack, a transit router advertises itself as
-    // the root of a multicast subtree. We advertise the same vector
-    // (i.e., our router ID) whichever subscribing server we select.
-    //
-    // Each transit router checks path eligibility for its own set of peers.
-    // Advertising one path to a transit can hide the only path it could
-    // advertise to another. In Nicolas's example on #976, S1 and S2
-    // subscribe to the same group.
-    //
-    //       S1
-    //        |
-    //        A
-    //       / \
-    //      B   C
-    //       \ /
-    //        D
-    //        |
-    //       S2
-    //
-    // D learns [A, B] via B, [A, C] via C and [] via S2. If B and C both
-    // sort ahead of S2 by nexthop, D advertises [A, C, D] to B (skipping
-    // B's own route) and [A, B, D] to C.
-    //
-    // B and C each filter the path from D when advertising to A because
-    // it includes A. This hides S2's subscription from A.
-    //
-    // As Ry noted on #976, a forwarding loop can form even with loop-free
-    // advertisements. Suppose racks X and Y each have two switches and a
-    // subscriber to the same group. If we replicate over all four links
-    // between racks, a packet can follow X0 -> Y0 -> X1 -> Y1 -> X0.
-    // At Y0, for example, Dendrite drops the replica for the ingress port
-    // (the link to X0) and forwards the replica toward X1.
+    /// Prefer a directly connected subscriber (empty path) over a route via a
+    /// transit router. We break ties in `(nexthop, ifname)` order.
+    ///
+    /// We skip routes learned from `peer` on this interface and routes whose
+    /// path includes the peer's router ID.
     fn eligible_route(
         &self,
         destination: &MulticastDestination,
         peer: MulticastPeer<'_>,
     ) -> Option<&MulticastRoute> {
-        self.0
-            .get(destination)?
-            .iter()
-            .find(|route| !peer.is_source_of(route))
+        let mut routes = self.0.get(destination)?.iter().filter(|route| {
+            route.nexthop != peer.nexthop || route.ifname != peer.ifname
+        });
+        let fst = routes
+            .find(|route| route.path.iter().all(|id| id != peer.router_id))?;
+        match fst.path.as_slice() {
+            [] => Some(fst),
+            _ => routes.find(|route| route.path.is_empty()).or(Some(fst)),
+        }
     }
 }
 
-/// Routes to import or remove for a peer.
-///
-/// On a pull, we ignore `remove`. Instead, we remove the routes via the
-/// nexthop and interface in `source` whose destinations are not in `import`.
-#[derive(Debug, Clone, Copy)]
-pub struct MulticastRibUpdate<'a> {
-    pub import: &'a HashSet<MulticastRoute>,
-    pub remove: &'a HashSet<MulticastRoute>,
-    pub source: MulticastImportSource<'a>,
-}
-
 /// Changes made to the imported multicast routes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MulticastRibChanges {
     /// New routes and routes whose path changed on the same nexthop and
     /// interface.
     pub imported: HashSet<MulticastRoute>,
-    /// Routes removed by a withdrawal or by a pull that no longer has them.
+    /// Routes as they appeared in the RIB prior to removal.
     pub removed: HashSet<MulticastRoute>,
 }
 
@@ -367,12 +361,6 @@ impl MulticastRibChanges {
     pub fn is_empty(&self) -> bool {
         self.imported.is_empty() && self.removed.is_empty()
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MulticastImportSource<'a> {
-    Push,
-    Pull { nexthop: Ipv6Addr, ifname: &'a str },
 }
 
 #[derive(Debug, Clone)]
@@ -383,7 +371,7 @@ pub struct MulticastPathSnapshot {
 impl MulticastPathSnapshot {
     /// The path to advertise for a `destination` (before our own path element).
     ///
-    /// A group we originate wins over any imported route for it.
+    /// A group we originate takes precedence over any imported route for it.
     pub fn advertised_path(
         &self,
         destination: &MulticastDestination,
@@ -394,18 +382,19 @@ impl MulticastPathSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use ddm_api_types::db::TunnelRoute;
+    use std::collections::{HashMap, HashSet};
+
+    use ddm_api_types::db::{MulticastRoute, TunnelRoute};
     use ddm_api_types::net::{
-        ExternalMulticastIp, MulticastRouteKey, TunnelOrigin,
-        UnderlayMulticastIpv6,
+        ExternalMulticastIp, MulticastDestination, MulticastRouteKey,
+        TunnelOrigin, UnderlayMulticastIpv6,
     };
     use pretty_assertions::assert_eq;
 
-    use super::*;
+    use super::{ImportedMulticast, MulticastPeer};
+    use crate::db::{Db, Route};
 
-    const NO_PEER: MulticastPeer<'static> = MulticastPeer::NO_PEER;
-
-    fn mcast_destination(group: &str, underlay: &str) -> MulticastDestination {
+    fn mcast_dst(group: &str, underlay: &str) -> MulticastDestination {
         MulticastDestination {
             key: MulticastRouteKey::any_source(
                 ExternalMulticastIp::new(group.parse().unwrap()).unwrap(),
@@ -418,12 +407,9 @@ mod tests {
         }
     }
 
-    fn route(
-        destination: MulticastDestination,
-        nexthop: &str,
-    ) -> MulticastRoute {
+    fn route(dst: MulticastDestination, nexthop: &str) -> MulticastRoute {
         MulticastRoute {
-            destination,
+            destination: dst,
             nexthop: nexthop.parse().unwrap(),
             ifname: "test0".into(),
             path: vec!["remote".into()],
@@ -431,65 +417,30 @@ mod tests {
     }
 
     fn import(db: &Db, routes: &HashSet<MulticastRoute>) {
-        for route in routes {
-            db.update_imported_mcast(
-                MulticastRibUpdate {
-                    import: &HashSet::from([route.clone()]),
-                    remove: &HashSet::new(),
-                    source: MulticastImportSource::Push,
-                },
-                || true,
-            );
-        }
+        db.update_imported_mcast(routes, &HashSet::new());
     }
 
-    fn withdraw(
-        db: &Db,
-        route: &MulticastRoute,
-    ) -> Option<HashSet<MulticastRoute>> {
+    fn withdraw(db: &Db, route: &MulticastRoute) -> HashSet<MulticastRoute> {
         db.update_imported_mcast(
-            MulticastRibUpdate {
-                import: &HashSet::new(),
-                remove: &HashSet::from([route.clone()]),
-                source: MulticastImportSource::Push,
-            },
-            || true,
+            &HashSet::new(),
+            &HashSet::from([route.clone()]),
         )
-        .map(|changes| changes.removed)
-    }
-
-    fn pull(
-        db: &Db,
-        routes: HashSet<MulticastRoute>,
-        nexthop: Ipv6Addr,
-        still_current: impl FnOnce() -> bool,
-    ) -> Option<HashSet<MulticastRoute>> {
-        db.update_imported_mcast(
-            MulticastRibUpdate {
-                import: &routes,
-                remove: &HashSet::new(),
-                source: MulticastImportSource::Pull {
-                    nexthop,
-                    ifname: "test0",
-                },
-            },
-            still_current,
-        )
-        .map(|changes| changes.removed)
+        .removed
     }
 
     #[test]
     fn snapshot_mcast_paths_reads_both_sources() {
         let db = Db::new();
 
-        let local = mcast_destination("233.252.0.1", "ff04::1");
-        let imported = mcast_destination("233.252.0.2", "ff04::2");
+        let local = mcast_dst("233.252.0.1", "ff04::1");
+        let imported = mcast_dst("233.252.0.2", "ff04::2");
         let route = route(imported, "fe80::2");
 
         db.originate_mcast(&HashSet::from([local]));
         import(&db, &HashSet::from([route.clone()]));
 
-        let paths = db.snapshot_mcast_paths([&local, &imported], NO_PEER);
+        let paths = db
+            .snapshot_mcast_paths([&local, &imported], MulticastPeer::NO_PEER);
         assert_eq!(
             paths.advertised_path(&imported),
             Some(route.path.as_slice())
@@ -500,19 +451,19 @@ mod tests {
     #[test]
     fn pull_prefers_local_origin_until_withdrawn() {
         let db = Db::new();
-        let group = mcast_destination("233.252.0.1", "ff04::1");
+        let group = mcast_dst("233.252.0.1", "ff04::1");
         let groups = HashSet::from([group]);
         let remote = route(group, "fe80::2");
         import(&db, &HashSet::from([remote.clone()]));
         db.originate_mcast(&groups);
 
         assert_eq!(
-            db.snapshot_all_mcast_paths(NO_PEER),
+            db.snapshot_all_mcast_paths(MulticastPeer::NO_PEER),
             HashMap::from([(group, Vec::new())])
         );
         db.withdraw_mcast(&groups);
         assert_eq!(
-            db.snapshot_all_mcast_paths(NO_PEER),
+            db.snapshot_all_mcast_paths(MulticastPeer::NO_PEER),
             HashMap::from([(group, remote.path)])
         );
     }
@@ -520,13 +471,13 @@ mod tests {
     #[test]
     fn originate_and_withdraw_mcast() {
         let db = Db::new();
-        let destination = mcast_destination("233.252.0.1", "ff04::1");
+        let dst = mcast_dst("233.252.0.1", "ff04::1");
 
-        db.originate_mcast(&HashSet::from([destination]));
-        db.originate_mcast(&HashSet::from([destination]));
-        assert_eq!(db.originated_mcast(), HashSet::from([destination]));
+        db.originate_mcast(&HashSet::from([dst]));
+        db.originate_mcast(&HashSet::from([dst]));
+        assert_eq!(db.originated_mcast(), HashSet::from([dst]));
 
-        db.withdraw_mcast(&HashSet::from([destination]));
+        db.withdraw_mcast(&HashSet::from([dst]));
         assert!(db.originated_mcast().is_empty());
     }
 
@@ -534,16 +485,14 @@ mod tests {
     fn remove_all_routes_via_nexthop() {
         let db = Db::new();
 
-        let multicast_a =
-            route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::a");
-        let multicast_b =
-            route(mcast_destination("233.252.0.2", "ff04::2"), "fe80::b");
+        let multicast_a = route(mcast_dst("233.252.0.1", "ff04::1"), "fe80::a");
+        let multicast_b = route(mcast_dst("233.252.0.2", "ff04::2"), "fe80::b");
         import(
             &db,
             &HashSet::from([multicast_a.clone(), multicast_b.clone()]),
         );
 
-        let underlay = |nexthop: &str, dst: &str| crate::db::Route {
+        let underlay = |nexthop: &str, dst: &str| Route {
             destination: dst.parse().unwrap(),
             nexthop: nexthop.parse().unwrap(),
             ifname: "test0".into(),
@@ -575,7 +524,7 @@ mod tests {
         assert_eq!(removed_mcast, HashSet::from([multicast_a.clone()]));
         let paths = db.snapshot_mcast_paths(
             [&multicast_a.destination, &multicast_b.destination],
-            NO_PEER,
+            MulticastPeer::NO_PEER,
         );
         assert!(paths.advertised_path(&multicast_a.destination).is_none());
         assert_eq!(
@@ -587,82 +536,18 @@ mod tests {
     }
 
     #[test]
-    fn pull_replaces_the_peers_routes_with_its_snapshot() {
+    fn withdraw_missing_route() {
+        // A route we never imported; nothing to remove.
         let db = Db::new();
-        let kept =
-            route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::a");
-        let omitted =
-            route(mcast_destination("233.252.0.2", "ff04::2"), "fe80::a");
-        let other_peer =
-            route(mcast_destination("233.252.0.3", "ff04::3"), "fe80::b");
-        import(
-            &db,
-            &HashSet::from([kept.clone(), omitted.clone(), other_peer.clone()]),
-        );
-
-        let added =
-            route(mcast_destination("233.252.0.4", "ff04::4"), "fe80::a");
-        let removed = pull(
-            &db,
-            HashSet::from([kept.clone(), added.clone()]),
-            kept.nexthop,
-            || true,
-        );
-
-        assert_eq!(removed, Some(HashSet::from([omitted])));
-        assert_eq!(
-            db.imported_mcast(),
-            HashSet::from([kept, added, other_peer])
-        );
-    }
-
-    #[test]
-    fn empty_pull_clears_only_its_link() {
-        let db = Db::new();
-        let pulled_route =
-            route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::a");
-        let other_link = MulticastRoute {
-            ifname: "test1".into(),
-            ..pulled_route.clone()
-        };
-        import(
-            &db,
-            &HashSet::from([pulled_route.clone(), other_link.clone()]),
-        );
-
-        let removed = pull(&db, HashSet::new(), pulled_route.nexthop, || true);
-
-        assert_eq!(removed, Some(HashSet::from([pulled_route])));
-        assert_eq!(db.imported_mcast(), HashSet::from([other_link]));
-    }
-
-    #[test]
-    fn superseded_update_does_not_notify_watchers() {
-        let db = Db::new();
-        let a = route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::a");
-        import(&db, &HashSet::from([a.clone()]));
-        let mut mcast = db.watch_mcast();
-        mcast.mark_unchanged();
-
-        let b = route(mcast_destination("233.252.0.2", "ff04::2"), "fe80::a");
-        assert_eq!(pull(&db, HashSet::from([b]), a.nexthop, || false), None);
-
-        assert_eq!(db.imported_mcast(), HashSet::from([a]));
-        assert!(!mcast.has_changed().unwrap());
-    }
-
-    #[test]
-    fn withdrawal_of_absent_route_is_applied_without_removals() {
-        let db = Db::new();
-        let g = route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::1");
-        assert_eq!(withdraw(&db, &g), Some(HashSet::new()));
+        let g = route(mcast_dst("233.252.0.1", "ff04::1"), "fe80::1");
+        assert!(withdraw(&db, &g).is_empty());
         assert!(db.imported_mcast().is_empty());
     }
 
     #[test]
     fn reimport_refreshes_path_per_link() {
         let db = Db::new();
-        let old = route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::1");
+        let old = route(mcast_dst("233.252.0.1", "ff04::1"), "fe80::1");
         import(&db, &HashSet::from([old.clone()]));
 
         let mut mcast = db.watch_mcast();
@@ -694,54 +579,58 @@ mod tests {
     }
 
     #[test]
-    fn eligible_route_falls_back() {
+    fn direct_subscriber_precedes_transit() {
         let db = Db::new();
-        let destination = mcast_destination("233.252.0.1", "ff04::1");
-        let other = mcast_destination("233.252.0.2", "ff04::2");
-        let mut routes = HashSet::from([
-            route(destination, "fe80::1"),
-            route(destination, "fe80::2"),
-        ]);
-        import(&db, &routes);
+        let dst = mcast_dst("233.252.0.1", "ff04::1");
+        let other = mcast_dst("233.252.0.2", "ff04::2");
+        let transit = route(dst, "fe80::1");
+        let direct = MulticastRoute {
+            path: Vec::new(),
+            ..route(dst, "fe80::2")
+        };
+        import(&db, &HashSet::from([transit.clone(), direct.clone()]));
 
         let eligible = |destination: &MulticastDestination| {
             db.mcast
                 .borrow()
                 .imported_mcast
-                .eligible_route(destination, NO_PEER)
+                .eligible_route(destination, MulticastPeer::NO_PEER)
                 .cloned()
         };
-        let selected = eligible(&destination).unwrap();
-        assert!(routes.remove(&selected));
-        let remaining = routes.into_iter().next().unwrap();
-        withdraw(&db, &selected);
-        assert_eq!(eligible(&destination), Some(remaining.clone()));
+        // We remove the selected route twice: first by a withdrawal and then
+        // (after importing it again, with a route for `other` via the same
+        // nexthop) by removing its nexthop.
+        //
+        // Both times the route via the other nexthop is selected.
+        assert_eq!(eligible(&dst), Some(direct.clone()));
+        withdraw(&db, &direct);
+        assert_eq!(eligible(&dst), Some(transit.clone()));
 
-        let via_selected = HashSet::from([
-            selected.clone(),
+        let via_direct = HashSet::from([
+            direct.clone(),
             MulticastRoute {
                 destination: other,
-                ..selected.clone()
+                ..direct.clone()
             },
         ]);
-        import(&db, &via_selected);
-        let removed =
-            db.remove_nexthop_mcast(selected.nexthop, &selected.ifname);
-        assert_eq!(removed, via_selected);
-        assert_eq!(eligible(&destination), Some(remaining.clone()));
+        import(&db, &via_direct);
+        assert_eq!(eligible(&dst), Some(direct.clone()));
+        let removed = db.remove_nexthop_mcast(direct.nexthop, &direct.ifname);
+        assert_eq!(removed, via_direct);
+        assert_eq!(eligible(&dst), Some(transit.clone()));
         assert_eq!(eligible(&other), None);
 
-        db.remove_nexthop_mcast(remaining.nexthop, &remaining.ifname);
-        assert_eq!(eligible(&destination), None);
+        db.remove_nexthop_mcast(transit.nexthop, &transit.ifname);
+        assert_eq!(eligible(&dst), None);
         assert!(db.imported_mcast().is_empty());
     }
 
     #[test]
-    fn eligible_route_skips_peer_routes() {
+    fn eligible_route_omits_peer_routes() {
         let mut imported = ImportedMulticast::default();
-        let destination = mcast_destination("233.252.0.1", "ff04::1");
+        let dst = mcast_dst("233.252.0.1", "ff04::1");
         let via = |nexthop: &str, path: &[&str]| MulticastRoute {
-            destination,
+            destination: dst,
             nexthop: nexthop.parse().unwrap(),
             ifname: "test0".into(),
             path: path.iter().map(|id| id.to_string()).collect(),
@@ -757,20 +646,20 @@ mod tests {
             nexthop: learned_from_peer.nexthop,
             ifname: "test0",
         };
-        assert!(imported.eligible_route(&destination, peer).is_none());
+        assert!(imported.eligible_route(&dst, peer).is_none());
 
         let other_link = MulticastPeer {
             ifname: "test1",
             ..peer
         };
         assert_eq!(
-            imported.eligible_route(&destination, other_link),
+            imported.eligible_route(&dst, other_link),
             Some(&learned_from_peer)
         );
 
         let other = via("fe80::3", &[]);
         imported.insert(&other);
-        assert_eq!(imported.eligible_route(&destination, peer), Some(&other));
+        assert_eq!(imported.eligible_route(&dst, peer), Some(&other));
     }
 
     #[test]
@@ -781,10 +670,10 @@ mod tests {
         unicast.mark_unchanged();
         mcast.mark_unchanged();
 
-        let destination = mcast_destination("233.252.0.1", "ff04::1");
-        let g = route(destination, "fe80::1");
+        let dst = mcast_dst("233.252.0.1", "ff04::1");
+        let g = route(dst, "fe80::1");
         import(&db, &HashSet::from([g.clone()]));
-        db.originate_mcast(&HashSet::from([destination]));
+        db.originate_mcast(&HashSet::from([dst]));
 
         assert!(!unicast.has_changed().unwrap());
         assert!(mcast.has_changed().unwrap());
@@ -796,7 +685,7 @@ mod tests {
                 .collect::<HashSet<_>>(),
             HashSet::from([g.clone()])
         );
-        assert_eq!(data.originated_mcast, HashSet::from([destination]));
+        assert_eq!(data.originated_mcast, HashSet::from([dst]));
         drop(data);
 
         db.remove_nexthop_mcast(g.nexthop, &g.ifname);
@@ -806,9 +695,9 @@ mod tests {
     }
 
     #[test]
-    fn imported_mcast_drops_emptied_destinations() {
+    fn imported_mcast_drops_emptied_dsts() {
         let mut imported = ImportedMulticast::default();
-        let a = route(mcast_destination("233.252.0.1", "ff04::1"), "fe80::1");
+        let a = route(mcast_dst("233.252.0.1", "ff04::1"), "fe80::1");
 
         imported.insert(&a);
         assert_eq!(imported.remove(&a), Some(a.clone()));

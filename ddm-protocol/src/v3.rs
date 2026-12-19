@@ -2,15 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! ALL TYPES IN THIS FILE ARE FOR DDM PROTOCOL VERSION 3. CHANGES TO THEM
-//! MUST BE ADDITIVE, AS OPTIONAL FIELDS THAT OLDER V3 DECODERS IGNORE.
-//! THESE TYPES CAN BE REMOVED WHEN DDMV3 CLIENTS AND SERVERS NO LONGER EXIST.
+//! DDM protocol version 3.
 //!
-//! Multicast fields on v3 updates and pull responses are optional (see
-//! [RFD 488]). Decoders predating them ignore these fields.
+//! The original v3 definitions of [`Update`] and [`PullResponse`] predate
+//! multicast. The `multicast` field is optional and we can decode those
+//! messages. Older v3 decoders ignore the field completely.
 //!
-//! The multicast wire types use validated types from dendrite
-//! (`dpd-types-versions`) and the mgd API (`mg-api-types-versions`).
+//! DDM peers negotiate a protocol version during discovery, so further
+//! changes to the wire format require a new version. Retain these types
+//! while DDMv3 clients or servers are in use.
+//!
+//! The multicast wire types (see [RFD 488]) use validated types from
+//! Dendrite (`dpd-types-versions`) and the mgd API (`mg-api-types-versions`).
 //! The checks run during deserialization and are part of the v3 contract.
 //! Changing those rules requires a new protocol version.
 //!
@@ -28,15 +31,12 @@ use serde::{Deserialize, Serialize};
 pub struct Update {
     pub underlay: Option<UnderlayUpdate>,
     pub tunnel: Option<TunnelUpdate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub multicast: Option<MulticastUpdate>,
 }
 
 impl Update {
-    /// Build an `Update` whose underlay, tunnel and multicast sections contain
-    /// the announcements from `pr`.
-    ///
-    /// This is used by [`pull`] to project a pull response back into the
-    /// update event stream.
+    /// Build an update that announces every route in the pull response.
     pub fn announce(pr: PullResponse) -> Self {
         Self {
             underlay: pr.underlay.map(UnderlayUpdate::announce),
@@ -45,9 +45,9 @@ impl Update {
         }
     }
 
-    /// Whether this update announces or withdraws nothing.
+    /// True if every section is absent or empty.
     pub fn is_empty(&self) -> bool {
-        // compilation barrier. a new route class must be checked here.
+        // Check each route class explicitly so the compiler flags new ones.
         let Self {
             underlay,
             tunnel,
@@ -291,11 +291,11 @@ pub struct MulticastPathVector {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
 
     // Write out the JSON schema for the DDMv3 protocol to a file for
-    // validation. This should not change once a release advertises version 3.
+    // validation. This should not change.
     #[test]
     fn test_ddm_v3_protocol() {
         #[derive(JsonSchema)]
@@ -362,17 +362,17 @@ mod test {
     }
 
     // When we added `/v3/push` and `/v3/pull`, ddmd still advertised v2.
-    // The original v3 updates and pull responses had no multicast field.
+    // The original v3 updates and pull responses contained underlay and
+    // tunnel routes.
     #[test]
-    fn update_without_multicast_deserializes() {
+    fn update_without_multicast_round_trip() {
         let json = serde_json::json!({
             "underlay": underlay_update(),
             "tunnel": tunnel_update(),
         });
-        let update: Update = serde_json::from_value(json).unwrap();
-        assert!(update.underlay.is_some());
-        assert!(update.tunnel.is_some());
+        let update: Update = serde_json::from_value(json.clone()).unwrap();
         assert!(update.multicast.is_none());
+        assert_eq!(serde_json::to_value(update).unwrap(), json);
     }
 
     #[test]
@@ -387,9 +387,8 @@ mod test {
         assert!(pr.multicast.is_none());
     }
 
-    // An update containing all three fields must keep its underlay and
-    // tunnel fields intact when being downconverted for v2 peers, while the
-    // multicast field (which has no v2 wire form) is dropped.
+    // Conversion to v2 preserves the underlay and tunnel sections of a
+    // mixed update.
     #[test]
     fn update_downconverts_to_v2() {
         let update = Update {
@@ -578,18 +577,18 @@ mod test {
 
     #[test]
     fn multicast_destination_decoding() {
-        let destinations = [
+        let dsts = [
             mcast_destination("233.252.0.1", "ff04::1"),
             sourced_destination("ff3e::8000:1", "ff04::2", Some("fd00::1")),
             sourced_destination("232.1.1.1", "ff04::3", Some("10.0.0.1")),
             sourced_destination("233.252.0.1", "ff04::4", Some("192.168.1.1")),
         ];
 
-        for destination in destinations {
-            let json = serde_json::to_value(destination).unwrap();
+        for dst in dsts {
+            let json = serde_json::to_value(dst).unwrap();
             let back: MulticastDestination =
                 serde_json::from_value(json).unwrap();
-            assert_eq!(back, destination);
+            assert_eq!(back, dst);
         }
     }
 
@@ -660,6 +659,7 @@ mod test {
             destination_json("fd00::1", "ff04::1", None),
             // 224.0.0.0 is the reserved base address (RFC 1112 §4).
             destination_json("224.0.0.0", "ff04::1", None),
+            // 224.0.0.1 is the all-hosts group (RFC 1112 §4).
             destination_json("224.0.0.1", "ff04::1", None),
             // 232.0.0.0 is the SSM null address (even w/ a source).
             destination_json("232.0.0.0", "ff04::1", Some("10.0.0.1")),

@@ -15,9 +15,9 @@ use slog::{Drain, Logger};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::net::Ipv6Addr;
-use std::ops::{Deref, DerefMut, RangeInclusive};
+use std::ops::{Deref, DerefMut};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zone::Zlogin;
 use ztest::*;
 
@@ -887,7 +887,7 @@ async fn run_trio_tests(
     let s1_client = s1
         .current()
         .context("multicast trio needs s1 on the current release")?;
-    run_trio_mcast(zs1, s1_client, s2.current(), &t1, &log).await?;
+    run_trio_mcast(zs1, s1_client, s2.current(), &t1).await?;
 
     let s2_version = if zs2.prev_release { 2 } else { 3 };
     wait_for_eq!(peer_version(&t1, &zs1.zone.name).await?, Some(3));
@@ -911,7 +911,6 @@ async fn run_trio_mcast(
     s1: &Client,
     s2: Option<&Client>,
     t1: &Client,
-    log: &Logger,
 ) -> Result<()> {
     wait_for_eq!(multicast_originated_count(t1).await?, 0);
 
@@ -930,9 +929,9 @@ async fn run_trio_mcast(
     println_nopipe!("multicast group advertise passed");
 
     zs1.stop_router()?;
+    wait_for_eq!(peer_version(t1, &zs1.zone.name).await?, None);
     zs1.start_router(false)?;
-    let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
-    wait_for_eq!(multicast_group_count(&s1).await.unwrap_or(99), 2);
+    wait_for_eq!(multicast_group_count(s1).await.ok(), Some(2));
 
     println_nopipe!("multicast router restart passed");
 
@@ -940,8 +939,8 @@ async fn run_trio_mcast(
         .await?;
 
     wait_for_eq!(multicast_originated_count(t1).await?, 0);
-    for s in std::iter::once(&s1).chain(s2) {
-        wait_for_eq!(multicast_group_count(s).await?, 0, 1, 5);
+    for s in std::iter::once(s1).chain(s2) {
+        wait_for_eq!(multicast_group_count(s).await?, 0);
     }
     assert_eq!(multicast_group_count(t1).await?, 0);
 
@@ -949,19 +948,19 @@ async fn run_trio_mcast(
 
     s1.advertise_multicast_groups(&vec![destination_v4]).await?;
 
-    wait_for_eq!(multicast_originated_count(&s1).await?, 1);
+    wait_for_eq!(multicast_originated_count(s1).await?, 1);
     for s in std::iter::once(t1).chain(s2) {
         wait_for_eq!(multicast_group_count(s).await?, 1);
     }
-    assert_eq!(multicast_group_count(&s1).await?, 0);
+    assert_eq!(multicast_group_count(s1).await?, 0);
 
     println_nopipe!("multicast server-originated redistribution passed");
 
     s1.withdraw_multicast_groups(&vec![destination_v4]).await?;
 
-    wait_for_eq!(multicast_originated_count(&s1).await?, 0);
+    wait_for_eq!(multicast_originated_count(s1).await?, 0);
     for s in std::iter::once(t1).chain(s2) {
-        wait_for_eq!(multicast_group_count(s).await?, 0, 1, 5);
+        wait_for_eq!(multicast_group_count(s).await?, 0);
     }
 
     println_nopipe!("multicast server-originated withdraw passed");
@@ -1119,7 +1118,7 @@ async fn run_quartet_tests(
     retry_cmd!(zs3.zexec("ping fd00:1::1"), 1, 10);
 
     run_quartet_mcast_failover(&s1, &s2, &s3, (&t1, &zt1.zone.name)).await?;
-    run_quartet_mcast_resync(zs3, &s1, &s3, &t1).await
+    run_quartet_mcast_rejoin(zs3, &s1, &s3, (&t1, &zt1.zone.name)).await
 }
 
 async fn run_quartet_mcast_failover(
@@ -1128,22 +1127,18 @@ async fn run_quartet_mcast_failover(
     s3: &Client,
     t1: (&Client, &str),
 ) -> Result<()> {
-    let destination = asm_destination("233.252.0.10", "ff04::110");
+    let dst = asm_destination("233.252.0.10", "ff04::110");
     let (t1, t1_name) = t1;
     let via_t1 = Some(vec![t1_name.to_string()]);
 
-    withdrawn
-        .advertise_multicast_groups(&vec![destination])
-        .await?;
-    remaining
-        .advertise_multicast_groups(&vec![destination])
-        .await?;
+    withdrawn.advertise_multicast_groups(&vec![dst]).await?;
+    remaining.advertise_multicast_groups(&vec![dst]).await?;
 
     wait_for_multicast("both multicast origins to converge", async || {
         Ok(multicast_group_count(t1).await? == 2
             && multicast_group_count(withdrawn).await? == 1
             && multicast_group_count(remaining).await? == 1
-            && multicast_path(s3, destination).await? == via_t1)
+            && multicast_path(s3, dst).await? == via_t1)
     })
     .await?;
     println_nopipe!("multicast dual origination passed");
@@ -1151,7 +1146,7 @@ async fn run_quartet_mcast_failover(
     let observe_failover = wait_for_multicast(
         "the multicast withdrawal to converge",
         async || {
-            let path = multicast_path(s3, destination).await?;
+            let path = multicast_path(s3, dst).await?;
             ensure!(
                 path == via_t1,
                 "s3 path changed during failover: {path:?}"
@@ -1162,18 +1157,14 @@ async fn run_quartet_mcast_failover(
         },
     );
     tokio::try_join!(observe_failover, async {
-        withdrawn
-            .withdraw_multicast_groups(&vec![destination])
-            .await?;
+        withdrawn.withdraw_multicast_groups(&vec![dst]).await?;
         Ok(())
     })?;
-    let path = multicast_path(s3, destination).await?;
+    let path = multicast_path(s3, dst).await?;
     ensure!(path == via_t1, "s3 path changed after failover: {path:?}");
     println_nopipe!("multicast failover passed");
 
-    remaining
-        .withdraw_multicast_groups(&vec![destination])
-        .await?;
+    remaining.withdraw_multicast_groups(&vec![dst]).await?;
     wait_for_multicast(
         "the final multicast withdrawal to converge",
         async || {
@@ -1188,110 +1179,34 @@ async fn run_quartet_mcast_failover(
     Ok(())
 }
 
-async fn run_quartet_mcast_resync(
+async fn run_quartet_mcast_rejoin(
     zs3: &RouterZone<'_>,
     s1: &Client,
     s3: &Client,
-    t1: &Client,
+    t1: (&Client, &str),
 ) -> Result<()> {
-    let destination = asm_destination("233.252.0.11", "ff04::111");
+    let (t1, t1_name) = t1;
+    let dst = asm_destination("233.252.0.11", "ff04::111");
 
-    s1.advertise_multicast_groups(&vec![destination]).await?;
-    wait_for_multicast("the initial multicast advertisement", async || {
-        Ok(multicast_group_count(t1).await? == 1
-            && multicast_group_count(s3).await? == 1)
+    zs3.stop_router()?;
+    wait_for_eq!(peer_version(t1, &zs3.zone.name).await?, None);
+    s1.advertise_multicast_groups(&vec![dst]).await?;
+    wait_for_eq!(multicast_group_count(t1).await?, 1);
+
+    zs3.start_router(false)?;
+    wait_for_eq!(peer_count(s3).await.ok(), Some(1));
+    let via_t1 = Some(vec![t1_name.to_string()]);
+    wait_for_multicast("s3 to import the subscription via t1", async || {
+        Ok(multicast_path(s3, dst).await? == via_t1)
     })
     .await?;
 
-    let peers = t1.get_peers().await?;
-    let peer = peers
-        .values()
-        .filter_map(exchange_peer)
-        .find(|peer| peer.host == zs3.zone.name)
-        .with_context(|| format!("t1 has no peer for {}", zs3.zone.name))?;
-    let groups = s3.get_multicast_groups().await?;
-    let route = groups
-        .iter()
-        .find(|route| route.destination == destination)
-        .context("s3 has not imported the test destination")?;
-    let uri =
-        format!("http://[{}%25{}]:56797/v3/push", peer.addr, route.ifname);
-    let announced = serde_json::json!({
-        "destination": route.destination,
-        "path": route.path,
-    });
-    let withdrawn = serde_json::json!({
-        "destination": route.destination,
-        "path": [],
-    });
-
-    let zlogin = Zlogin::new(&zs3.zone.name);
-    let push = async |announce: bool| -> Result<()> {
-        let multicast = if announce {
-            serde_json::json!({ "announce": [announced], "withdraw": [] })
-        } else {
-            serde_json::json!({ "announce": [], "withdraw": [withdrawn] })
-        };
-        let body = serde_json::json!({ "multicast": multicast })
-            .to_string()
-            .replace('\'', "'\\''");
-        let command = zlogin.as_command(format!(
-            "curl --noproxy '*' --globoff --fail --silent --show-error \
-             --max-time 5 --request PUT \
-             --header 'Content-Type: application/json' --data '{body}' \
-             --write-out '%{{http_code}}' '{uri}'",
-        ));
-        let output = tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        ensure!(
-            output.status.success(),
-            "multicast push failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let status = String::from_utf8(output.stdout)?;
-        ensure!(status.trim() == "204", "multicast push returned {status}");
-        Ok(())
-    };
-
-    let (initial_peer, initial_start) = exchange_session_start(s3).await?;
-
-    wait_for_multicast("s3 to import the injected withdrawal", async || {
-        push(false).await?;
-        Ok(multicast_group_count(s3).await? == 0)
-    })
-    .await?;
-    wait_for_multicast("s3 to restore the route by resync", async || {
-        Ok(multicast_group_count(s3).await? == 1)
-    })
-    .await?;
-    println_nopipe!("multicast resync import passed");
-
-    s1.withdraw_multicast_groups(&vec![destination]).await?;
+    s1.withdraw_multicast_groups(&vec![dst]).await?;
     wait_for_multicast("the multicast withdrawal to reach s3", async || {
         Ok(multicast_group_count(t1).await? == 0
             && multicast_group_count(s3).await? == 0)
     })
     .await?;
-    wait_for_multicast("s3 to import the injected announcement", async || {
-        push(true).await?;
-        Ok(multicast_group_count(s3).await? == 1)
-    })
-    .await?;
-    wait_for_multicast("s3 to remove the route by resync", async || {
-        Ok(multicast_group_count(s3).await? == 0)
-    })
-    .await?;
-    println_nopipe!("multicast resync withdrawal passed");
-
-    let (peer, start) = exchange_session_start(s3).await?;
-    ensure!(
-        peer == initial_peer
-            && start.start() <= initial_start.end()
-            && initial_start.start() <= start.end(),
-        "s3 changed exchange sessions during multicast resync"
-    );
 
     Ok(())
 }
@@ -1325,19 +1240,6 @@ async fn multicast_path(
     };
     ensure!(routes.next().is_none(), "imported multiple paths");
     Ok(Some(route.path))
-}
-
-async fn exchange_session_start(
-    client: &Client,
-) -> Result<(Peer, RangeInclusive<Instant>)> {
-    let before = Instant::now();
-    let peers = client.get_peers().await?;
-    let after = Instant::now();
-    let (peer, duration) = peers
-        .values()
-        .find_map(|info| exchange_peer(info).map(|peer| (peer, info.duration)))
-        .context("s3 peer is not in Exchange")?;
-    Ok((peer.clone(), (before - duration)..=(after - duration)))
 }
 
 #[tokio::test(flavor = "multi_thread")]

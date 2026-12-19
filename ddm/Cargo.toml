@@ -6,7 +6,6 @@ edition = "2024"
 [dev-dependencies]
 pretty_assertions.workspace = true
 dpd-client.workspace = true
-serde_urlencoded.workspace = true
 
 [dependencies]
 anyhow.workspace = true

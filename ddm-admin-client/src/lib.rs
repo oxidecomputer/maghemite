@@ -13,7 +13,6 @@ progenitor::generate_api!(
         TunnelOrigin = ddm_api_types_versions::latest::net::TunnelOrigin,
         MulticastDestination = ddm_api_types_versions::latest::net::MulticastDestination,
         MulticastRouteKey = ddm_api_types_versions::latest::net::MulticastRouteKey,
-        ExternalMulticastIp = ddm_api_types_versions::latest::net::ExternalMulticastIp,
         UnderlayMulticastIpv6 = ddm_api_types_versions::latest::net::UnderlayMulticastIpv6,
         MulticastRoute = ddm_api_types_versions::latest::db::MulticastRoute,
         Peer = ddm_api_types_versions::latest::db::Peer,

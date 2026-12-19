@@ -15,9 +15,8 @@ use tokio::sync::watch;
 mod mcast;
 
 pub use mcast::{
-    ImportedMulticast, MulticastDbData, MulticastImportSource,
-    MulticastPathSnapshot, MulticastPeer, MulticastRibChanges,
-    MulticastRibUpdate,
+    ImportedMulticast, MulticastDbData, MulticastPathSnapshot, MulticastPeer,
+    MulticastRibChanges,
 };
 
 /// A wrapper around a [`watch::Sender`] that only exposes methods relevant
@@ -60,21 +59,15 @@ impl<T: Default> DbDataSender<T> {
     }
 }
 
-/// In-memory routing state for a router, held on two `watch` channels: one
-/// for unicast (underlay and tunnel) and one for multicast.
+/// Unicast and multicast routes for a router, stored in separate `watch`
+/// channels, with underlay and tunnel routes in the unicast channel. Each
+/// channel notifies only its own subscribers.
 ///
-/// Both reconcilers subscribe to the unicast channel and run a full pass on
-/// each change; the transit reconciler lists all IPv6 routes via dpd, and the
-/// server reconciler reads the illumos route table and OPTE's tunnel routes.
-/// Keeping multicast routes in their own channel means a multicast change
-/// wakes only multicast subscribers.
-///
-/// Each channel accesses its own lock, allowing writes for one channel to
-/// proceed while a reader borrows the other.
-///
-/// The two channels are updated independently. Peer expiry removes a peer's
-/// unicast routes before its multicast routes. A reader of both tables can
-/// see the peer's multicast routes after its unicast routes are gone.
+/// The channels have separate locks and are updated independently, so a
+/// reader can borrow one table while a writer updates the other. Peer expiry
+/// removes a peer's unicast routes before its multicast routes, and a reader
+/// of both tables can see the peer's multicast routes after its unicast
+/// routes are gone.
 #[derive(Clone)]
 pub struct Db {
     unicast: DbDataSender<UnicastDbData>,
@@ -183,13 +176,13 @@ impl Db {
         });
     }
 
-    /// Mark `prefixes` as originated.
+    /// Record `prefixes` as locally originated underlay prefixes.
     pub fn originate(&self, prefixes: &HashSet<Ipv6Net>) {
         self.unicast
             .send_modify(|d| d.originated.extend(prefixes.iter().copied()));
     }
 
-    /// Mark `origins` as originated.
+    /// Record `origins` as locally originated tunnel endpoints.
     pub fn originate_tunnel(&self, origins: &HashSet<TunnelOrigin>) {
         self.unicast.send_modify(|d| {
             d.originated_tunnel.extend(origins.iter().copied())
@@ -212,7 +205,7 @@ impl Db {
         self.unicast.borrow().originated_tunnel.len()
     }
 
-    /// Stop marking `prefixes` as originated.
+    /// Remove `prefixes` from the set of locally originated underlay prefixes.
     pub fn withdraw(&self, prefixes: &HashSet<Ipv6Net>) {
         self.unicast.send_modify(|d| {
             for p in prefixes {
@@ -221,7 +214,7 @@ impl Db {
         });
     }
 
-    /// Stop marking `origins` as originated.
+    /// Remove `origins` from the set of locally originated tunnel endpoints.
     pub fn withdraw_tunnel(&self, origins: &HashSet<TunnelOrigin>) {
         self.unicast.send_modify(|d| {
             for o in origins {

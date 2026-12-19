@@ -2,23 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! This module implements the ddm router prefix exchange mechanisms. These
-//! mechanisms are responsible for announcing and withdrawing prefix sets to
-//! and from peers.
+//! DDM route exchange over HTTP.
 //!
-//! The module has a set of request initiators and request handlers for
-//! announcing, withdrawing, and synchronizing routes with a given peer.
-//! Communication between peers is over HTTP(s) requests.
+//! A pull response contains only announcements. While a pull is pending,
+//! we apply each push and record the keys it announces or withdraws.
+//! We bypass these keys when we apply the response.
 //!
-//! This module only contains basic mechanisms for prefix information exchange
-//! with peers. How those mechanisms are used in the overall state machine
-//! model of a ddm router is defined in the state machine implementation in
-//! [`crate::sm`].
+//! The initial pull and `ddmadm sync` both work this way. Omitting a route
+//! from a response leaves it unchanged.
 //!
-//! The wire types ([`Update`], [`UnderlayUpdate`], [`TunnelUpdate`], and
-//! their versioned counterparts) are platform-agnostic and stay in this
-//! module. The runtime helpers that drive the HTTP exchange protocol live
-//! in the [`runtime`] submodule and are illumos-only.
+//! The wire types are in `ddm_protocol`. The state machine in [`crate::sm`]
+//! initiates the exchange and retries the initial pull on failure.
 
 use thiserror::Error;
 
@@ -33,9 +27,8 @@ pub(crate) use mcast::refresh_multicast_update;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    PullOutcome, PullSections, announce_multicast, announce_tunnel,
-    announce_underlay, do_pull, handler, pull, withdraw_multicast,
-    withdraw_tunnel, withdraw_underlay,
+    announce_multicast, announce_tunnel, announce_underlay, do_pull, handler,
+    pull, withdraw_multicast, withdraw_tunnel, withdraw_underlay,
 };
 
 #[derive(Error, Debug)]

@@ -4,47 +4,38 @@
 
 use std::collections::HashSet;
 
-use ddm_protocol::v3::{
-    MulticastDestination, MulticastPathVector, MulticastUpdate,
-};
+use ddm_protocol::v3::{MulticastPathVector, MulticastUpdate};
+
+use crate::db::MulticastPathSnapshot;
 
 pub(crate) fn refresh_multicast_update(
     mut update: MulticastUpdate,
-    paths: &crate::db::MulticastPathSnapshot,
+    paths: &MulticastPathSnapshot,
     path_element: Option<&str>,
 ) -> MulticastUpdate {
-    let advertised = |dst: &MulticastDestination| {
-        let mut path = paths.advertised_path(dst)?.to_vec();
+    let dsts: HashSet<_> = update
+        .announce
+        .drain()
+        .chain(update.withdraw.drain())
+        .map(|pv| pv.destination)
+        .collect();
+
+    for dst in dsts {
+        let Some(path) = paths.advertised_path(&dst) else {
+            update.withdraw.insert(MulticastPathVector {
+                destination: dst,
+                path: Vec::new(),
+            });
+            continue;
+        };
+        let mut path = path.to_vec();
         if let Some(element) = path_element {
             path.push(element.to_owned());
         }
-        Some(MulticastPathVector {
-            destination: *dst,
+        update.announce.insert(MulticastPathVector {
+            destination: dst,
             path,
-        })
-    };
-
-    let withdrawing: HashSet<_> =
-        update.withdraw.iter().map(|pv| pv.destination).collect();
-    update.announce = std::mem::take(&mut update.announce)
-        .into_iter()
-        .filter(|pv| !withdrawing.contains(&pv.destination))
-        .filter_map(|pv| advertised(&pv.destination))
-        .collect();
-    let withdrawals = std::mem::take(&mut update.withdraw);
-
-    for withdrawal in withdrawals {
-        match advertised(&withdrawal.destination) {
-            Some(replacement) => {
-                update.announce.insert(replacement);
-            }
-            None => {
-                update.withdraw.insert(MulticastPathVector {
-                    destination: withdrawal.destination,
-                    path: Vec::new(),
-                });
-            }
-        }
+        });
     }
 
     update
@@ -59,14 +50,13 @@ mod tests {
     use ddm_api_types::net::{
         ExternalMulticastIp, MulticastRouteKey, UnderlayMulticastIpv6,
     };
-
-    use super::*;
-    use crate::db::{
-        Db, MulticastImportSource, MulticastPathSnapshot, MulticastPeer,
-        MulticastRibUpdate,
+    use ddm_protocol::v3::{
+        MulticastDestination, MulticastPathVector, MulticastUpdate,
     };
 
-    const NO_PEER: MulticastPeer<'static> = MulticastPeer::NO_PEER;
+    use super::refresh_multicast_update;
+    use crate::db::{Db, MulticastPathSnapshot, MulticastPeer};
+
     const LOCAL: &str = "local";
 
     fn destination(group: &str, underlay: &str) -> MulticastDestination {
@@ -82,10 +72,6 @@ mod tests {
         }
     }
 
-    fn nexthop(last: u16) -> Ipv6Addr {
-        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last)
-    }
-
     fn route(
         destination: MulticastDestination,
         last: u16,
@@ -93,7 +79,7 @@ mod tests {
     ) -> MulticastRoute {
         MulticastRoute {
             destination,
-            nexthop: nexthop(last),
+            nexthop: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last),
             ifname: "test0".into(),
             path: path.iter().map(|id| id.to_string()).collect(),
         }
@@ -110,12 +96,7 @@ mod tests {
     }
 
     fn import(db: &Db, routes: &HashSet<MulticastRoute>) {
-        let update = MulticastRibUpdate {
-            import: routes,
-            remove: &HashSet::new(),
-            source: MulticastImportSource::Push,
-        };
-        db.update_imported_mcast(update, || true);
+        db.update_imported_mcast(routes, &HashSet::new());
     }
 
     fn path_snapshot(
@@ -123,38 +104,14 @@ mod tests {
         originated: HashSet<MulticastDestination>,
     ) -> MulticastPathSnapshot {
         let db = Db::new();
-        if !originated.is_empty() {
-            db.originate_mcast(&originated);
-        }
+        db.originate_mcast(&originated);
         import(&db, &imported);
 
-        let destinations = imported
+        let dsts = imported
             .iter()
             .map(|route| &route.destination)
             .chain(&originated);
-        db.snapshot_mcast_paths(destinations, NO_PEER)
-    }
-
-    #[test]
-    fn announces_remaining_path() {
-        let d = destination("233.252.0.1", "ff04::1");
-        let imported = HashSet::from([route(d, 2, &["remaining"])]);
-        let remaining = path_snapshot(imported, HashSet::new());
-
-        let update = refresh_multicast_update(
-            MulticastUpdate::withdraw(HashSet::from([vector(
-                d,
-                &["withdrawn"],
-            )])),
-            &remaining,
-            Some(LOCAL),
-        );
-
-        assert!(update.withdraw.is_empty());
-        assert_eq!(
-            update.announce,
-            HashSet::from([vector(d, &["remaining", LOCAL])]),
-        );
+        db.snapshot_mcast_paths(dsts, MulticastPeer::NO_PEER)
     }
 
     #[test]
@@ -177,30 +134,19 @@ mod tests {
     }
 
     #[test]
-    fn server_origins_collapse_to_one_announcement() {
-        let d = destination("233.252.0.2", "ff04::2");
-        let paths = path_snapshot(
-            HashSet::from([route(d, 3, &[]), route(d, 1, &[])]),
-            HashSet::new(),
-        );
-
-        let update = refresh_multicast_update(
-            MulticastUpdate::announce(HashSet::from([vector(d, &[])])),
-            &paths,
-            Some(LOCAL),
-        );
-
-        assert!(update.withdraw.is_empty());
-        assert_eq!(update.announce, HashSet::from([vector(d, &[LOCAL])]));
-    }
-
-    #[test]
     fn server_refresh_sends_empty_paths() {
         let originated = destination("233.252.0.1", "ff04::1");
         let withdrawn = destination("233.252.0.2", "ff04::2");
         let db = Db::new();
-        db.originate_mcast(&HashSet::from([originated]));
-        import(&db, &HashSet::from([route(originated, 2, &["remote"])]));
+        db.originate_mcast(&HashSet::from([originated, withdrawn]));
+        let imported = HashSet::from([
+            route(originated, 2, &["remote"]),
+            route(withdrawn, 2, &["remote"]),
+        ]);
+        import(&db, &imported);
+        db.withdraw_mcast(&HashSet::from([withdrawn]));
+        assert_eq!(db.imported_mcast(), imported);
+
         let paths = db.snapshot_local_mcast_paths([&originated, &withdrawn]);
 
         let update = refresh_multicast_update(
@@ -217,25 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn final_withdrawal_has_empty_path() {
-        let d = destination("233.252.0.1", "ff04::1");
-        let remaining = path_snapshot(HashSet::new(), HashSet::new());
-
-        let update = refresh_multicast_update(
-            MulticastUpdate::withdraw(HashSet::from([vector(
-                d,
-                &["withdrawn"],
-            )])),
-            &remaining,
-            Some(LOCAL),
-        );
-
-        assert!(update.announce.is_empty());
-        assert_eq!(update.withdraw, HashSet::from([vector(d, &[])]));
-    }
-
-    #[test]
-    fn withdrawn_or_pathless_announcements_are_dropped() {
+    fn refresh_uses_current_paths() {
         let reachable = destination("233.252.0.1", "ff04::1");
         let withdrawn = destination("233.252.0.2", "ff04::2");
         let no_path = destination("233.252.0.3", "ff04::3");
@@ -264,7 +192,32 @@ mod tests {
                 vector(withdrawn, &["remaining", LOCAL]),
             ]),
         );
-        assert!(update.withdraw.is_empty());
+        assert_eq!(update.withdraw, HashSet::from([vector(no_path, &[])]));
+    }
+
+    #[test]
+    fn withdraw_when_path_includes_peer() {
+        let db = Db::new();
+        let dst = destination("233.252.0.1", "ff04::1");
+        let peer = MulticastPeer {
+            router_id: "Q",
+            ..MulticastPeer::NO_PEER
+        };
+        let announce = |path: &[&str]| {
+            import(&db, &HashSet::from([route(dst, 1, path)]));
+            let paths = db.snapshot_mcast_paths([&dst], peer);
+            let update =
+                MulticastUpdate::announce(HashSet::from([vector(dst, path)]));
+            refresh_multicast_update(update, &paths, Some(LOCAL))
+        };
+
+        let init = announce(&["P"]);
+        assert_eq!(init.announce, HashSet::from([vector(dst, &["P", LOCAL])]));
+        assert!(init.withdraw.is_empty());
+
+        let changed = announce(&["Q", "P"]);
+        assert!(changed.announce.is_empty());
+        assert_eq!(changed.withdraw, HashSet::from([vector(dst, &[])]));
     }
 
     #[test]
@@ -285,7 +238,7 @@ mod tests {
             [&alternate, &target_only],
             MulticastPeer {
                 router_id: "target",
-                ..NO_PEER
+                ..MulticastPeer::NO_PEER
             },
         );
 

@@ -59,7 +59,7 @@ enum SubCommand {
     /// Expire a peer.
     ExpirePeer(Peer),
 
-    /// Get the prefixes a DDM router knows about.
+    /// Get the underlay prefixes learned from peers.
     GetPrefixes,
 
     /// Get the prefixes a DDM router has originated.
@@ -71,7 +71,7 @@ enum SubCommand {
     /// Withdraw prefixes from a DDM router.
     WithdrawPrefixes(Prefixes),
 
-    /// Get the tunnel endpoints a DDM router knows about.
+    /// Get the tunnel endpoints learned from peers.
     TunnelImported,
 
     /// Get the tunnel endpoints a DDM router has originated.
@@ -83,7 +83,7 @@ enum SubCommand {
     /// Withdraw tunnel endpoints from a transit router.
     TunnelWithdraw(TunnelEndpoint),
 
-    /// Get the multicast groups a DDM router knows about.
+    /// Get the multicast routes learned from peers.
     MulticastImported,
 
     /// Get the multicast groups a DDM router has originated.
@@ -95,7 +95,10 @@ enum SubCommand {
     /// Withdraw a multicast group from a DDM router.
     MulticastWithdraw(MulticastDestinationArgs),
 
-    /// Sync prefix information from peers.
+    /// Pull routes from active peers. Routes omitted from a response remain
+    /// unchanged.
+    ///
+    /// Sync covers the peers whose initial pull has completed.
     Sync,
 
     /// Set external peers as a list of address objects.
@@ -364,14 +367,12 @@ async fn run() -> Result<()> {
                 .await?;
         }
         SubCommand::MulticastImported => {
-            let msg = client.get_multicast_groups().await?;
-            let mut routes: Vec<_> = msg.into_inner().into_iter().collect();
-            routes.sort_by_key(|route| {
-                (
-                    destination_sort_key(&route.destination),
-                    route.nexthop,
-                    route.ifname.clone(),
-                )
+            let mut routes = client.get_multicast_groups().await?.into_inner();
+            routes.sort_by(|a, b| {
+                destination_sort_key(&a.destination)
+                    .cmp(&destination_sort_key(&b.destination))
+                    .then_with(|| a.nexthop.cmp(&b.nexthop))
+                    .then_with(|| a.ifname.cmp(&b.ifname))
             });
             let mut tw = TabWriter::new(stdout());
             writeln!(
@@ -396,17 +397,22 @@ async fn run() -> Result<()> {
                     if route.path.is_empty() {
                         "[]".to_string()
                     } else {
-                        route.path.join(" ")
+                        let nearest_first: Vec<_> = route
+                            .path
+                            .iter()
+                            .rev()
+                            .map(String::as_str)
+                            .collect();
+                        nearest_first.join(" ")
                     },
                 )?;
             }
             tw.flush()?;
         }
         SubCommand::MulticastOriginated => {
-            let msg = client.get_originated_multicast_groups().await?;
-            let mut destinations: Vec<_> =
-                msg.into_inner().into_iter().collect();
-            destinations.sort_by_key(destination_sort_key);
+            let mut dsts =
+                client.get_originated_multicast_groups().await?.into_inner();
+            dsts.sort_by_key(destination_sort_key);
             let mut tw = TabWriter::new(stdout());
             writeln!(
                 &mut tw,
@@ -415,13 +421,13 @@ async fn run() -> Result<()> {
                 "Source".dimmed(),
                 "Underlay Group".dimmed(),
             )?;
-            for destination in &destinations {
+            for dst in &dsts {
                 writeln!(
                     &mut tw,
                     "{}\t{}\t{}",
-                    destination.key.group(),
-                    source_col(destination.key.source()),
-                    destination.underlay_group,
+                    dst.key.group(),
+                    source_col(dst.key.source()),
+                    dst.underlay_group,
                 )?;
             }
             tw.flush()?;

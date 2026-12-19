@@ -12,7 +12,6 @@ use super::{
     PeerIdentity, PrefixSet, SmContext, SmError, StateMachine,
 };
 use crate::discovery::Version;
-use crate::exchange::{PullOutcome, PullSections};
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
@@ -22,35 +21,72 @@ use ddm_protocol::v3::{
 };
 use libnet::get_ipaddr_info;
 use slog::Logger;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvError, TryRecvError};
 use std::thread::{JoinHandle, park_timeout, sleep, spawn};
 use std::time::Duration;
 
-/// Interval at which a session pulls multicast routes from a v3 peer.
+/// Events for one interface, shared by `Init`, `Solicit` and `Exchange`.
 ///
-/// Unicast and tunnel routes rely on pushes after the initial pull. A failed
-/// push expires the peer, and the next session pulls everything again.
-/// A pull superseded by a non-empty multicast push drops its multicast
-/// section until the next pull.
-const MULTICAST_PULL_INTERVAL: Duration = Duration::from_secs(10);
+/// Suppose a new external peer B pulls prefix P from transit router T
+/// before T processes the registration for B. In this case, server S
+/// then withdraws P and announces Q in the same push. By the time T's
+/// session with S expires, T has already applied the push to its RIB,
+/// but the `Redistribute` event is still in `rx`.
+///
+/// ```text
+/// rx (oldest first)                     during expiry
+/// Advertise(S)                          defer
+/// NewExternalPeer(B)                    register B
+/// Redistribute(withdraw P, announce Q)  queue withdraw(P) for B
+/// Shutdown                              defer
+/// DrainComplete                         stop draining
+/// Push from another interface           leave in rx
+/// ```
+///
+/// T removes Q on expiry and queues its withdrawal after the withdrawal
+/// of P. If we processed `Advertise(S)` first, we could wait indefinitely
+/// for the next exchange server to start before queuing either withdrawal.
+///
+/// We read `Advertise(S)` and `Shutdown` from `deferred` (in that order).
+/// Sending them back via `tx` would put them behind newer queued events.
+struct Events {
+    rx: Receiver<Event>,
+    deferred: VecDeque<Event>,
+}
+
+impl Events {
+    fn recv(&mut self) -> Result<Event, RecvError> {
+        match self.deferred.pop_front() {
+            Some(event) => Ok(event),
+            None => self.rx.recv(),
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<Event, TryRecvError> {
+        match self.deferred.pop_front() {
+            Some(event) => Ok(event),
+            None => self.rx.try_recv(),
+        }
+    }
+}
 
 impl StateMachine {
     pub fn run(&mut self) -> Result<(), SmError> {
         let ctx = self.ctx.clone();
-        let mut rx = self.rx.take().unwrap();
+        let mut events = Events {
+            rx: self.rx.take().unwrap(),
+            deferred: VecDeque::new(),
+        };
         let log = self.ctx.log.clone();
         spawn(move || {
             let mut state: Option<Box<dyn State>> =
                 Some(Box::new(Init::new(ctx.clone(), log.clone())));
-            loop {
-                (state, rx) = match &mut state {
-                    Some(st) => st.run(rx),
-                    None => break,
-                }
+            while let Some(mut current) = state {
+                state = current.run(&mut events);
             }
         });
 
@@ -59,10 +95,7 @@ impl StateMachine {
 }
 
 trait State {
-    fn run(
-        &mut self,
-        event: Receiver<Event>,
-    ) -> (Option<Box<dyn State>>, Receiver<Event>);
+    fn run(&mut self, events: &mut Events) -> Option<Box<dyn State>>;
 }
 
 struct Init {
@@ -77,26 +110,18 @@ impl Init {
 }
 
 impl State for Init {
-    fn run(
-        &mut self,
-        event: Receiver<Event>,
-    ) -> (Option<Box<dyn State>>, Receiver<Event>) {
+    fn run(&mut self, events: &mut Events) -> Option<Box<dyn State>> {
         self.ctx.iface.transition(FsmState::Init);
         loop {
             // Check for shutdown or new peers
-            while let Ok(e) = event.try_recv() {
+            while let Ok(e) = events.try_recv() {
                 match e {
-                    Event::Admin(AdminEvent::Shutdown) => {
-                        return (None, event);
-                    }
+                    Event::Admin(AdminEvent::Shutdown) => return None,
                     Event::Admin(AdminEvent::NewExternalPeer {
                         aobj_name,
                         tx,
                     }) => {
                         self.ctx.event_channels.insert(aobj_name, tx);
-                    }
-                    Event::Peer(PeerEvent::Redistribute { update, .. }) => {
-                        self.ctx.redistribute_withdrawals(update);
                     }
                     _ => {
                         wrn!(
@@ -170,13 +195,10 @@ impl State for Init {
                 }
             };
             self.ctx.discovery_stop = Some(discovery_stop);
-            return (
-                Some(Box::new(Solicit::new(
-                    self.ctx.clone(),
-                    self.log.clone(),
-                ))),
-                event,
-            );
+            return Some(Box::new(Solicit::new(
+                self.ctx.clone(),
+                self.log.clone(),
+            )));
         }
     }
 }
@@ -193,13 +215,10 @@ impl Solicit {
 }
 
 impl State for Solicit {
-    fn run(
-        &mut self,
-        event: Receiver<Event>,
-    ) -> (Option<Box<dyn State>>, Receiver<Event>) {
+    fn run(&mut self, events: &mut Events) -> Option<Box<dyn State>> {
         self.ctx.iface.transition(FsmState::Solicit);
         loop {
-            let e = match event.recv() {
+            let e = match events.recv() {
                 Ok(e) => e,
                 Err(e) => {
                     err!(
@@ -218,29 +237,26 @@ impl State for Solicit {
                         self.ctx.config.if_name,
                         "transition solicit -> exchange"
                     );
-                    return (
-                        Some(Box::new(Exchange::new(
-                            self.ctx.clone(),
-                            peer,
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    return Some(Box::new(Exchange::new(
+                        self.ctx.clone(),
+                        peer,
+                        self.log.clone(),
+                    )));
                 }
                 Event::Discovery(DiscoveryEvent::Expire) => {}
+                // `drain_withdrawals` consumes the marker it queues. We
+                // ignore one that arrives here.
+                Event::DrainComplete => {}
                 Event::Discovery(DiscoveryEvent::SolicitFail) => {
                     wrn!(
                         self.log,
                         self.ctx.config.if_name,
                         "exiting solicit state due to failed solicit",
                     );
-                    return (
-                        Some(Box::new(Init::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    return Some(Box::new(Init::new(
+                        self.ctx.clone(),
+                        self.log.clone(),
+                    )));
                 }
                 Event::Admin(AdminEvent::NewExternalPeer { aobj_name, tx }) => {
                     self.ctx.event_channels.insert(aobj_name, tx);
@@ -249,7 +265,7 @@ impl State for Solicit {
                     if let Some(x) = self.ctx.discovery_stop.as_mut() {
                         x.store(true, Ordering::Relaxed);
                     }
-                    return (None, event);
+                    return None;
                 }
                 Event::Admin(e) => {
                     wrn!(
@@ -258,9 +274,6 @@ impl State for Solicit {
                         "admin event in solicit state: {:?}",
                         e
                     );
-                }
-                Event::Peer(PeerEvent::Redistribute { update, .. }) => {
-                    self.ctx.redistribute_withdrawals(update);
                 }
                 Event::Peer(e) => {
                     wrn!(
@@ -293,67 +306,27 @@ impl Exchange {
         }
     }
 
-    fn initial_pull(&mut self, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    fn initial_pull(&self) -> JoinHandle<()> {
         let peer = self.peer.clone();
         let session = self.session.clone();
-        let rt = self.ctx.rt.clone();
-        let log = self.log.clone();
-        let interval = self.ctx.config.solicit_interval;
-        let if_name = self.ctx.config.if_name.clone();
         let ctx = self.ctx.clone();
 
         spawn(move || {
-            let outcome = loop {
-                match crate::exchange::pull(
-                    &ctx,
-                    &peer,
-                    &session,
-                    rt.clone(),
-                    stop.clone(),
-                    PullSections::All,
-                ) {
-                    Ok(outcome) => break outcome,
+            // TODO: Bound these retries and expire the peer once they run
+            // out. See https://github.com/oxidecomputer/maghemite/issues/1062.
+            while !session.is_canceled() {
+                match exchange::pull(&ctx, &peer, &session) {
+                    Ok(()) => return,
                     Err(e) => {
-                        sleep(interval);
-                        wrn!(log, if_name, "exchange pull: {e}");
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
+                        wrn!(
+                            ctx.log,
+                            ctx.config.if_name,
+                            "initial pull from {} failed, retrying: {e}",
+                            peer.addr,
+                        );
                     }
                 }
-            };
-
-            if outcome == PullOutcome::MulticastSuperseded
-                && let Err(e) = crate::exchange::pull(
-                    &ctx,
-                    &peer,
-                    &session,
-                    rt.clone(),
-                    stop.clone(),
-                    PullSections::Multicast,
-                )
-            {
-                wrn!(log, if_name, "exchange multicast pull: {e}");
-            }
-
-            if peer.version < Version::V3 {
-                return;
-            }
-            loop {
-                park_timeout(MULTICAST_PULL_INTERVAL);
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Err(e) = crate::exchange::pull(
-                    &ctx,
-                    &peer,
-                    &session,
-                    rt.clone(),
-                    stop.clone(),
-                    PullSections::Multicast,
-                ) {
-                    wrn!(log, if_name, "periodic multicast pull: {e}");
-                }
+                park_timeout(ctx.config.solicit_interval);
             }
         })
     }
@@ -363,7 +336,7 @@ impl Exchange {
             return push;
         }
 
-        let destinations = push
+        let dsts = push
             .announce
             .iter()
             .chain(&push.withdraw)
@@ -372,64 +345,35 @@ impl Exchange {
         let elem = self.ctx.mcast_path_element();
         let paths = if elem.is_some() {
             self.ctx.db.snapshot_mcast_paths(
-                destinations,
+                dsts,
                 self.peer.mcast_peer(&self.ctx.config.if_name),
             )
         } else {
-            self.ctx.db.snapshot_local_mcast_paths(destinations)
+            self.ctx.db.snapshot_local_mcast_paths(dsts)
         };
 
         crate::exchange::refresh_multicast_update(push, &paths, elem)
     }
 
-    fn announce_multicast(&self, groups: HashSet<MulticastPathVector>) -> bool {
-        if groups.is_empty() {
-            return false;
-        }
-        let res = crate::exchange::announce_multicast(
-            &self.ctx,
-            self.ctx.config.clone(),
-            groups,
-            &self.peer,
-            self.ctx.rt.clone(),
-            self.log.clone(),
-        );
-        self.push_failed(res, "multicast announce")
-    }
-
-    fn withdraw_multicast(&self, groups: HashSet<MulticastPathVector>) -> bool {
-        if groups.is_empty() {
-            return false;
-        }
-        let res = crate::exchange::withdraw_multicast(
-            &self.ctx,
-            self.ctx.config.clone(),
-            groups,
-            &self.peer,
-            self.ctx.rt.clone(),
-            self.log.clone(),
-        );
-        self.push_failed(res, "multicast withdraw")
-    }
-
-    fn push_failed(
+    fn log_failed_push(
         &self,
         res: Result<(), exchange::ExchangeError>,
         what: &str,
-    ) -> bool {
-        let Err(e) = res else {
-            return false;
-        };
-        err!(
-            self.log,
-            self.ctx.config.if_name,
-            "{what} to {} failed, expiring peer: {e}",
-            self.peer,
-        );
-        true
+    ) -> Result<(), exchange::ExchangeError> {
+        res.inspect_err(|e| {
+            err!(
+                self.log,
+                self.ctx.config.if_name,
+                "expiring peer {} due to failed {what}: {e}",
+                self.peer,
+            )
+        })
     }
 
-    fn push_underlay(&self, push: UnderlayUpdate) -> bool {
+    fn push_underlay(
+        &self,
+        push: UnderlayUpdate,
+    ) -> Result<(), exchange::ExchangeError> {
         if !push.announce.is_empty() {
             let res = crate::exchange::announce_underlay(
                 &self.ctx,
@@ -439,12 +383,10 @@ impl Exchange {
                 self.ctx.rt.clone(),
                 self.log.clone(),
             );
-            if self.push_failed(res, "announce") {
-                return true;
-            }
+            self.log_failed_push(res, "announce")?;
         }
         if push.withdraw.is_empty() {
-            return false;
+            return Ok(());
         }
         let res = crate::exchange::withdraw_underlay(
             &self.ctx,
@@ -454,12 +396,15 @@ impl Exchange {
             self.ctx.rt.clone(),
             self.log.clone(),
         );
-        self.push_failed(res, "withdraw")
+        self.log_failed_push(res, "withdraw")
     }
 
-    fn push_multicast(&self, push: MulticastUpdate) -> bool {
+    fn push_multicast(
+        &self,
+        push: MulticastUpdate,
+    ) -> Result<(), exchange::ExchangeError> {
         if self.peer.version < Version::V3 {
-            return false;
+            return Ok(());
         }
         let push = self.refresh_push(push);
         if !push.is_empty() {
@@ -472,50 +417,41 @@ impl Exchange {
                 push.withdraw.len(),
             );
         }
-        self.announce_multicast(push.announce)
-            || self.withdraw_multicast(push.withdraw)
-    }
-
-    fn announce_local_multicast(
-        &self,
-        destinations: HashSet<MulticastDestination>,
-    ) -> bool {
-        self.push_multicast(MulticastUpdate::announce(
-            destinations
-                .into_iter()
-                .map(|destination| MulticastPathVector {
-                    destination,
-                    path: Vec::new(),
-                })
-                .collect(),
-        ))
-    }
-
-    fn withdraw_local_multicast(
-        &self,
-        destinations: HashSet<MulticastDestination>,
-    ) -> bool {
-        self.push_multicast(MulticastUpdate::withdraw(
-            destinations
-                .into_iter()
-                .map(|destination| MulticastPathVector {
-                    destination,
-                    path: Vec::new(),
-                })
-                .collect(),
-        ))
-    }
-
-    fn redistribute_peer_update(
-        &mut self,
-        update: Arc<Update>,
-        session: &Arc<ExchangeSession>,
-    ) {
-        if !session.is_canceled() && Arc::ptr_eq(&self.session, session) {
-            self.ctx.redistribute(Arc::unwrap_or_clone(update));
-        } else {
-            self.ctx.redistribute_withdrawals(update);
+        if !push.announce.is_empty() {
+            let res = crate::exchange::announce_multicast(
+                &self.ctx,
+                self.ctx.config.clone(),
+                push.announce,
+                &self.peer,
+                self.ctx.rt.clone(),
+                self.log.clone(),
+            );
+            self.log_failed_push(res, "multicast announce")?;
         }
+        if push.withdraw.is_empty() {
+            return Ok(());
+        }
+        let res = crate::exchange::withdraw_multicast(
+            &self.ctx,
+            self.ctx.config.clone(),
+            push.withdraw,
+            &self.peer,
+            self.ctx.rt.clone(),
+            self.log.clone(),
+        );
+        self.log_failed_push(res, "multicast withdraw")
+    }
+
+    fn local_multicast_paths(
+        destinations: HashSet<MulticastDestination>,
+    ) -> HashSet<MulticastPathVector> {
+        destinations
+            .into_iter()
+            .map(|destination| MulticastPathVector {
+                destination,
+                path: Vec::new(),
+            })
+            .collect()
     }
 
     fn wait_for_exchange_server_to_start(&self) {
@@ -529,8 +465,7 @@ impl Exchange {
             match exchange::do_pull(
                 &self.ctx,
                 self.ctx.config.addr,
-                PullSections::All,
-                &self.ctx.rt,
+                self.peer.version,
             ) {
                 Ok(_) => break,
                 Err(e) => {
@@ -552,13 +487,12 @@ impl Exchange {
 
     fn expire_peer(
         &mut self,
+        events: &mut Events,
         exchange_thread: &tokio::task::JoinHandle<()>,
-        pull_stop: &AtomicBool,
         initial_pull: JoinHandle<()>,
     ) {
         self.session.cancel();
-        // Stop other threads that may update the rib after we clear for expiry.
-        pull_stop.store(true, Ordering::Relaxed);
+        // Wake the pull thread if it is waiting to retry.
         initial_pull.thread().unpark();
         if let Err(e) = initial_pull.join() {
             err!(
@@ -588,13 +522,6 @@ impl Exchange {
             return;
         }
 
-        dbg!(
-            self.log,
-            self.ctx.config.if_name,
-            "redistributing expire to {} peers",
-            self.ctx.event_channels.len()
-        );
-
         // Only send withdraws for expirations that result in a total loss
         // of reachability to a destination for the given path.
         let imported = self.ctx.db.imported();
@@ -619,17 +546,7 @@ impl Exchange {
             None
         } else {
             Some(UnderlayUpdate::withdraw(
-                to_remove
-                    .iter()
-                    .map(|x| PathVector {
-                        destination: x.destination,
-                        path: {
-                            let mut ps = x.path.clone();
-                            ps.push(self.ctx.router_id.clone());
-                            ps
-                        },
-                    })
-                    .collect(),
+                to_remove.into_iter().map(Into::into).collect(),
             ))
         };
 
@@ -655,27 +572,25 @@ impl Exchange {
             ))
         };
 
-        let push = Update {
+        self.ctx.drain_withdrawals(events);
+        let update = Update {
             underlay,
             tunnel,
             multicast,
         };
-        super::send(
-            Event::Peer(PeerEvent::Push(Arc::new(push))),
-            &mut self.ctx.event_channels,
-        );
+        if !update.is_empty() {
+            self.ctx.redistribute(update);
+        }
     }
 }
 
 impl State for Exchange {
-    fn run(
-        &mut self,
-        event: Receiver<Event>,
-    ) -> (Option<Box<dyn State>>, Receiver<Event>) {
+    fn run(&mut self, events: &mut Events) -> Option<Box<dyn State>> {
         self.ctx
             .iface
             .transition(FsmState::Exchange(self.peer.clone()));
         *self.ctx.iface.session() = Some(self.session.clone());
+        self.ctx.register_external_peer();
 
         let exchange_thread = loop {
             match exchange::handler(
@@ -701,26 +616,13 @@ impl State for Exchange {
 
         self.wait_for_exchange_server_to_start();
 
-        let pull_stop = Arc::new(AtomicBool::new(false));
-
-        // Do an initial pull, in the event that exchange events are fired while
-        // this pull is taking place, they will be queued and handled in the
-        // loop below.
-        let initial_pull = self.initial_pull(pull_stop.clone());
-
-        if self.ctx.iface.snapshot().external && self.ctx.first_run {
-            self.ctx.first_run = false;
-            crate::sm::send(
-                Event::Admin(AdminEvent::NewExternalPeer {
-                    aobj_name: self.ctx.config.aobj_name.clone(),
-                    tx: self.ctx.tx.clone(),
-                }),
-                &mut self.ctx.event_channels,
-            );
-        }
+        // A peer can announce or withdraw a route while we wait for the
+        // initial pull. We record its key when we apply the push, and the
+        // pull response leaves that route as the push set it.
+        let initial_pull = self.initial_pull();
 
         loop {
-            let e = match event.recv() {
+            let e = match events.recv() {
                 Ok(e) => e,
                 Err(e) => {
                     err!(
@@ -761,19 +663,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed announce",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Admin(AdminEvent::Announce(PrefixSet::Tunnel(
                     endpoints,
@@ -802,19 +692,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel announce",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Admin(AdminEvent::Withdraw(PrefixSet::Underlay(
                     prefixes,
@@ -844,19 +722,7 @@ impl State for Exchange {
                         "expiring peer {} due to failed withdraw",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Admin(AdminEvent::Withdraw(PrefixSet::Tunnel(
                     endpoints,
@@ -886,57 +752,25 @@ impl State for Exchange {
                         "expiring peer {} due to failed tunnel withdraw",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Admin(AdminEvent::Announce(PrefixSet::Multicast(
                     destinations,
                 ))) => {
-                    if !self.announce_local_multicast(destinations) {
-                        continue;
+                    let paths = Self::local_multicast_paths(destinations);
+                    let push = MulticastUpdate::announce(paths);
+                    if self.push_multicast(push).is_err() {
+                        break;
                     }
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
                 }
                 Event::Admin(AdminEvent::Withdraw(PrefixSet::Multicast(
                     destinations,
                 ))) => {
-                    if !self.withdraw_local_multicast(destinations) {
-                        continue;
+                    let paths = Self::local_multicast_paths(destinations);
+                    let push = MulticastUpdate::withdraw(paths);
+                    if self.push_multicast(push).is_err() {
+                        break;
                     }
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
                 }
                 Event::Admin(AdminEvent::Expire(peer)) => {
                     if self.peer.addr != peer {
@@ -949,29 +783,22 @@ impl State for Exchange {
                         "administratively expiring peer {}",
                         peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Admin(AdminEvent::Sync) => {
-                    let rt = self.ctx.rt.clone();
-                    if let Err(e) = crate::exchange::pull(
-                        &self.ctx,
-                        &self.peer,
-                        &self.session,
-                        rt,
-                        pull_stop.clone(),
-                        PullSections::All,
-                    ) {
+                    if !self.session.begin_sync() {
+                        inf!(
+                            self.log,
+                            self.ctx.config.if_name,
+                            "skipping sync: initial pull from {} is still \
+                             pending",
+                            self.peer.addr,
+                        );
+                        continue;
+                    }
+                    if let Err(e) =
+                        exchange::pull(&self.ctx, &self.peer, &self.session)
+                    {
                         err!(
                             self.log,
                             self.ctx.config.if_name,
@@ -981,14 +808,11 @@ impl State for Exchange {
                     }
                 }
                 Event::Admin(AdminEvent::NewExternalPeer { aobj_name, tx }) => {
-                    // Send the new peer only the routes learned from our own
-                    // peer. Every sibling does the same, so together they send
-                    // one copy of the imported table rather than one each.
-                    //
-                    // Sending and registering in this one step keeps our share
-                    // consistent: routes we imported before now are in this
-                    // push, and later ones reach the new peer through our
-                    // Redistribute fan-out once it is registered.
+                    // Each state machine in Exchange sends the new peer the
+                    // underlay routes it learned from its own peer. We queue
+                    // the push and register the new peer in the same event
+                    // handler to ensure that the next redistribution
+                    // includes it.
                     if tx
                         .send(Event::Peer(PeerEvent::Push(Arc::new(Update {
                             underlay: Some(
@@ -1016,12 +840,8 @@ impl State for Exchange {
                     if let Some(x) = self.ctx.discovery_stop.as_mut() {
                         x.store(true, Ordering::Relaxed);
                     }
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (None, event);
+                    self.expire_peer(events, &exchange_thread, initial_pull);
+                    return None;
                 }
                 Event::Peer(PeerEvent::Push(update)) => {
                     let update = Arc::unwrap_or_clone(update);
@@ -1037,28 +857,17 @@ impl State for Exchange {
                             push.announce.len(),
                             push.withdraw.len(),
                         );
-                        expire = self.push_underlay(push);
+                        expire = self.push_underlay(push).is_err();
                     }
                     if !expire && let Some(push) = update.multicast {
-                        expire = self.push_multicast(push);
+                        expire = self.push_multicast(push).is_err();
                     }
                     if expire {
-                        self.expire_peer(
-                            &exchange_thread,
-                            &pull_stop,
-                            initial_pull,
-                        );
-                        return (
-                            Some(Box::new(Solicit::new(
-                                self.ctx.clone(),
-                                self.log.clone(),
-                            ))),
-                            event,
-                        );
+                        break;
                     }
                 }
-                Event::Peer(PeerEvent::Redistribute { update, session }) => {
-                    self.redistribute_peer_update(update, &session);
+                Event::Peer(PeerEvent::Redistribute(update)) => {
+                    self.ctx.redistribute(*update);
                 }
                 Event::Discovery(DiscoveryEvent::SolicitFail) => {
                     wrn!(
@@ -1067,18 +876,11 @@ impl State for Exchange {
                         "expiring peer {} due to failed solicit",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Init::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    self.expire_peer(events, &exchange_thread, initial_pull);
+                    return Some(Box::new(Init::new(
+                        self.ctx.clone(),
+                        self.log.clone(),
+                    )));
                 }
                 Event::Discovery(DiscoveryEvent::Advertise(peer)) => {
                     // Discovery re-announces the current neighbor
@@ -1096,18 +898,7 @@ impl State for Exchange {
                         "discovered peer changed to {peer}, expiring peer {}",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
                 Event::Discovery(DiscoveryEvent::Expire) => {
                     // Our peer has expired. Return to Solicit.
@@ -1117,31 +908,76 @@ impl State for Exchange {
                         "peer {} expired by discovery subsystem",
                         self.peer,
                     );
-                    self.expire_peer(
-                        &exchange_thread,
-                        &pull_stop,
-                        initial_pull,
-                    );
-                    return (
-                        Some(Box::new(Solicit::new(
-                            self.ctx.clone(),
-                            self.log.clone(),
-                        ))),
-                        event,
-                    );
+                    break;
                 }
+                // `drain_withdrawals` consumes the marker it queues. We
+                // ignore one that arrives here.
+                Event::DrainComplete => {}
             }
         }
+        self.expire_peer(events, &exchange_thread, initial_pull);
+        Some(Box::new(Solicit::new(self.ctx.clone(), self.log.clone())))
     }
 }
 
 impl SmContext {
-    fn redistribute_withdrawals(&mut self, update: Arc<Update>) {
-        let update = Arc::unwrap_or_clone(update).withdrawals_only();
+    fn register_external_peer(&mut self) {
+        if !self.first_run || !self.iface.snapshot().external {
+            return;
+        }
+        self.first_run = false;
+        super::send(
+            Event::Admin(AdminEvent::NewExternalPeer {
+                aobj_name: self.config.aobj_name.clone(),
+                tx: self.tx.clone(),
+            }),
+            &mut self.event_channels,
+        );
+    }
+
+    pub(crate) fn queue_redistribution(&self, update: Update) {
         if update.is_empty() {
             return;
         }
-        self.redistribute(update);
+        let event = PeerEvent::Redistribute(Box::new(update));
+        if let Err(e) = self.tx.send(event.into()) {
+            wrn!(
+                self.log,
+                self.config.if_name,
+                "failed to send update to SM: {e:?}"
+            );
+        }
+    }
+
+    /// Read the events ahead of `DrainComplete` in `rx` without blocking.
+    /// We register new external peers, forward the withdrawals from each
+    /// `Redistribute` and move the other events to `deferred` in the order
+    /// they arrived (see `Events`).
+    ///
+    /// In `expire_peer`, `drain_updates` waits for any update in progress
+    /// before we queue `DrainComplete`. Each state machine drains sessions
+    /// sequentially, and `rx` contains one `DrainComplete` during this drain.
+    /// Its position in `rx` is considered the  high watermark, even if pushes
+    /// from other interfaces keep `rx` nonempty.
+    fn drain_withdrawals(&mut self, events: &mut Events) {
+        self.tx
+            .send(Event::DrainComplete)
+            .expect("the state machine holds the receiver");
+        for event in events.rx.try_iter() {
+            match event {
+                Event::DrainComplete => break,
+                Event::Admin(AdminEvent::NewExternalPeer { aobj_name, tx }) => {
+                    self.event_channels.insert(aobj_name, tx);
+                }
+                Event::Peer(PeerEvent::Redistribute(update)) => {
+                    let withdrawals = update.withdrawals_only();
+                    if !withdrawals.is_empty() {
+                        self.redistribute(withdrawals);
+                    }
+                }
+                other => events.deferred.push_back(other),
+            }
+        }
     }
 
     fn redistribute(&mut self, mut update: Update) {
@@ -1178,5 +1014,256 @@ impl SmContext {
             Event::Peer(PeerEvent::Push(Arc::new(update))),
             &mut self.event_channels,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashSet, VecDeque};
+    use std::net::Ipv6Addr;
+    use std::sync::Arc;
+    use std::sync::mpsc::{TryRecvError, channel};
+    use std::thread::spawn;
+    use std::time::Duration;
+
+    use ddm_api_types::db::{MulticastRoute, RouterKind};
+    use ddm_api_types::net::{
+        ExternalMulticastIp, MulticastDestination, MulticastRouteKey,
+        UnderlayMulticastIpv6,
+    };
+    use ddm_protocol::v3::{
+        MulticastPathVector, MulticastUpdate, PathVector, UnderlayUpdate,
+    };
+    use slog::{Discard, Logger, o};
+    use tokio::runtime::Runtime;
+
+    use super::{Events, Exchange};
+    use crate::db::{MulticastPeer, Route};
+    use crate::discovery::Version;
+    use crate::sm::{
+        AdminEvent, Config, DiscoveryEvent, Event, Interface, InterfaceState,
+        PeerEvent, PeerIdentity, SmContext,
+    };
+
+    fn transit_exchange(rt: &Runtime) -> (Exchange, Events) {
+        let log = Logger::root(Discard, o!());
+        let (tx, rx) = channel();
+        let ctx = SmContext {
+            config: Config {
+                if_index: 1,
+                if_name: "test0".into(),
+                aobj_name: "test0/v6".into(),
+                addr: Ipv6Addr::LOCALHOST,
+                solicit_interval: Duration::from_secs(1),
+                discovery_read_timeout: Duration::from_secs(1),
+                ip_addr_wait: Duration::from_secs(1),
+                expire_threshold: Duration::from_secs(3),
+                exchange_timeout: Duration::from_secs(5),
+                kind: RouterKind::Transit,
+                exchange_port: 0,
+                rack_id: None,
+                sled_id: None,
+            },
+            db: Default::default(),
+            tx,
+            event_channels: Default::default(),
+            rt: Arc::new(rt.handle().clone()),
+            router_id: "T".into(),
+            iface: Interface::new(Default::default()),
+            stats: Arc::default(),
+            log: log.clone(),
+            discovery_stop: None,
+            first_run: false,
+        };
+        let peer = PeerIdentity {
+            addr: "fe80::2".parse().unwrap(),
+            hostname: "S".into(),
+            kind: RouterKind::Server,
+            version: Version::V3,
+        };
+        let exchange = Exchange::new(ctx, peer, log);
+        *exchange.ctx.iface.session() = Some(exchange.session.clone());
+        let events = Events {
+            rx,
+            deferred: VecDeque::new(),
+        };
+        (exchange, events)
+    }
+
+    fn multicast_vector(group: &str, underlay: &str) -> MulticastPathVector {
+        MulticastPathVector {
+            destination: MulticastDestination {
+                key: MulticastRouteKey::any_source(
+                    ExternalMulticastIp::new(group.parse().unwrap()).unwrap(),
+                )
+                .unwrap(),
+                underlay_group: UnderlayMulticastIpv6::new(
+                    underlay.parse().unwrap(),
+                )
+                .unwrap(),
+            },
+            path: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn expiry_leaves_new_pushes_queued() {
+        let rt = Runtime::new().unwrap();
+        let (mut exchange, mut events) = transit_exchange(&rt);
+        let ctx = &mut exchange.ctx;
+        ctx.event_channels
+            .insert("loopback/v6".into(), ctx.tx.clone());
+        let withdrawal =
+            UnderlayUpdate::withdraw(HashSet::from([PathVector {
+                destination: "fd00:1::/64".parse().unwrap(),
+                path: vec!["S".into()],
+            }]));
+        ctx.tx.send(AdminEvent::Shutdown.into()).unwrap();
+        ctx.queue_redistribution(withdrawal.into());
+
+        let server = rt.spawn(async {});
+        exchange.expire_peer(&mut events, &server, spawn(|| {}));
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Admin(AdminEvent::Shutdown))
+        ));
+        assert!(matches!(
+            events.rx.try_recv(),
+            Ok(Event::Peer(PeerEvent::Push(_)))
+        ));
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn expiry_forwards_multicast_withdrawals() {
+        let rt = Runtime::new().unwrap();
+        let (mut exchange, mut events) = transit_exchange(&rt);
+        let ctx = &exchange.ctx;
+        let queued = multicast_vector("ff0e::1", "ff04::1");
+        let remaining = multicast_vector("ff0e::2", "ff04::2");
+        let route = |vector: &MulticastPathVector| MulticastRoute {
+            destination: vector.destination,
+            nexthop: exchange.peer.addr,
+            ifname: ctx.config.if_name.clone(),
+            path: Vec::new(),
+        };
+        ctx.db.update_imported_mcast(
+            &HashSet::from([route(&queued)]),
+            &HashSet::new(),
+        );
+        ctx.tx.send(AdminEvent::Shutdown.into()).unwrap();
+        let (tx, sibling) = channel();
+        let mut external = ctx.clone();
+        external.tx = tx;
+        external.iface = Interface::new(InterfaceState::external());
+        external.config.aobj_name = "external/v6".into();
+        external.config.if_name = "external".into();
+        external.first_run = true;
+        external
+            .event_channels
+            .insert(ctx.config.aobj_name.clone(), ctx.tx.clone());
+        external.register_external_peer();
+
+        let peer = MulticastPeer {
+            router_id: "B",
+            nexthop: "fe80::b".parse().unwrap(),
+            ifname: &external.config.if_name,
+        };
+        let paths = external.db.snapshot_all_mcast_paths(peer);
+        assert!(paths.contains_key(&queued.destination));
+
+        ctx.db.update_imported_mcast(
+            &HashSet::from([route(&remaining)]),
+            &HashSet::from([route(&queued)]),
+        );
+        let update = MulticastUpdate {
+            announce: HashSet::from([remaining.clone()]),
+            withdraw: HashSet::from([queued.clone()]),
+        };
+        ctx.queue_redistribution(update.into());
+        let server = rt.spawn(async {});
+        exchange.expire_peer(&mut events, &server, spawn(|| {}));
+
+        for vector in [queued, remaining] {
+            let Event::Peer(PeerEvent::Push(update)) =
+                sibling.try_recv().unwrap()
+            else {
+                panic!("expected a push to the external peer");
+            };
+            let multicast = update.multicast.as_ref().unwrap();
+            assert!(multicast.announce.is_empty());
+            assert_eq!(multicast.withdraw, HashSet::from([vector]));
+        }
+        assert!(matches!(sibling.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Admin(AdminEvent::Shutdown)
+        ));
+    }
+
+    #[test]
+    fn expiry_forwards_withdrawals_before_reconnect() {
+        let rt = Runtime::new().unwrap();
+        let (mut exchange, mut events) = transit_exchange(&rt);
+        let peer = exchange.peer.clone();
+        let ctx = &exchange.ctx;
+        let queued = "fd00:1::/64".parse().unwrap();
+        let remaining = "fd00:2::/64".parse().unwrap();
+        ctx.db.import(&HashSet::from([Route {
+            destination: remaining,
+            nexthop: peer.addr,
+            ifname: ctx.config.if_name.clone(),
+            path: vec!["S".into()],
+        }]));
+
+        ctx.tx
+            .send(DiscoveryEvent::Advertise(peer.clone()).into())
+            .unwrap();
+        let (tx, sibling) = channel();
+        let registration = AdminEvent::NewExternalPeer {
+            aobj_name: "external/v6".into(),
+            tx,
+        };
+        ctx.tx.send(registration.into()).unwrap();
+        let path = |destination| PathVector {
+            destination,
+            path: vec!["S".into()],
+        };
+        let update = UnderlayUpdate {
+            announce: HashSet::from([path(remaining)]),
+            withdraw: HashSet::from([path(queued)]),
+        };
+        ctx.queue_redistribution(update.into());
+        ctx.tx.send(AdminEvent::Shutdown.into()).unwrap();
+
+        let server = rt.spawn(async {});
+        exchange.expire_peer(&mut events, &server, spawn(|| {}));
+
+        for dst in [queued, remaining] {
+            let Event::Peer(PeerEvent::Push(update)) =
+                sibling.try_recv().unwrap()
+            else {
+                panic!("expected a push to the external peer");
+            };
+            let underlay = update.underlay.as_ref().unwrap();
+            assert!(underlay.announce.is_empty());
+            assert_eq!(
+                underlay.withdraw,
+                HashSet::from([PathVector {
+                    destination: dst,
+                    path: vec!["S".into(), "T".into()],
+                }]),
+            );
+        }
+        assert!(matches!(sibling.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Discovery(DiscoveryEvent::Advertise(p)) if p == peer
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Admin(AdminEvent::Shutdown)
+        ));
     }
 }

@@ -3,6 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Protocol types for DDM.
+//!
+//! DDM v2 exchanges underlay and tunnel routes. V3 contains these sections too,
+//! but appended with an optional multicast section. Conversion to v2 drops the
+//! multicast section from both updates and pull responses.
 
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 
@@ -14,7 +18,6 @@ impl From<v2::Update> for v3::Update {
         Self {
             tunnel: value.tunnel.map(v3::TunnelUpdate::from),
             underlay: value.underlay.map(v3::UnderlayUpdate::from),
-            // v2 has no multicast field.
             multicast: None,
         }
     }
@@ -22,8 +25,6 @@ impl From<v2::Update> for v3::Update {
 
 impl From<v3::Update> for v2::Update {
     fn from(value: v3::Update) -> Self {
-        // The multicast field is not representable in the v2 form and is
-        // dropped outright.
         let v3::Update {
             underlay,
             tunnel,
@@ -46,7 +47,6 @@ impl From<v2::PullResponse> for v3::PullResponse {
                 .map(|x| x.into_iter().map(v3::PathVector::from).collect()),
             tunnel: tunnel
                 .map(|x| x.into_iter().map(v3::TunnelOrigin::from).collect()),
-            // v2 has no multicast field.
             multicast: None,
         }
     }
@@ -55,8 +55,6 @@ impl From<v2::PullResponse> for v3::PullResponse {
 impl From<v3::PullResponse> for v2::PullResponse {
     fn from(value: v3::PullResponse) -> Self {
         // compilation barrier. if fields ever change, this destructure fails.
-        // The multicast field is not representable in the v2 form and is
-        // dropped outright.
         let v3::PullResponse {
             underlay,
             tunnel,
