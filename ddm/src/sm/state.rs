@@ -11,6 +11,7 @@ use super::{
     AdminEvent, DiscoveryEvent, Event, FsmState, PeerEvent, PeerIdentity,
     SmContext, SmError, StateMachine,
 };
+use crate::exchange::ExchangeError;
 use crate::{dbg, discovery, err, exchange, inf, wrn};
 use ddm_api_types::db::RouterKind;
 use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate, Update};
@@ -315,8 +316,21 @@ impl Exchange {
                 self.ctx.config.addr,
                 &self.ctx.rt,
             ) {
-                Ok(_) => break,
-                Err(e) => {
+                Ok(_)
+                | Err(
+                    ExchangeError::Http(_)
+                    | ExchangeError::SerdeJson(_)
+                    | ExchangeError::PullBodyIdleTimeout(_)
+                    | ExchangeError::PullTotalTimeout(_)
+                    | ExchangeError::PullBodyTooLarge { .. },
+                ) => break,
+                Err(
+                    e @ (ExchangeError::Io(_)
+                    | ExchangeError::Hyper(_)
+                    | ExchangeError::HyperClient(_)
+                    | ExchangeError::Timeout(_)
+                    | ExchangeError::PullHeaderTimeout(_)),
+                ) => {
                     wrn!(
                         self.log,
                         self.ctx.config.if_name,

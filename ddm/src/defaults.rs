@@ -9,6 +9,11 @@ pub const EXPIRE_THRESHOLD: Duration = Duration::from_millis(5000);
 pub const DISCOVERY_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const IP_ADDR_WAIT: Duration = Duration::from_millis(1000);
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(3000);
+pub const PULL_HEADER_TIMEOUT: Duration = Duration::from_millis(250);
+pub const PULL_BODY_IDLE_TIMEOUT: Duration = Duration::from_millis(3000);
+pub const PULL_TOTAL_TIMEOUT: Duration = Duration::from_millis(5000);
+pub const PULL_BODY_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const PULL_BODY_PREALLOC_BYTES: usize = 1024 * 1024;
 pub const EXCHANGE_PERIODIC_PULL_INTERVAL: Duration =
     Duration::from_millis(30000);
 pub const EXCHANGE_INITIAL_PULL_INTERVAL: Duration =

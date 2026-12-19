@@ -9,6 +9,10 @@
 
 use super::ExchangeError;
 use crate::db::Route;
+use crate::defaults::{
+    PULL_BODY_IDLE_TIMEOUT, PULL_BODY_MAX_BYTES, PULL_BODY_PREALLOC_BYTES,
+    PULL_HEADER_TIMEOUT, PULL_TOTAL_TIMEOUT,
+};
 use crate::discovery::Version;
 use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
 use crate::{err, inf, wrn};
@@ -26,7 +30,7 @@ use dropshot::RequestContext;
 use dropshot::TypedBody;
 use dropshot::{ApiDescriptionRegisterError, endpoint};
 use http_body_util::BodyExt;
-use hyper::body::Bytes;
+use hyper::body::{Body, Bytes, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use slog::{Logger, o};
@@ -95,6 +99,29 @@ pub(crate) fn withdraw_tunnel(
     send_update(ctx, config, update.into(), peer, rt, log)
 }
 
+/// Limits on a single pull from a peer.
+struct PullLimits {
+    /// Wait for the response headers.
+    header_timeout: Duration,
+    /// Wait between body frames. Each frame restarts it.
+    body_idle_timeout: Duration,
+    /// Wait for the whole pull, headers included.
+    total_timeout: Duration,
+    /// Largest body we buffer.
+    body_max_bytes: usize,
+}
+
+impl Default for PullLimits {
+    fn default() -> Self {
+        Self {
+            header_timeout: PULL_HEADER_TIMEOUT,
+            body_idle_timeout: PULL_BODY_IDLE_TIMEOUT,
+            total_timeout: PULL_TOTAL_TIMEOUT,
+            body_max_bytes: PULL_BODY_MAX_BYTES,
+        }
+    }
+}
+
 pub(crate) fn do_pull(
     ctx: &SmContext,
     addr: Ipv6Addr,
@@ -121,6 +148,7 @@ pub(crate) fn do_pull_v2(
     Ok(serde_json::from_slice(&body)?)
 }
 
+/// Fetch a pull response from `uri`.
 fn do_pull_common(
     uri: String,
     rt: &Arc<tokio::runtime::Handle>,
@@ -133,21 +161,73 @@ fn do_pull_common(
         .body(http_body_util::Empty::<Bytes>::new())
         .unwrap();
 
-    let resp = client.request(req);
-
-    // TODO: Add a counter for pull failures.
-    //
-    // Note that this will require not using ? or moving the entire clause
-    // into a separate function and then checking for an error return. See
+    // TODO: Add a counter for pull failures. See
     // https://github.com/oxidecomputer/maghemite/issues/1045
-    rt.block_on(async move {
-        let resp = timeout(Duration::from_millis(250), resp).await??;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ExchangeError::Http(status));
+    rt.block_on(fetch_pull_body(client.request(req), PullLimits::default()))
+}
+
+/// Read a pull response's headers and body.
+///
+/// This is generic over the response future's error, allowing tests to drive it
+/// with a `hyper::Error` from an in-memory connection.
+async fn fetch_pull_body<E>(
+    resp: impl Future<Output = Result<hyper::Response<Incoming>, E>>,
+    limits: PullLimits,
+) -> Result<Bytes, ExchangeError>
+where
+    ExchangeError: From<E>,
+{
+    let PullLimits {
+        header_timeout,
+        body_idle_timeout,
+        total_timeout,
+        body_max_bytes,
+    } = limits;
+    let fetch = async {
+        let resp = timeout(header_timeout, resp)
+            .await
+            .map_err(|_| ExchangeError::PullHeaderTimeout(header_timeout))??;
+        if !resp.status().is_success() {
+            return Err(ExchangeError::Http(resp.status()));
         }
-        Ok(resp.into_body().collect().await?.to_bytes())
-    })
+        let mut body = resp.into_body();
+        let content_length = body
+            .size_hint()
+            .exact()
+            .and_then(|len| usize::try_from(len).ok());
+        if let Some(len) = content_length.filter(|&len| len > body_max_bytes) {
+            return Err(ExchangeError::PullBodyTooLarge {
+                len,
+                limit: body_max_bytes,
+            });
+        }
+        // Content-Length comes from the peer. We preallocate at most
+        // `PULL_BODY_PREALLOC_BYTES`, as a peer could declare a body
+        // just under `body_max_bytes` and then never send it.
+        let mut buf = Vec::with_capacity(
+            content_length.unwrap_or(0).min(PULL_BODY_PREALLOC_BYTES),
+        );
+        while let Some(frame) = timeout(body_idle_timeout, body.frame())
+            .await
+            .map_err(|_| {
+            ExchangeError::PullBodyIdleTimeout(body_idle_timeout)
+        })? {
+            if let Ok(data) = frame?.into_data() {
+                let len = buf.len().saturating_add(data.len());
+                if len > body_max_bytes {
+                    return Err(ExchangeError::PullBodyTooLarge {
+                        len,
+                        limit: body_max_bytes,
+                    });
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        Ok(Bytes::from(buf))
+    };
+    timeout(total_timeout, fetch)
+        .await
+        .map_err(|_| ExchangeError::PullTotalTimeout(total_timeout))?
 }
 
 pub(crate) fn pull(
@@ -293,7 +373,7 @@ pub fn handler(
 
     let config = ConfigDropshot {
         bind_address: sa.into(),
-        default_request_body_max_bytes: 1024 * 1024, // 1 MB
+        default_request_body_max_bytes: 1024 * 1024, // 1 MiB
         ..Default::default()
     };
 
@@ -608,5 +688,230 @@ fn handle_underlay_update(
         None
     } else {
         Some(changes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExchangeError, PullLimits, fetch_pull_body};
+    use http_body_util::Empty;
+    use hyper::body::{Bytes, Incoming};
+    use hyper_util::rt::TokioIo;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::time::{Instant, advance, sleep};
+
+    const STALL_DURATION: Duration = Duration::from_secs(30);
+
+    async fn pull_from<F>(
+        server: impl FnOnce(DuplexStream) -> F,
+    ) -> impl Future<Output = Result<hyper::Response<Incoming>, hyper::Error>>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (client, srv) = duplex(64 * 1024);
+        tokio::spawn(server(srv));
+        let (mut send, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::get("/")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        async move { send.send_request(req).await }
+    }
+
+    async fn read_request(sock: &mut DuplexStream) {
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await.unwrap();
+    }
+
+    async fn stalled_body(mut sock: DuplexStream) {
+        read_request(&mut sock).await;
+        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n")
+            .await
+            .unwrap();
+        sock.write_all(&[b'{'; 512]).await.unwrap();
+        sleep(STALL_DURATION).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_response_times_out() {
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
+            sleep(STALL_DURATION).await;
+        })
+        .await;
+        let err = fetch_pull_body(resp, PullLimits::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExchangeError::PullHeaderTimeout(_)), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pull_body_progress_resets_idle_timeout() {
+        const CHUNKS: usize = 15;
+        const CHUNK: &[u8] = b"0123456789";
+        const IDLE: Duration = Duration::from_secs(1);
+
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
+            let len = CHUNKS * CHUNK.len();
+            sock.write_all(
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            for _ in 0..CHUNKS {
+                sleep(Duration::from_millis(100)).await;
+                sock.write_all(CHUNK).await.unwrap();
+            }
+        })
+        .await;
+        let limits = PullLimits {
+            body_idle_timeout: IDLE,
+            ..PullLimits::default()
+        };
+        let started = Instant::now();
+        let body = fetch_pull_body(resp, limits).await.unwrap();
+        assert_eq!(body.len(), CHUNKS * CHUNK.len());
+        assert!(started.elapsed() > IDLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_pull_hits_deadline() {
+        let limits = PullLimits::default();
+        let header_delay = limits.header_timeout / 2;
+        let total = limits.total_timeout;
+        let resp = pull_from(move |mut sock| async move {
+            read_request(&mut sock).await;
+            advance(header_delay).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n")
+                .await
+                .unwrap();
+            sleep(total / 2).await;
+            sock.write_all(b"x").await.unwrap();
+            sleep(STALL_DURATION).await;
+        })
+        .await;
+        let started = Instant::now();
+        let err = fetch_pull_body(resp, limits).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, ExchangeError::PullTotalTimeout(t) if t == total)
+        );
+        assert!(
+            (total..total + header_delay).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_pull_body_times_out() {
+        let resp = pull_from(stalled_body).await;
+        let err = fetch_pull_body(resp, PullLimits::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExchangeError::PullBodyIdleTimeout(_)),
+            "{err}"
+        );
+    }
+
+    async fn declared_body(mut sock: DuplexStream, content_length: String) {
+        read_request(&mut sock).await;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {content_length}\r\n\r\n"
+        );
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sleep(STALL_DURATION).await;
+    }
+
+    async fn chunked_body(mut sock: DuplexStream, len: usize) {
+        read_request(&mut sock).await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        for chunk in vec![b'{'; len].chunks(512) {
+            let size = format!("{:x}\r\n", chunk.len());
+            if sock.write_all(size.as_bytes()).await.is_err()
+                || sock.write_all(chunk).await.is_err()
+                || sock.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capped_pull_body_within_limit_succeeds() {
+        const LIMIT: usize = 1024;
+        const LEN: usize = LIMIT / 2;
+
+        let resp = pull_from(|mut sock| async move {
+            read_request(&mut sock).await;
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {LEN}\r\n\r\n");
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&[b'{'; LEN]).await.unwrap();
+        })
+        .await;
+        let limits = PullLimits {
+            body_max_bytes: LIMIT,
+            ..PullLimits::default()
+        };
+        let body = fetch_pull_body(resp, limits).await.unwrap();
+        assert_eq!(body.len(), LEN);
+    }
+
+    const OVERSIZED_LIMIT: usize = 1024;
+    const OVERSIZED_LEN: usize = 4 * OVERSIZED_LIMIT;
+
+    async fn assert_too_large(
+        resp: impl Future<Output = Result<hyper::Response<Incoming>, hyper::Error>>,
+    ) {
+        let limits = PullLimits {
+            body_max_bytes: OVERSIZED_LIMIT,
+            ..PullLimits::default()
+        };
+        let err = fetch_pull_body(resp, limits).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ExchangeError::PullBodyTooLarge {
+                    limit: OVERSIZED_LIMIT,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_declared_pull_body_fails() {
+        let resp =
+            pull_from(|sock| declared_body(sock, OVERSIZED_LEN.to_string()))
+                .await;
+        assert_too_large(resp).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_oversized_content_length_fails() {
+        let resp = pull_from(|sock| {
+            declared_body(sock, format!("{OVERSIZED_LEN}, {OVERSIZED_LEN}"))
+        })
+        .await;
+        assert_too_large(resp).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_chunked_pull_body_fails() {
+        let resp = pull_from(|sock| chunked_body(sock, OVERSIZED_LEN)).await;
+        assert_too_large(resp).await;
     }
 }

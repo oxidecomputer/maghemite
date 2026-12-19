@@ -50,4 +50,16 @@ pub enum ExchangeError {
 
     #[error("json error")]
     SerdeJson(#[from] serde_json::Error),
+
+    #[error("no pull response headers within {0:?}")]
+    PullHeaderTimeout(std::time::Duration),
+
+    #[error("pull response body stalled for {0:?}")]
+    PullBodyIdleTimeout(std::time::Duration),
+
+    #[error("pull response did not complete within {0:?}")]
+    PullTotalTimeout(std::time::Duration),
+
+    #[error("pull response body of at least {len} bytes exceeds {limit} bytes")]
+    PullBodyTooLarge { len: usize, limit: usize },
 }
