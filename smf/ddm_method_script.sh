@@ -6,8 +6,6 @@ set -o pipefail
 export RUST_LOG=info
 
 args=(
-    --admin-port "$(svcprop -c -p config/admin_port "${SMF_FMRI}")"
-    --admin-addr "$(svcprop -c -p config/admin_host "${SMF_FMRI}")"
     --kind "$(svcprop -c -p config/mode "${SMF_FMRI}")"
 )
 
