@@ -230,6 +230,9 @@ impl UnderlayUpdate {
     pub fn split(self) -> Option<(Self, Self)> {
         let Self { announce, withdraw } = self;
         match (announce.len(), withdraw.len()) {
+            // Updates with only one element cannot be split. We must return
+            // None in this case so that recursive functions perform the split
+            // do not recurse infinitely.
             (0, 0 | 1) | (1, 0) => None,
             (0, _) => {
                 let (a, b) = halve(withdraw);
@@ -255,6 +258,9 @@ impl TunnelUpdate {
     pub fn split(self) -> Option<(Self, Self)> {
         let Self { announce, withdraw } = self;
         match (announce.len(), withdraw.len()) {
+            // Updates with only one element cannot be split. We must return
+            // None in this case so that recursive functions perform the split
+            // do not recurse infinitely.
             (0, 0 | 1) | (1, 0) => None,
             (0, _) => {
                 let (a, b) = halve(withdraw);
@@ -422,6 +428,148 @@ mod test {
                 tunnel.withdraw,
                 entries(false).map(tunnel_origin).collect::<HashSet<_>>(),
             );
+        }
+    }
+
+    fn split_all(update: Update) -> Vec<Update> {
+        match update.clone().split() {
+            Some((a, b)) => {
+                let mut leaves = split_all(a);
+                leaves.extend(split_all(b));
+                leaves
+            }
+            None => vec![update],
+        }
+    }
+
+    #[test]
+    fn test_split_atomic() {
+        let pv = || HashSet::from([path_vector(0)]);
+        let origin = || HashSet::from([tunnel_origin(0)]);
+        assert!(Update::default().split().is_none());
+        assert!(UnderlayUpdate::default().split().is_none());
+        assert!(TunnelUpdate::default().split().is_none());
+        assert!(UnderlayUpdate::announce(pv()).split().is_none());
+        assert!(UnderlayUpdate::withdraw(pv()).split().is_none());
+        assert!(TunnelUpdate::announce(origin()).split().is_none());
+        assert!(TunnelUpdate::withdraw(origin()).split().is_none());
+        assert!(
+            Update::from(UnderlayUpdate::announce(pv()))
+                .split()
+                .is_none()
+        );
+        assert!(
+            Update::from(TunnelUpdate::withdraw(origin()))
+                .split()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_split_announce_before_withdraw() {
+        let (a, b) = UnderlayUpdate {
+            announce: HashSet::from([path_vector(0)]),
+            withdraw: HashSet::from([path_vector(1)]),
+        }
+        .split()
+        .unwrap();
+        assert_eq!(a.announce, HashSet::from([path_vector(0)]));
+        assert!(a.withdraw.is_empty());
+        assert!(b.announce.is_empty());
+        assert_eq!(b.withdraw, HashSet::from([path_vector(1)]));
+
+        let (a, b) = TunnelUpdate {
+            announce: HashSet::from([tunnel_origin(0)]),
+            withdraw: HashSet::from([tunnel_origin(1)]),
+        }
+        .split()
+        .unwrap();
+        assert_eq!(a.announce, HashSet::from([tunnel_origin(0)]));
+        assert!(a.withdraw.is_empty());
+        assert!(b.announce.is_empty());
+        assert_eq!(b.withdraw, HashSet::from([tunnel_origin(1)]));
+    }
+
+    #[test]
+    fn test_split_underlay_and_tunnel() {
+        let (a, b) = change(0, true).split().unwrap();
+        assert!(a.tunnel.is_none());
+        assert_eq!(
+            a.underlay.unwrap().announce,
+            HashSet::from([path_vector(0)])
+        );
+        assert!(b.underlay.is_none());
+        assert_eq!(
+            b.tunnel.unwrap().announce,
+            HashSet::from([tunnel_origin(0)])
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_split_all_atomic_ordered_complete(
+            underlay in proptest::option::of((
+                proptest::collection::hash_set(0..64usize, 0..32),
+                proptest::collection::hash_set(0..64usize, 0..32),
+            )),
+            tunnel in proptest::option::of((
+                proptest::collection::hash_set(0..64usize, 0..32),
+                proptest::collection::hash_set(0..64usize, 0..32),
+            )),
+        ) {
+            let update = Update {
+                underlay: underlay.map(|(a, w)| UnderlayUpdate {
+                    announce: a.into_iter().map(path_vector).collect(),
+                    withdraw: w.into_iter().map(path_vector).collect(),
+                }),
+                tunnel: tunnel.map(|(a, w)| TunnelUpdate {
+                    announce: a.into_iter().map(tunnel_origin).collect(),
+                    withdraw: w.into_iter().map(tunnel_origin).collect(),
+                }),
+            };
+
+            let mut underlay_seq = Vec::new();
+            let mut tunnel_seq = Vec::new();
+            for leaf in split_all(update.clone()) {
+                proptest::prop_assert!(
+                    leaf.underlay.is_none() || leaf.tunnel.is_none()
+                );
+                if let Some(u) = leaf.underlay {
+                    proptest::prop_assert!(u.announce.len() + u.withdraw.len() <= 1);
+                    underlay_seq.extend(u.announce.into_iter().map(|x| (true, x)));
+                    underlay_seq.extend(u.withdraw.into_iter().map(|x| (false, x)));
+                }
+                if let Some(t) = leaf.tunnel {
+                    proptest::prop_assert!(t.announce.len() + t.withdraw.len() <= 1);
+                    tunnel_seq.extend(t.announce.into_iter().map(|x| (true, x)));
+                    tunnel_seq.extend(t.withdraw.into_iter().map(|x| (false, x)));
+                }
+            }
+
+            proptest::prop_assert!(underlay_seq.is_sorted_by_key(|(a, _)| !*a));
+            proptest::prop_assert!(tunnel_seq.is_sorted_by_key(|(a, _)| !*a));
+
+            let underlay = update.underlay.unwrap_or_default();
+            let collect = |announced: bool| {
+                underlay_seq
+                    .iter()
+                    .filter(|(a, _)| *a == announced)
+                    .map(|(_, x)| x.clone())
+                    .collect::<HashSet<_>>()
+            };
+            proptest::prop_assert_eq!(collect(true), underlay.announce);
+            proptest::prop_assert_eq!(collect(false), underlay.withdraw);
+
+            let tunnel = update.tunnel.unwrap_or_default();
+            let collect = |announced: bool| {
+                tunnel_seq
+                    .iter()
+                    .filter(|(a, _)| *a == announced)
+                    .map(|(_, x)| *x)
+                    .collect::<HashSet<_>>()
+            };
+            proptest::prop_assert_eq!(collect(true), tunnel.announce);
+            proptest::prop_assert_eq!(collect(false), tunnel.withdraw);
         }
     }
 }

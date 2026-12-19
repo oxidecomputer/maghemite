@@ -792,11 +792,10 @@ async fn run_trio_tests(
         .collect();
     s1.advertise_prefixes(&many).await?;
     wait_for_eq!(prefix_count(&t1).await?, 18);
-    sleep(Duration::from_secs(1));
-    wait_for_eq!(peer_count(&t1).await?, 2);
-    wait_for_eq!(prefix_count(&s1).await?, 1);
+    wait_for_eq!(prefix_count(&s2).await?, 17);
     s1.withdraw_prefixes(&many).await?;
     wait_for_eq!(prefix_count(&t1).await?, 2);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
 
     println_nopipe!("large advertise and withdraw passed");
 
@@ -805,11 +804,10 @@ async fn run_trio_tests(
         .collect();
     s1.advertise_prefixes(&many).await?;
     wait_for_eq!(prefix_count(&t1).await?, 1026);
-    sleep(Duration::from_secs(1));
-    wait_for_eq!(peer_count(&t1).await?, 2);
-    wait_for_eq!(prefix_count(&s1).await?, 1);
+    wait_for_eq!(prefix_count(&s2).await?, 1025);
     s1.withdraw_prefixes(&many).await?;
     wait_for_eq!(prefix_count(&t1).await?, 2);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
 
     println_nopipe!("extra large advertise and withdraw passed");
 

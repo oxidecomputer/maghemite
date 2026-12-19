@@ -11,7 +11,7 @@ use super::ExchangeError;
 use crate::db::Route;
 use crate::discovery::Version;
 use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
-use crate::{err, inf, wrn};
+use crate::{dbg, err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
 use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
@@ -196,16 +196,24 @@ fn send_update(
     // If the payload is greater than the max push size, split it in two and
     // recurse. There is technically a case where `update.split()` can return
     // `None` when there is only 1 announcement or 1 withdraw and the update
-    // cannot be split. In this case there is nothing we can really do, but it
-    // also should not happen in practice. It would require a single
-    // announcement or withdraw to be over the max push limit. Versions of ddm
-    // prior to pending message aggregation and update splitting would also fail
-    // to deliver such updates.
-    if payload.len() > max_push_body(peer.version)
-        && let Some((a, b)) = update.split()
-    {
-        send_update(ctx, config.clone(), a, peer, rt.clone(), log.clone())?;
-        return send_update(ctx, config, b, peer, rt, log);
+    // cannot be split. In this case the update will be sent anyway, but it also
+    // should not happen in practice. It would require a single announcement or
+    // withdraw to be over the max push limit. Versions of ddm prior to pending
+    // message aggregation and update splitting would also fail to deliver such
+    // updates.
+    if payload.len() > max_push_body(peer.version) {
+        dbg!(
+            log,
+            ctx.config.if_name,
+            "update is oversized ({} bytes), splitting",
+            payload.len(),
+        );
+        if let Some((a, b)) = update.split() {
+            send_update(ctx, config.clone(), a, peer, rt.clone(), log.clone())?;
+            return send_update(ctx, config, b, peer, rt, log);
+        } else {
+            err!(log, ctx.config.if_name, "update is unsplittable: {payload}");
+        }
     }
 
     // Send the update
