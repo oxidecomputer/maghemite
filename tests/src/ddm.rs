@@ -787,6 +787,30 @@ async fn run_trio_tests(
 
     println_nopipe!("advertise from two passed");
 
+    let many: Vec<Ipv6Net> = (0..16u16)
+        .map(|i| format!("fd00:1233:{i:x}::/64").parse().unwrap())
+        .collect();
+    s1.advertise_prefixes(&many).await?;
+    wait_for_eq!(prefix_count(&t1).await?, 18);
+    wait_for_eq!(prefix_count(&s2).await?, 17);
+    s1.withdraw_prefixes(&many).await?;
+    wait_for_eq!(prefix_count(&t1).await?, 2);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
+
+    println_nopipe!("large advertise and withdraw passed");
+
+    let many: Vec<Ipv6Net> = (0..1024u16)
+        .map(|i| format!("fd00:1233:{i:x}::/64").parse().unwrap())
+        .collect();
+    s1.advertise_prefixes(&many).await?;
+    wait_for_eq!(prefix_count(&t1).await?, 1026);
+    wait_for_eq!(prefix_count(&s2).await?, 1025);
+    s1.withdraw_prefixes(&many).await?;
+    wait_for_eq!(prefix_count(&t1).await?, 2);
+    wait_for_eq!(prefix_count(&s2).await?, 1);
+
+    println_nopipe!("extra large advertise and withdraw passed");
+
     retry_cmd!(zs1.zexec("ping fd00:2::1"), 1, 10);
     retry_cmd!(zs2.zexec("ping fd00:1::1"), 1, 10);
 
