@@ -130,7 +130,7 @@ toml = "1.1"
 toml_edit = "0.25"
 http = "1.5.0"
 http-body-util = "0.1"
-rand = "0.10.4"
+rand = "0.10.5"
 backoff = "0.4"
 chrono = { version = "0.4.46", features = ["serde"] }
 oxide-tokio-rt = "0.1.6"
