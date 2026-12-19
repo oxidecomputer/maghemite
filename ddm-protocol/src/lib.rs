@@ -4,9 +4,9 @@
 
 //! Protocol types for DDM.
 //!
-//! DDM v2 exchanges underlay and tunnel routes. V3 contains these sections too,
-//! but appended with an optional multicast section. Conversion to v2 drops the
-//! multicast section from both updates and pull responses.
+//! Both DDM v2 and v3 exchange underlay and tunnel routes. The `multicast`
+//! section in v3 updates and pull responses is optional and we omit it
+//! when converting to v2.
 
 use oxnet::{IpNet, Ipv4Net, Ipv6Net};
 

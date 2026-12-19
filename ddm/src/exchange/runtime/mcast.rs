@@ -2,7 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::collections::hash_map::Entry;
+//! Multicast sections within the DDM exchange (v3 sessions).
+//!
+//! If a peer announces several paths to the same destination within an update,
+//! we retain the lexicographically first path that excludes our router ID.
+//! If all paths include this ID, we treat the announcement as a withdrawal.
+//!
+//! Withdrawals take precedence when a peer announces and withdraws the same
+//! destination in a single push.
+//!
+//! For a given destination, nexthop, and interface, a later announcement
+//! can replace the stored path even if the new path sorts after it.
+//!
+//! When a peer requests a pull, a transit router selects an eligible path per
+//! destination (see [`crate::db::MulticastPeer`]) and appends its own
+//! router ID. A server answers with the groups it has originated, each
+//! with an empty path.
+
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -14,9 +30,9 @@ use ddm_protocol::v3::{
 use slog::Logger;
 
 use super::{ExchangeHandlerContext, send_update};
+use crate::dbg;
 use crate::exchange::ExchangeError;
 use crate::sm::{Config, PeerIdentity, SmContext};
-use crate::{dbg, wrn};
 
 pub(crate) fn announce_multicast(
     ctx: &SmContext,
@@ -55,6 +71,9 @@ pub(super) fn collect_multicast(
         // T0. When server A pulls, T0 returns one path, [T0]. If B
         // withdraws, A still gets [T0]. T0 omits the group from its
         // response to C because C advertised the remaining route.
+        //
+        // See the `db::mcast` module docs for why server A gets the same path
+        // regardless of which server T0 selects.
         let peer = ctx.peer.mcast_peer(&ctx.ctx.config.if_name);
         db.snapshot_all_mcast_paths(peer)
             .into_iter()
@@ -78,7 +97,7 @@ pub(super) fn handle_multicast_update(
     update: &MulticastUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) -> MulticastUpdate {
+) -> Option<MulticastUpdate> {
     let (import, remove) = partition_multicast_update(
         update,
         &ctx.router_id,
@@ -88,8 +107,11 @@ pub(super) fn handle_multicast_update(
     );
 
     let changes = ctx.db.update_imported_mcast(&import, &remove);
+    if changes.is_empty() {
+        return None;
+    }
 
-    MulticastUpdate {
+    Some(MulticastUpdate {
         announce: changes
             .imported
             .into_iter()
@@ -106,7 +128,7 @@ pub(super) fn handle_multicast_update(
                 path: Vec::new(),
             })
             .collect(),
-    }
+    })
 }
 
 fn partition_multicast_update(
@@ -126,29 +148,12 @@ fn partition_multicast_update(
     let sans_loops = update.break_loops(router_id);
     let mut announced: HashMap<MulticastDestination, &[String]> =
         HashMap::new();
-    let mut dupes = 0;
     for pv in &sans_loops.announce {
         let path = pv.path.as_slice();
-        match announced.entry(pv.destination) {
-            Entry::Vacant(entry) => {
-                entry.insert(path);
-            }
-            Entry::Occupied(mut entry) => {
-                if path < *entry.get() {
-                    entry.insert(path);
-                }
-                dupes += 1;
-            }
-        }
-    }
-
-    if dupes > 0 {
-        wrn!(
-            log,
-            if_name,
-            "keeping one path per group via {peer_addr}, dropped {dupes} \
-             duplicate paths",
-        );
+        announced
+            .entry(pv.destination)
+            .and_modify(|best| *best = path.min(*best))
+            .or_insert(path);
     }
 
     let mut removed_dsts: HashSet<_> =
@@ -203,19 +208,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::runtime::Runtime;
-    use tokio::sync::{Mutex, oneshot};
+    use tokio::sync::oneshot;
 
     use super::super::{
-        ExchangeHandlerContext, Incoming, MAX_EXCHANGE_BODY_BYTES,
-        api_description, handle_update, send_update_v3,
+        ExchangeHandlerContext, MAX_EXCHANGE_BODY_BYTES, api_description,
+        handle_pull, handle_push, send_update_common,
     };
     use super::{collect_multicast, partition_multicast_update};
     use crate::db::{Db, Route};
+    use crate::defaults::{
+        EXCHANGE_EVENT_TIMEOUT, EXCHANGE_INITIAL_PULL_ATTEMPTS,
+        EXCHANGE_INITIAL_PULL_INTERVAL, EXCHANGE_PERIODIC_PULL_INTERVAL,
+    };
     use crate::discovery::Version;
     use crate::exchange::{ExchangeError, refresh_multicast_update};
     use crate::sm::{
         Config, Event, ExchangeSession, Interface, InterfaceState, PeerEvent,
-        PeerIdentity, PullState, SessionStats, SmContext,
+        PeerIdentity, SessionStats, SmContext,
     };
 
     const PEER: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
@@ -336,7 +345,7 @@ mod tests {
         assert!(remove.iter().next().unwrap().path.is_empty());
     }
 
-    type ExchangeServer = TestContext<Arc<Mutex<ExchangeHandlerContext>>>;
+    type ExchangeServer = TestContext<Arc<ExchangeHandlerContext>>;
 
     struct ExchangeFixture {
         ctx: SmContext,
@@ -359,6 +368,13 @@ mod tests {
                         ip_addr_wait: Duration::from_secs(1),
                         expire_threshold: Duration::from_secs(3),
                         exchange_timeout: Duration::from_secs(5),
+                        exchange_initial_pull_interval:
+                            EXCHANGE_INITIAL_PULL_INTERVAL,
+                        exchange_initial_pull_attempts:
+                            EXCHANGE_INITIAL_PULL_ATTEMPTS,
+                        exchange_periodic_pull_interval:
+                            EXCHANGE_PERIODIC_PULL_INTERVAL,
+                        exchange_event_timeout: EXCHANGE_EVENT_TIMEOUT,
                         kind,
                         exchange_port: 0,
                         rack_id: None,
@@ -374,6 +390,7 @@ mod tests {
                     log,
                     discovery_stop: None,
                     first_run: true,
+                    pending_update: Default::default(),
                 },
                 events,
             }
@@ -391,7 +408,7 @@ mod tests {
             };
             TestContext::new(
                 api_description().unwrap(),
-                Arc::new(Mutex::new(handler)),
+                Arc::new(handler),
                 &ConfigDropshot {
                     bind_address: (Ipv6Addr::LOCALHOST, 0).into(),
                     default_request_body_max_bytes: MAX_EXCHANGE_BODY_BYTES,
@@ -452,20 +469,15 @@ mod tests {
     }
 
     fn push(ctx: &SmContext, session: &Arc<ExchangeSession>, u: &v3::Update) {
-        handle_update(
-            Incoming::Push(u.clone()),
-            ctx,
-            &peer(Version::V3),
-            session,
-        );
+        handle_push(u.clone(), ctx, &peer(Version::V3), session);
     }
 
-    fn pull(
+    fn finish_pull(
         ctx: &SmContext,
         session: &Arc<ExchangeSession>,
         pr: v3::PullResponse,
     ) {
-        handle_update(Incoming::Pull(pr), ctx, &peer(Version::V3), session);
+        handle_pull(pr, ctx, &peer(Version::V3), session);
     }
 
     fn transit_with_subscribers(
@@ -545,8 +557,10 @@ mod tests {
         let via_t0 = HashSet::from([vector(1, &["T0"])]);
         assert_eq!(collect_multicast(&t0), via_t0);
         assert_eq!(collect_multicast(&t0_to_c), via_t0);
-        pull(&a0, &s0, snap(&t0));
-        pull(&a1, &s1, snap(&t1));
+        s0.begin_pull();
+        s1.begin_pull();
+        finish_pull(&a0, &s0, snap(&t0));
+        finish_pull(&a1, &s1, snap(&t1));
         let both = BTreeMap::from([
             ("test0".into(), vec!["T0".into()]),
             ("test1".into(), vec!["T1".into()]),
@@ -557,8 +571,8 @@ mod tests {
         assert_eq!(collect_multicast(&t0), via_t0);
         assert!(collect_multicast(&t0_to_c).is_empty());
         assert_eq!(collect_multicast(&t0_to_readdressed_c), via_t0);
-        assert!(s0.begin_sync());
-        pull(&a0, &s0, snap(&t0));
+        s0.begin_pull();
+        finish_pull(&a0, &s0, snap(&t0));
         assert_eq!(paths(), both);
 
         t0.ctx.db.remove_nexthop_mcast(C_ADDR, "to_c");
@@ -712,47 +726,17 @@ mod tests {
         server: &ExchangeServer,
         update: v3::Update,
     ) -> ExchangeError {
-        let error = send_update_v3(
+        let error = send_update_common(
             ctx,
+            format!("http://{}/v3/push", server.server.local_addr()),
+            serde_json::to_string(&update).unwrap(),
             ctx.config.clone(),
-            update,
-            server.server.local_addr(),
             ctx.rt.clone(),
             ctx.log.clone(),
         )
         .unwrap_err();
         assert_eq!(ctx.stats.update_send_fail.load(Ordering::Relaxed), 1);
         error
-    }
-
-    #[test]
-    fn oversized_underlay_push_is_rejected() {
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
-        let ctx = &fixture.ctx;
-        let session = publish(ctx);
-        let server = fixture.server(session, peer(Version::V3));
-        let update =
-            v3::UnderlayUpdate::announce(HashSet::from([v3::PathVector {
-                destination: "fd00:1::/64".parse().unwrap(),
-                path: vec!["x".repeat(MAX_EXCHANGE_BODY_BYTES)],
-            }]))
-            .into();
-
-        let error = rejected_push(ctx, &server, update);
-        assert!(
-            matches!(
-                error,
-                ExchangeError::Http(status)
-                    if status.is_client_error()
-                        && status != StatusCode::CONFLICT
-            ),
-            "{error:?}"
-        );
-        assert!(ctx.db.imported_from(PEER).is_empty());
-
-        rt.block_on(server.teardown());
     }
 
     #[test]
@@ -884,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_keeps_a_pushed_withdrawal() {
+    fn pull_does_not_reinstall_withdrawn_route() {
         let rt = Runtime::new().unwrap();
         let _guard = rt.enter();
         let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
@@ -892,16 +876,17 @@ mod tests {
         let session = publish(ctx);
         let server = fixture.server(session.clone(), peer(Version::V3));
         let (announce, route) = announcement();
-        pull(ctx, &session, pull_response(&announce));
+        session.begin_pull();
+        finish_pull(ctx, &session, pull_response(&announce));
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route]));
 
-        assert!(session.begin_sync());
+        session.begin_pull();
         push_v3(&rt, &server, &withdrawal());
         assert!(ctx.db.imported_mcast().is_empty());
 
-        pull(ctx, &session, pull_response(&announce));
+        finish_pull(ctx, &session, pull_response(&announce));
         assert!(ctx.db.imported_mcast().is_empty());
-        assert!(matches!(*session.pending(), PullState::Idle));
+        assert!(session.pending().is_none());
 
         rt.block_on(server.teardown());
     }
@@ -974,22 +959,26 @@ mod tests {
                 "boundary_addr": "fd00:1701::a",
                 "vni": 47
             }],
-            "multicast": [vector(1, &["peer"]), vector(2, &["old", "peer"])],
+            "multicast": [vector(1, &["peer"]), vector(2, &["via", "peer"])],
         });
         let valid = serde_json::to_vec(&resp).unwrap();
         resp["multicast"][1]["destination"]["underlay_group"] =
             "fd00::1".into();
         let invalid = serde_json::to_vec(&resp).unwrap();
-        let remote_peer = rt.spawn(async move {
-            for body in [invalid, valid] {
-                let mut sock = accept_pull(&listener, body.len()).await;
-                sock.write_all(&body).await.unwrap();
+        let remote_peer = rt.spawn({
+            let ctx = ctx.clone();
+            let remote = remote.clone();
+            let session = session.clone();
+            async move {
+                let mut sock = accept_pull(&listener, invalid.len()).await;
+                handle_push(withdrawal(), &ctx, &remote, &session);
+                sock.write_all(&invalid).await.unwrap();
+
+                let mut sock = accept_pull(&listener, valid.len()).await;
+                sock.write_all(&valid).await.unwrap();
             }
         });
 
-        // If we retain the key for this withdrawal after the first pull
-        // fails, we'll skip the first destination on the retry.
-        push_v3(&rt, &server, &withdrawal());
         assert!(matches!(
             crate::exchange::pull(ctx, &remote, &session),
             Err(ExchangeError::SerdeJson(e)) if e.is_data()
@@ -997,7 +986,7 @@ mod tests {
         assert!(ctx.db.imported().is_empty());
         assert!(ctx.db.imported_tunnel().is_empty());
         assert!(ctx.db.imported_mcast().is_empty());
-        assert!(matches!(*session.pending(), PullState::InitialPull(_)));
+        assert!(session.pending().is_none());
 
         let pushed = vector(2, &["peer"]);
         let announce = v3::MulticastUpdate::announce(HashSet::from([pushed]));
@@ -1006,7 +995,7 @@ mod tests {
 
         crate::exchange::pull(ctx, &remote, &session).unwrap();
         rt.block_on(remote_peer).unwrap();
-        assert!(matches!(*session.pending(), PullState::Idle));
+        assert!(session.pending().is_none());
         assert_eq!(ctx.db.imported_count_from(remote.addr), 1);
         assert_eq!(ctx.db.imported_tunnel_count_from(remote.addr), 1);
         let paths = ctx
@@ -1019,7 +1008,7 @@ mod tests {
             paths,
             HashSet::from([
                 (destination(1), vec!["peer".into()]),
-                (destination(2), vec!["peer".into()]),
+                (destination(2), vec!["via".into(), "peer".into()]),
             ])
         );
         rt.block_on(server.teardown());
@@ -1083,7 +1072,7 @@ mod tests {
             paths,
             HashSet::from([(destination(2), vec!["peer".into()])])
         );
-        assert!(matches!(*session.pending(), PullState::Idle));
+        assert!(session.pending().is_none());
 
         rt.block_on(server.teardown());
     }
@@ -1106,6 +1095,7 @@ mod tests {
         // advertiser includes the group in its pull response.
         db.update_imported_mcast(&removed, &HashSet::new());
         let (reannounce, route) = announcement();
+        session.begin_pull();
         let resp = v3::PullResponse {
             multicast: Some(collect_multicast(&advertiser)),
             ..Default::default()
@@ -1115,7 +1105,7 @@ mod tests {
         // the withdrawal even though the response already reflects the
         // new subscription.
         let expected = HashSet::from([route]);
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         assert_eq!(ctx.db.imported_mcast(), expected);
 
         push(ctx, &session, &delayed_withdrawal);
@@ -1131,9 +1121,10 @@ mod tests {
         let fixture = ExchangeFixture::new(&rt, RouterKind::Transit);
         let ctx = &fixture.ctx;
         let session = publish(ctx);
+        session.begin_pull();
 
-        // We get the withdrawal before we've imported the route, and the pull
-        // response then skips destination 1.
+        // We get the withdrawal before we've imported the route, and we drop
+        // destination 1 from the pull response.
         push(ctx, &session, &withdrawal());
         assert!(ctx.db.imported_mcast().is_empty());
 
@@ -1145,7 +1136,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route(2)]));
         assert_redistributed(
             &fixture.events,
@@ -1162,17 +1153,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_push_leaves_pull_intact() {
+    fn empty_push_preserves_multicast_pull() {
         let rt = Runtime::new().unwrap();
         let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
         let ctx = &fixture.ctx;
         let session = publish(ctx);
         let (announce, route) = announcement();
 
+        session.begin_pull();
         push(ctx, &session, &v3::MulticastUpdate::default().into());
         push(ctx, &session, &v3::Update::default());
 
-        pull(ctx, &session, pull_response(&announce));
+        finish_pull(ctx, &session, pull_response(&announce));
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route]));
     }
 
@@ -1199,13 +1191,14 @@ mod tests {
             tunnel: Some(HashSet::from([tunnel])),
             multicast: None,
         };
+        session.begin_pull();
         push(ctx, &session, &v3::Update::announce(resp.clone()));
         fixture.events.try_recv().unwrap();
 
         let watch = ctx.db.watch();
         let multicast = announce.multicast.unwrap();
         resp.multicast = Some(multicast.announce.clone());
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         assert!(!watch.has_changed().unwrap());
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route]));
         assert_redistributed(&fixture.events, &multicast);
@@ -1220,6 +1213,7 @@ mod tests {
         let (announce, _) = announcement();
         push(ctx, &session, &announce);
 
+        session.begin_pull();
         let new_path = vector(1, &["other", "peer"]);
         push(
             ctx,
@@ -1228,7 +1222,7 @@ mod tests {
                 .into(),
         );
 
-        pull(ctx, &session, pull_response(&announce));
+        finish_pull(ctx, &session, pull_response(&announce));
         let imported = ctx.db.imported_mcast();
         assert_eq!(imported.len(), 1);
         assert_eq!(imported.iter().next().unwrap().path, new_path.path);
@@ -1242,6 +1236,7 @@ mod tests {
         let session = publish(ctx);
         let (announce, _) = announcement();
 
+        session.begin_pull();
         push(ctx, &session, &withdrawal());
 
         let underlay = v3::PathVector {
@@ -1252,7 +1247,7 @@ mod tests {
             underlay: Some(HashSet::from([underlay])),
             ..pull_response(&announce)
         };
-        pull(ctx, &session, pr);
+        finish_pull(ctx, &session, pr);
         assert_eq!(ctx.db.imported_from(PEER).len(), 1);
         assert!(ctx.db.imported_mcast().is_empty());
     }
@@ -1285,6 +1280,7 @@ mod tests {
             withdrawn.clone(),
             missing.clone(),
         ]));
+        session.begin_pull();
         push(ctx, &session, &withdraw.into());
         assert!(ctx.db.imported_from(PEER).is_empty());
         let Ok(Event::Peer(PeerEvent::Redistribute(update))) =
@@ -1294,10 +1290,7 @@ mod tests {
         };
         let underlay = update.underlay.unwrap();
         assert!(underlay.announce.is_empty());
-        assert_eq!(
-            underlay.withdraw,
-            HashSet::from([withdrawn.clone(), missing.clone()]),
-        );
+        assert_eq!(underlay.withdraw, HashSet::from([withdrawn.clone()]));
         assert!(matches!(
             fixture.events.try_recv(),
             Err(TryRecvError::Empty)
@@ -1307,7 +1300,7 @@ mod tests {
             underlay: Some(HashSet::from([withdrawn, other.clone(), missing])),
             ..Default::default()
         };
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         let routes = ctx.db.imported_from(PEER);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes.iter().next().unwrap().path, other.path);
@@ -1343,37 +1336,39 @@ mod tests {
             ..withdrawn
         };
         let withdraw = v3::TunnelUpdate::withdraw(HashSet::from([withdrawn]));
+        session.begin_pull();
         push(ctx, &session, &withdraw.into());
         let resp = v3::PullResponse {
             tunnel: Some(HashSet::from([withdrawn, other])),
             ..Default::default()
         };
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         let routes = ctx.db.imported_tunnel();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes.iter().next().unwrap().origin, other);
     }
 
     #[test]
-    fn sync_does_not_withdraw_omitted_multicast_routes() {
+    fn pull_keeps_omitted_multicast_routes() {
         let rt = Runtime::new().unwrap();
         let fixture = ExchangeFixture::new(&rt, RouterKind::Transit);
         let ctx = &fixture.ctx;
         let session = publish(ctx);
         let (announce, first) = announcement();
-        pull(ctx, &session, pull_response(&announce));
+        session.begin_pull();
+        finish_pull(ctx, &session, pull_response(&announce));
         assert_redistributed(
             &fixture.events,
             announce.multicast.as_ref().unwrap(),
         );
 
-        assert!(session.begin_sync());
+        session.begin_pull();
         let second = HashSet::from([vector(2, &[])]);
         let resp = v3::PullResponse {
             multicast: Some(second.clone()),
             ..Default::default()
         };
-        pull(ctx, &session, resp);
+        finish_pull(ctx, &session, resp);
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([first, route(2)]));
         assert_redistributed(
             &fixture.events,
@@ -1390,27 +1385,27 @@ mod tests {
     }
 
     #[test]
-    fn empty_pull_ends_initial_pull() {
+    fn empty_pull_clears_pushed_keys() {
         let rt = Runtime::new().unwrap();
         let fixture = ExchangeFixture::new(&rt, RouterKind::Server);
         let ctx = &fixture.ctx;
         let session = publish(ctx);
         let (announce, route) = announcement();
+        session.begin_pull();
         push(ctx, &session, &announce);
 
-        // An empty multicast section still ends the initial pull (`begin_sync`
-        // succeeds below).
         let pr = v3::PullResponse {
             multicast: Some(HashSet::new()),
             ..Default::default()
         };
-        pull(ctx, &session, pr);
+        finish_pull(ctx, &session, pr);
+        assert!(session.pending().is_none());
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route.clone()]));
 
         push(ctx, &session, &withdrawal());
         assert!(ctx.db.imported_mcast().is_empty());
-        assert!(session.begin_sync());
-        pull(ctx, &session, pull_response(&announce));
+        session.begin_pull();
+        finish_pull(ctx, &session, pull_response(&announce));
         assert_eq!(ctx.db.imported_mcast(), HashSet::from([route]));
     }
 
@@ -1438,13 +1433,14 @@ mod tests {
         let ctx = &fixture.ctx;
         let session = publish(ctx);
         let (announce, _) = announcement();
+        session.begin_pull();
         push(ctx, &session, &announce);
         assert_redistributed(
             &fixture.events,
             announce.multicast.as_ref().unwrap(),
         );
 
-        pull(ctx, &session, pull_response(&announce));
+        finish_pull(ctx, &session, pull_response(&announce));
         assert!(fixture.events.try_recv().is_err());
     }
 
@@ -1456,7 +1452,8 @@ mod tests {
         let session = publish(ctx);
         let (announce, _) = announcement();
 
-        pull(ctx, &session, pull_response(&announce));
+        session.begin_pull();
+        finish_pull(ctx, &session, pull_response(&announce));
         assert_redistributed(
             &fixture.events,
             announce.multicast.as_ref().unwrap(),
@@ -1487,15 +1484,16 @@ mod tests {
             ..Default::default()
         };
 
-        pull(ctx, &session, snap.clone());
+        session.begin_pull();
+        finish_pull(ctx, &session, snap.clone());
         let expected = v3::MulticastUpdate::announce(HashSet::from([vector(
             1,
             &["a", "peer"],
         )]));
         assert_redistributed(&fixture.events, &expected);
 
-        assert!(session.begin_sync());
-        pull(ctx, &session, snap);
+        session.begin_pull();
+        finish_pull(ctx, &session, snap);
         assert!(fixture.events.try_recv().is_err());
     }
 

@@ -5,10 +5,7 @@ set -o pipefail
 
 export RUST_LOG=info
 
-args=(
-    --admin-port "$(svcprop -c -p config/admin_port "${SMF_FMRI}")"
-    --admin-addr "$(svcprop -c -p config/admin_host "${SMF_FMRI}")"
-)
+args=()
 
 val=$(svcprop -c -p config/rack_uuid "${SMF_FMRI}")
 if [[ "$val" != 'unknown' ]]; then

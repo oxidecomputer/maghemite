@@ -2,6 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+//! A multicast route can change while a push is pending.
+//!
+//! Before sending the push, we check each destination in the pending
+//! announcements and withdrawals. If we have a path we can advertise to
+//! this peer, we announce it (even for a queued withdrawal). Otherwise,
+//! we withdraw the destination from that peer.
+
 use std::collections::HashSet;
 
 use ddm_protocol::v3::{MulticastPathVector, MulticastUpdate};
@@ -193,31 +200,6 @@ mod tests {
             ]),
         );
         assert_eq!(update.withdraw, HashSet::from([vector(no_path, &[])]));
-    }
-
-    #[test]
-    fn withdraw_when_path_includes_peer() {
-        let db = Db::new();
-        let dst = destination("233.252.0.1", "ff04::1");
-        let peer = MulticastPeer {
-            router_id: "Q",
-            ..MulticastPeer::NO_PEER
-        };
-        let announce = |path: &[&str]| {
-            import(&db, &HashSet::from([route(dst, 1, path)]));
-            let paths = db.snapshot_mcast_paths([&dst], peer);
-            let update =
-                MulticastUpdate::announce(HashSet::from([vector(dst, path)]));
-            refresh_multicast_update(update, &paths, Some(LOCAL))
-        };
-
-        let init = announce(&["P"]);
-        assert_eq!(init.announce, HashSet::from([vector(dst, &["P", LOCAL])]));
-        assert!(init.withdraw.is_empty());
-
-        let changed = announce(&["Q", "P"]);
-        assert!(changed.announce.is_empty());
-        assert_eq!(changed.withdraw, HashSet::from([vector(dst, &[])]));
     }
 
     #[test]

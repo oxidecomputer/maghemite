@@ -8,6 +8,9 @@ use crate::latest::db::MulticastRoute;
 use crate::latest::net::MulticastDestination;
 
 impl MulticastRoute {
+    // A peer can announce a new path to the same destination on the same
+    // link. We treat this as a change to the existing route (hence
+    // `PartialEq` and `Hash` ignore `path`).
     fn identity(&self) -> (&MulticastDestination, &Ipv6Addr, &str) {
         (&self.destination, &self.nexthop, &self.ifname)
     }

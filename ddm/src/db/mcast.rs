@@ -59,9 +59,8 @@
 //! `[E, D, B]` to A. D sends `[E, D]` to neither peer, and A never
 //! learns of S2's subscription.
 //!
-//! Only transit routers append their IDs to paths. A server that receives
-//! its own subscription via a second transit router sees a path of transit
-//! IDs alone and can then import the route.
+//! A server that receives its own subscription via a second transit router
+//! only sees a path of transit IDs and can then import the route.
 //!
 //! As noted on #976, a forwarding loop can form even with loop-free
 //! advertisements. Suppose racks X and Y each have two switches and a
@@ -261,8 +260,7 @@ impl Db {
 /// Imported multicast routes by destination.
 ///
 /// Each destination has at least one route, where routes are sorted and
-/// unique via the `(nexthop, ifname)` pairing, and `insert`, `remove` and
-/// `remove_nexthop` find a route over binary search.
+/// unique by `(nexthop, ifname)`.
 #[derive(Debug, Default, Clone)]
 pub struct ImportedMulticast(
     HashMap<MulticastDestination, Vec<MulticastRoute>>,
@@ -328,7 +326,7 @@ impl ImportedMulticast {
     /// Prefer a directly connected subscriber (empty path) over a route via a
     /// transit router. We break ties in `(nexthop, ifname)` order.
     ///
-    /// We skip routes learned from `peer` on this interface and routes whose
+    /// We exclude routes learned from `peer` on this interface and routes whose
     /// path includes the peer's router ID.
     fn eligible_route(
         &self,
@@ -537,7 +535,7 @@ mod tests {
 
     #[test]
     fn withdraw_missing_route() {
-        // A route we never imported; nothing to remove.
+        // Withdrawing a route we haven't imported means the db is unchanged.
         let db = Db::new();
         let g = route(mcast_dst("233.252.0.1", "ff04::1"), "fe80::1");
         assert!(withdraw(&db, &g).is_empty());

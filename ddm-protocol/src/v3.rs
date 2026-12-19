@@ -19,7 +19,7 @@
 //!
 //! [RFD 488]: https://rfd.shared.oxide.computer/rfd/488
 
-use std::{collections::HashSet, net::Ipv6Addr};
+use std::{collections::HashSet, hash::Hash, net::Ipv6Addr};
 
 use dpd_types_versions::v8::mcast::UnderlayMulticastIpv6;
 use mg_api_types_versions::v15::mrib::MulticastRouteKey;
@@ -42,6 +42,25 @@ impl Update {
             underlay: pr.underlay.map(UnderlayUpdate::announce),
             tunnel: pr.tunnel.map(TunnelUpdate::announce),
             multicast: pr.multicast.map(MulticastUpdate::announce),
+        }
+    }
+
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Update) {
+        let Self {
+            underlay,
+            tunnel,
+            multicast,
+        } = other;
+        if let Some(u) = underlay {
+            self.underlay.get_or_insert_default().merge(u);
+        }
+        if let Some(t) = tunnel {
+            self.tunnel.get_or_insert_default().merge(t);
+        }
+        if let Some(m) = multicast {
+            self.multicast.get_or_insert_default().merge(m);
         }
     }
 
@@ -96,6 +115,19 @@ pub struct TunnelUpdate {
 }
 
 impl TunnelUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<TunnelOrigin>) -> Self {
         Self {
             announce: prefixes,
@@ -134,6 +166,19 @@ pub struct TunnelOrigin {
 }
 
 impl UnderlayUpdate {
+    /// Fold `other` into this update. A later announce of an entry cancels
+    /// an earlier withdraw of it, and the reverse.
+    pub fn merge(&mut self, other: Self) {
+        for x in other.announce {
+            self.withdraw.remove(&x);
+            self.announce.insert(x);
+        }
+        for x in other.withdraw {
+            self.announce.remove(&x);
+            self.withdraw.insert(x);
+        }
+    }
+
     pub fn announce(prefixes: HashSet<PathVector>) -> Self {
         Self {
             announce: prefixes,
@@ -181,9 +226,153 @@ impl UnderlayUpdate {
                 .filter(|x| !x.path.contains(hostname))
                 .cloned()
                 .collect(),
-            withdraw: self.withdraw.clone(),
+            withdraw: self
+                .withdraw
+                .iter()
+                .filter(|x| !x.path.contains(hostname))
+                .cloned()
+                .collect(),
         }
     }
+}
+
+impl Update {
+    /// Split an update into two.
+    ///
+    /// - Underlay + any other section splits to `Some((underlay, rest))`
+    /// - Tunnel + multicast splits to `Some((tunnel, multicast))`
+    /// - Just underlay splits with `UnderlayUpdate::split`
+    /// - Just tunnel splits with `TunnelUpdate::split`
+    /// - Just multicast splits with `MulticastUpdate::split`
+    /// - An update without sections returns `None`, as does a single
+    ///   section with at most one entry
+    pub fn split(self) -> Option<(Self, Self)> {
+        match self {
+            Self {
+                underlay: Some(u),
+                tunnel: None,
+                multicast: None,
+            } => u.split().map(|(a, b)| (a.into(), b.into())),
+            Self {
+                underlay: None,
+                tunnel: Some(t),
+                multicast: None,
+            } => t.split().map(|(a, b)| (a.into(), b.into())),
+            Self {
+                underlay: None,
+                tunnel: None,
+                multicast: Some(m),
+            } => m.split().map(|(a, b)| (a.into(), b.into())),
+            Self {
+                underlay: None,
+                tunnel: None,
+                multicast: None,
+            } => None,
+            Self {
+                underlay: Some(u),
+                tunnel,
+                multicast,
+            } => Some((
+                u.into(),
+                Self {
+                    underlay: None,
+                    tunnel,
+                    multicast,
+                },
+            )),
+            Self {
+                underlay: None,
+                tunnel: Some(t),
+                multicast: Some(m),
+            } => Some((t.into(), m.into())),
+        }
+    }
+}
+
+impl UnderlayUpdate {
+    /// Split an underlay update into two.
+    ///
+    /// An update that contains both announcements and withdraws must first be
+    /// split into a (announce, withdraw) split. Otherwise we could risk
+    /// splitting announcements and withdraws across updates in a way that
+    /// creates unexpected intermediate states at the receiver by perturbing
+    /// source update order.
+    pub fn split(self) -> Option<(Self, Self)> {
+        let Self { announce, withdraw } = self;
+        match (announce.len(), withdraw.len()) {
+            // Updates with only one element cannot be split. We must return
+            // None in this case so that recursive functions perform the split
+            // do not recurse infinitely.
+            (0, 0 | 1) | (1, 0) => None,
+            (0, _) => {
+                let (a, b) = halve(withdraw);
+                Some((Self::withdraw(a), Self::withdraw(b)))
+            }
+            (_, 0) => {
+                let (a, b) = halve(announce);
+                Some((Self::announce(a), Self::announce(b)))
+            }
+            _ => Some((Self::announce(announce), Self::withdraw(withdraw))),
+        }
+    }
+}
+
+impl TunnelUpdate {
+    /// Split a tunnel update into two.
+    ///
+    /// An update that contains both announcements and withdraws must first be
+    /// split into a (announce, withdraw) split. Otherwise we could risk
+    /// splitting announcements and withdraws across updates in a way that
+    /// creates unexpected intermediate states at the receiver by perturbing
+    /// source update order.
+    pub fn split(self) -> Option<(Self, Self)> {
+        let Self { announce, withdraw } = self;
+        match (announce.len(), withdraw.len()) {
+            // Updates with only one element cannot be split. We must return
+            // None in this case so that recursive functions perform the split
+            // do not recurse infinitely.
+            (0, 0 | 1) | (1, 0) => None,
+            (0, _) => {
+                let (a, b) = halve(withdraw);
+                Some((Self::withdraw(a), Self::withdraw(b)))
+            }
+            (_, 0) => {
+                let (a, b) = halve(announce);
+                Some((Self::announce(a), Self::announce(b)))
+            }
+            _ => Some((Self::announce(announce), Self::withdraw(withdraw))),
+        }
+    }
+}
+
+impl MulticastUpdate {
+    /// Split a multicast update into two, similar to
+    /// [`UnderlayUpdate::split`].
+    pub fn split(self) -> Option<(Self, Self)> {
+        let Self { announce, withdraw } = self;
+        match (announce.len(), withdraw.len()) {
+            // An update with at most one entry is atomic. `send_update` sends
+            // it in its entirety.
+            (0, 0 | 1) | (1, 0) => None,
+            (0, _) => {
+                let (a, b) = halve(withdraw);
+                Some((Self::withdraw(a), Self::withdraw(b)))
+            }
+            (_, 0) => {
+                let (a, b) = halve(announce);
+                Some((Self::announce(a), Self::announce(b)))
+            }
+            // Announcements go out first. When a destination is in both sets,
+            // the withdrawal lands last and wins, as it does in `merge`.
+            _ => Some((Self::announce(announce), Self::withdraw(withdraw))),
+        }
+    }
+}
+
+fn halve<T: Eq + Hash>(set: HashSet<T>) -> (HashSet<T>, HashSet<T>) {
+    let n = set.len() / 2;
+    let mut it = set.into_iter();
+    (it.by_ref().take(n).collect(), it.collect())
 }
 
 impl From<UnderlayUpdate> for Update {
@@ -228,6 +417,31 @@ pub struct MulticastUpdate {
 }
 
 impl MulticastUpdate {
+    /// Match entries by destination, enabling a withdrawal to replace an
+    /// announcement with a different path. If `other` has both a withdrawal
+    /// and an announcement for a destination, we retain just the withdrawal.
+    fn merge(&mut self, other: Self) {
+        let withdrawn_dsts: HashSet<_> =
+            other.withdraw.iter().map(|pv| pv.destination).collect();
+        let updated_dsts: HashSet<_> = other
+            .announce
+            .iter()
+            .map(|pv| pv.destination)
+            .chain(withdrawn_dsts.iter().copied())
+            .collect();
+        self.announce
+            .retain(|pv| !updated_dsts.contains(&pv.destination));
+        self.withdraw
+            .retain(|pv| !updated_dsts.contains(&pv.destination));
+        self.announce.extend(
+            other
+                .announce
+                .into_iter()
+                .filter(|pv| !withdrawn_dsts.contains(&pv.destination)),
+        );
+        self.withdraw.extend(other.withdraw);
+    }
+
     /// Build an update that announces `groups`.
     pub fn announce(groups: HashSet<MulticastPathVector>) -> Self {
         Self {
@@ -874,6 +1088,339 @@ mod tests {
             ("ff7e:140:ff00::1", None),
         ] {
             assert!(!decodes(group, source), "v3 must reject {group}");
+        }
+    }
+
+    fn path_vector(i: usize) -> PathVector {
+        PathVector {
+            destination: format!("fd00:{}::/64", i + 1).parse().unwrap(),
+            path: vec!["server0".to_string()],
+        }
+    }
+
+    fn tunnel_origin(i: usize) -> TunnelOrigin {
+        TunnelOrigin {
+            overlay_prefix: format!("10.{i}.0.0/24").parse().unwrap(),
+            boundary_addr: "fd00:a::1".parse().unwrap(),
+            vni: 99,
+            metric: 100,
+        }
+    }
+
+    fn multicast_vector(i: usize, path: Vec<String>) -> MulticastPathVector {
+        MulticastPathVector {
+            destination: mcast_destination(
+                &format!("233.252.0.{}", i + 1),
+                &format!("ff04::{:x}", i + 1),
+            ),
+            path,
+        }
+    }
+
+    /// An update that announces or withdraws entry `i` in all three sections.
+    fn change(i: usize, announce: bool) -> Update {
+        let pv = HashSet::from([path_vector(i)]);
+        let origin = HashSet::from([tunnel_origin(i)]);
+        if announce {
+            Update {
+                underlay: Some(UnderlayUpdate::announce(pv)),
+                tunnel: Some(TunnelUpdate::announce(origin)),
+                multicast: Some(MulticastUpdate::announce(HashSet::from([
+                    multicast_vector(i, vec!["transit0".into()]),
+                ]))),
+            }
+        } else {
+            Update {
+                underlay: Some(UnderlayUpdate::withdraw(pv)),
+                tunnel: Some(TunnelUpdate::withdraw(origin)),
+                multicast: Some(MulticastUpdate::withdraw(HashSet::from([
+                    multicast_vector(i, Vec::new()),
+                ]))),
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_announce_withdraw_announce_announces() {
+        let mut pending = Update::default();
+        pending.merge(change(0, true));
+        pending.merge(change(0, false));
+        pending.merge(change(0, true));
+
+        let underlay = pending.underlay.unwrap();
+        assert_eq!(underlay.announce, HashSet::from([path_vector(0)]));
+        assert!(underlay.withdraw.is_empty());
+        let tunnel = pending.tunnel.unwrap();
+        assert_eq!(tunnel.announce, HashSet::from([tunnel_origin(0)]));
+        assert!(tunnel.withdraw.is_empty());
+    }
+
+    #[test]
+    fn test_merge_replaces_multicast_path_then_withdraws() {
+        let mut pending = Update::default();
+        pending.merge(change(0, true));
+
+        let replacement =
+            HashSet::from([multicast_vector(0, vec!["transit1".into()])]);
+        pending.merge(MulticastUpdate::announce(replacement.clone()).into());
+        let multicast = pending.multicast.as_ref().unwrap();
+        assert_eq!(multicast.announce, replacement);
+        assert!(multicast.withdraw.is_empty());
+
+        let mut withdrawal = change(0, false);
+        withdrawal.multicast.as_mut().unwrap().announce = replacement;
+        pending.merge(withdrawal);
+
+        let underlay = pending.underlay.unwrap();
+        assert!(underlay.announce.is_empty());
+        assert_eq!(underlay.withdraw, HashSet::from([path_vector(0)]));
+        let tunnel = pending.tunnel.unwrap();
+        assert!(tunnel.announce.is_empty());
+        assert_eq!(tunnel.withdraw, HashSet::from([tunnel_origin(0)]));
+        let multicast = pending.multicast.unwrap();
+        assert!(multicast.announce.is_empty());
+        assert_eq!(
+            multicast.withdraw,
+            HashSet::from([multicast_vector(0, Vec::new())])
+        );
+    }
+
+    const ENTRIES: usize = 3;
+
+    proptest::proptest! {
+        /// Merging any sequence of announcements and withdrawals leaves each
+        /// entry announced or withdrawn according to its most recent change,
+        /// and never both.
+        #[test]
+        fn prop_merge_keeps_most_recent_change(
+            changes in proptest::collection::vec(
+                (0..ENTRIES, proptest::bool::ANY),
+                0..32,
+            ),
+        ) {
+            let mut pending = Update::default();
+            let mut most_recent = std::collections::BTreeMap::new();
+            for (i, announce) in changes {
+                pending.merge(change(i, announce));
+                most_recent.insert(i, announce);
+            }
+
+            let entries = |announced: bool| {
+                most_recent
+                    .iter()
+                    .filter(move |(_, a)| **a == announced)
+                    .map(|(i, _)| *i)
+            };
+            let underlay = pending.underlay.unwrap_or_default();
+            proptest::prop_assert_eq!(
+                underlay.announce,
+                entries(true).map(path_vector).collect::<HashSet<_>>(),
+            );
+            proptest::prop_assert_eq!(
+                underlay.withdraw,
+                entries(false).map(path_vector).collect::<HashSet<_>>(),
+            );
+            let tunnel = pending.tunnel.unwrap_or_default();
+            proptest::prop_assert_eq!(
+                tunnel.announce,
+                entries(true).map(tunnel_origin).collect::<HashSet<_>>(),
+            );
+            proptest::prop_assert_eq!(
+                tunnel.withdraw,
+                entries(false).map(tunnel_origin).collect::<HashSet<_>>(),
+            );
+            let multicast = pending.multicast.unwrap_or_default();
+            proptest::prop_assert_eq!(
+                multicast.announce,
+                entries(true)
+                    .map(|i| multicast_vector(i, vec!["transit0".into()]))
+                    .collect::<HashSet<_>>(),
+            );
+            proptest::prop_assert_eq!(
+                multicast.withdraw,
+                entries(false)
+                    .map(|i| multicast_vector(i, Vec::new()))
+                    .collect::<HashSet<_>>(),
+            );
+        }
+    }
+
+    fn split_all(update: Update) -> Vec<Update> {
+        match update.clone().split() {
+            Some((a, b)) => {
+                let mut leaves = split_all(a);
+                leaves.extend(split_all(b));
+                leaves
+            }
+            None => vec![update],
+        }
+    }
+
+    #[test]
+    fn test_split_atomic() {
+        let pv = || HashSet::from([path_vector(0)]);
+        let origin = || HashSet::from([tunnel_origin(0)]);
+        assert!(Update::default().split().is_none());
+        assert!(UnderlayUpdate::default().split().is_none());
+        assert!(TunnelUpdate::default().split().is_none());
+        assert!(UnderlayUpdate::announce(pv()).split().is_none());
+        assert!(UnderlayUpdate::withdraw(pv()).split().is_none());
+        assert!(TunnelUpdate::announce(origin()).split().is_none());
+        assert!(TunnelUpdate::withdraw(origin()).split().is_none());
+        assert!(
+            Update::from(UnderlayUpdate::announce(pv()))
+                .split()
+                .is_none()
+        );
+        assert!(
+            Update::from(TunnelUpdate::withdraw(origin()))
+                .split()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_split_announce_before_withdraw() {
+        let (a, b) = UnderlayUpdate {
+            announce: HashSet::from([path_vector(0)]),
+            withdraw: HashSet::from([path_vector(1)]),
+        }
+        .split()
+        .unwrap();
+        assert_eq!(a.announce, HashSet::from([path_vector(0)]));
+        assert!(a.withdraw.is_empty());
+        assert!(b.announce.is_empty());
+        assert_eq!(b.withdraw, HashSet::from([path_vector(1)]));
+
+        let (a, b) = TunnelUpdate {
+            announce: HashSet::from([tunnel_origin(0)]),
+            withdraw: HashSet::from([tunnel_origin(1)]),
+        }
+        .split()
+        .unwrap();
+        assert_eq!(a.announce, HashSet::from([tunnel_origin(0)]));
+        assert!(a.withdraw.is_empty());
+        assert!(b.announce.is_empty());
+        assert_eq!(b.withdraw, HashSet::from([tunnel_origin(1)]));
+    }
+
+    #[test]
+    fn test_split_section_order() {
+        let (a, rest) = change(0, true).split().unwrap();
+        assert!(a.tunnel.is_none());
+        assert!(a.multicast.is_none());
+        assert_eq!(
+            a.underlay.unwrap().announce,
+            HashSet::from([path_vector(0)])
+        );
+        assert!(rest.underlay.is_none());
+
+        let (b, c) = rest.split().unwrap();
+        assert!(b.multicast.is_none());
+        assert_eq!(
+            b.tunnel.unwrap().announce,
+            HashSet::from([tunnel_origin(0)])
+        );
+        assert!(c.tunnel.is_none());
+        assert_eq!(
+            c.multicast.unwrap().announce,
+            HashSet::from([multicast_vector(0, vec!["transit0".into()])])
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_split_all_atomic_ordered_complete(
+            underlay in proptest::option::of((
+                proptest::collection::hash_set(0..64usize, 0..32),
+                proptest::collection::hash_set(0..64usize, 0..32),
+            )),
+            tunnel in proptest::option::of((
+                proptest::collection::hash_set(0..64usize, 0..32),
+                proptest::collection::hash_set(0..64usize, 0..32),
+            )),
+            multicast in proptest::option::of((
+                proptest::collection::hash_set(0..64usize, 0..32),
+                proptest::collection::hash_set(0..64usize, 0..32),
+            )),
+        ) {
+            let mvec = |i| multicast_vector(i, vec!["transit0".into()]);
+            let update = Update {
+                underlay: underlay.map(|(a, w)| UnderlayUpdate {
+                    announce: a.into_iter().map(path_vector).collect(),
+                    withdraw: w.into_iter().map(path_vector).collect(),
+                }),
+                tunnel: tunnel.map(|(a, w)| TunnelUpdate {
+                    announce: a.into_iter().map(tunnel_origin).collect(),
+                    withdraw: w.into_iter().map(tunnel_origin).collect(),
+                }),
+                multicast: multicast.map(|(a, w)| MulticastUpdate {
+                    announce: a.into_iter().map(mvec).collect(),
+                    withdraw: w.into_iter().map(mvec).collect(),
+                }),
+            };
+
+            let mut underlay_seq = Vec::new();
+            let mut tunnel_seq = Vec::new();
+            let mut multicast_seq = Vec::new();
+            for leaf in split_all(update.clone()) {
+                let sections = usize::from(leaf.underlay.is_some())
+                    + usize::from(leaf.tunnel.is_some())
+                    + usize::from(leaf.multicast.is_some());
+                proptest::prop_assert!(sections <= 1);
+                if let Some(u) = leaf.underlay {
+                    proptest::prop_assert!(u.announce.len() + u.withdraw.len() <= 1);
+                    underlay_seq.extend(u.announce.into_iter().map(|x| (true, x)));
+                    underlay_seq.extend(u.withdraw.into_iter().map(|x| (false, x)));
+                }
+                if let Some(t) = leaf.tunnel {
+                    proptest::prop_assert!(t.announce.len() + t.withdraw.len() <= 1);
+                    tunnel_seq.extend(t.announce.into_iter().map(|x| (true, x)));
+                    tunnel_seq.extend(t.withdraw.into_iter().map(|x| (false, x)));
+                }
+                if let Some(m) = leaf.multicast {
+                    proptest::prop_assert!(m.announce.len() + m.withdraw.len() <= 1);
+                    multicast_seq.extend(m.announce.into_iter().map(|x| (true, x)));
+                    multicast_seq.extend(m.withdraw.into_iter().map(|x| (false, x)));
+                }
+            }
+
+            proptest::prop_assert!(underlay_seq.is_sorted_by_key(|(a, _)| !*a));
+            proptest::prop_assert!(tunnel_seq.is_sorted_by_key(|(a, _)| !*a));
+            proptest::prop_assert!(multicast_seq.is_sorted_by_key(|(a, _)| !*a));
+
+            let underlay = update.underlay.unwrap_or_default();
+            let collect = |announced: bool| {
+                underlay_seq
+                    .iter()
+                    .filter(|(a, _)| *a == announced)
+                    .map(|(_, x)| x.clone())
+                    .collect::<HashSet<_>>()
+            };
+            proptest::prop_assert_eq!(collect(true), underlay.announce);
+            proptest::prop_assert_eq!(collect(false), underlay.withdraw);
+
+            let tunnel = update.tunnel.unwrap_or_default();
+            let collect = |announced: bool| {
+                tunnel_seq
+                    .iter()
+                    .filter(|(a, _)| *a == announced)
+                    .map(|(_, x)| *x)
+                    .collect::<HashSet<_>>()
+            };
+            proptest::prop_assert_eq!(collect(true), tunnel.announce);
+            proptest::prop_assert_eq!(collect(false), tunnel.withdraw);
+
+            let multicast = update.multicast.unwrap_or_default();
+            let collect = |announced: bool| {
+                multicast_seq
+                    .iter()
+                    .filter(|(a, _)| *a == announced)
+                    .map(|(_, x)| x.clone())
+                    .collect::<HashSet<_>>()
+            };
+            proptest::prop_assert_eq!(collect(true), multicast.announce);
+            proptest::prop_assert_eq!(collect(false), multicast.withdraw);
         }
     }
 }

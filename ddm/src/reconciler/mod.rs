@@ -7,9 +7,10 @@
 //! notification or timer tick, the reconciler uses its `ddm-lower` backend
 //! to add missing routes and remove stale ones.
 //!
-//! Transit routers program the switch ASIC through dendrite. Server routers
-//! program underlay routes in the illumos kernel and tunnel routes in OPTE.
-//! Transit routers keep tunnel routes in the RIB for redistribution.
+//! Transit routers program underlay routes in the switch ASIC via Dendrite.
+//! They retain learned tunnel origins for pull responses to other peers.
+//! Server routers program underlay routes in the illumos kernel and tunnel
+//! routes in OPTE.
 
 use ddm_lower::{InterfaceName, Route};
 use derive_more::Display;
@@ -32,7 +33,7 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// The underlay routes implied by a [`crate::db::UnicastDbData`] snapshot.
 ///
 /// The RIB tracks routes per path. We drop the path and clear the
-/// destination's host bits, then deduplicate by prefix, nexthop, and
+/// destination's host bits, and then deduplicate by prefix, nexthop, and
 /// interface.
 pub(crate) fn desired_underlay(
     imported: &HashSet<crate::db::Route>,

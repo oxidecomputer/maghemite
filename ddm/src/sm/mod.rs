@@ -12,6 +12,8 @@ use crate::discovery::{self, Version};
 use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
 use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
 use ddm_protocol::v3;
+#[cfg(all(feature = "backend", target_os = "illumos"))]
+use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate};
 use iddqd::{IdOrdItem, id_upcast};
 use oxnet::Ipv6Net;
 use slog::Logger;
@@ -62,13 +64,74 @@ pub enum PrefixSet {
     Multicast(HashSet<MulticastDestination>),
 }
 
+#[cfg(all(feature = "backend", target_os = "illumos"))]
+impl PrefixSet {
+    /// Returns the update announcing this set as originated by `router_id`.
+    fn into_announcement(self, router_id: &str) -> ddm_protocol::v3::Update {
+        match self {
+            PrefixSet::Underlay(prefixes) => UnderlayUpdate::announce(
+                prefixes
+                    .into_iter()
+                    .map(|destination| PathVector {
+                        destination,
+                        path: vec![router_id.to_string()],
+                    })
+                    .collect(),
+            )
+            .into(),
+            PrefixSet::Tunnel(endpoints) => {
+                TunnelUpdate::announce(endpoints).into()
+            }
+            PrefixSet::Multicast(dsts) => {
+                v3::MulticastUpdate::announce(Self::multicast_paths(dsts))
+                    .into()
+            }
+        }
+    }
+
+    /// Returns the update withdrawing this set as originated by `router_id`.
+    fn into_withdrawal(self, router_id: &str) -> ddm_protocol::v3::Update {
+        match self {
+            PrefixSet::Underlay(prefixes) => UnderlayUpdate::withdraw(
+                prefixes
+                    .into_iter()
+                    .map(|destination| PathVector {
+                        destination,
+                        path: vec![router_id.to_string()],
+                    })
+                    .collect(),
+            )
+            .into(),
+            PrefixSet::Tunnel(endpoints) => {
+                TunnelUpdate::withdraw(endpoints).into()
+            }
+            PrefixSet::Multicast(dsts) => {
+                v3::MulticastUpdate::withdraw(Self::multicast_paths(dsts))
+                    .into()
+            }
+        }
+    }
+
+    fn multicast_paths(
+        dsts: HashSet<MulticastDestination>,
+    ) -> HashSet<v3::MulticastPathVector> {
+        dsts.into_iter()
+            .map(|destination| v3::MulticastPathVector {
+                destination,
+                path: Vec::new(),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PeerEvent {
     /// Send the update to the peer on this interface.
     Push(Arc<v3::Update>),
 
-    /// Forward the update to the other state machines. On expiry we
-    /// forward only the withdrawals from queued updates.
+    /// Forward the update to the other state machines.
+    ///
+    /// On expiry, we forward only the withdrawals from queued updates.
     Redistribute(Box<v3::Update>),
 }
 
@@ -172,6 +235,21 @@ pub struct Config {
     /// How long to wait for a response to exchange messages.
     pub exchange_timeout: Duration,
 
+    /// How long to wait between Pull attempts until a Pull to the peer
+    /// first succeeds.
+    pub exchange_initial_pull_interval: Duration,
+
+    /// How many consecutive Pull attempts may fail before the first success
+    /// before we expire the peer and return to Solicit.
+    pub exchange_initial_pull_attempts: u32,
+
+    /// How long to wait between each periodic Pull message sent to a peer.
+    pub exchange_periodic_pull_interval: Duration,
+
+    /// How long the Exchange state waits for an event before checking
+    /// whether a pull is due.
+    pub exchange_event_timeout: Duration,
+
     /// The kind of router this is, server or transit.
     pub kind: RouterKind,
 
@@ -252,16 +330,16 @@ pub struct InterfaceState {
 
 /// Route keys recorded from pushes while a pull from this peer is pending.
 ///
-/// Suppose transit router `T` has two paths (`A` and `B`) to the same
+/// Suppose that a transit router `T` has two paths (`A` and `B`) to the same
 /// underlay prefix. The last two columns show the state on server router
 /// `S` during its initial pull from `T`.
 ///
 /// ```text
-///     T                               S        pending           RIB
-///     |<------- initial pull ---------|        InitialPull({})   {}
+///     T                               S        pending    RIB
+///     |<------- initial pull ---------|        Some({})   {}
 ///     | reads {A, B}                  |
-///     |------ push withdraw(A) ------>|        InitialPull({A})  {}
-///     |------ pull response {A, B} -->|        Idle              {B}
+///     |------ push withdraw(A) ------>|        Some({A})  {}
+///     |------ pull response {A, B} -->|        None       {B}
 /// ```
 ///
 /// Two announcements of the same path (one via a push and one via a pull)
@@ -269,9 +347,15 @@ pub struct InterfaceState {
 /// entire response above, it would install `A` after `T` withdrew it.
 ///
 /// We use `PushedKeys` and the local RIB as a compacted log of push
-/// effects. We record each key once per pull and skip the corresponding
-/// routes in the response. In this case `S` records `A` even though its
+/// effects. We record each key once per pull and drop the corresponding
+/// routes from the response. In this case `S` records `A` even though its
 /// RIB is empty and imports just `B`.
+///
+/// For reference, [DBLog] (section 3.2) removes rows from a query result if
+/// their primary keys appear between two watermarks in the source database's
+/// change log. In DDM, `S` records the route keys from each push it processes
+/// during the pull, as `S` can't tell whether `T` sent a push before or after
+/// reading its RIB.
 ///
 /// Suppose instead that `T` withdraws `A` and learns it again before
 /// reading its RIB for the pull. If the response reaches `S` ahead of the
@@ -281,6 +365,8 @@ pub struct InterfaceState {
 /// We track each underlay path and tunnel origin as its own key. For
 /// multicast, a peer can replace the path to a destination with a single
 /// announcement, and we track just the destination.
+///
+/// [DBLog]: https://arxiv.org/html/2010.12597#S3.SS2
 #[derive(Debug, Default)]
 pub struct PushedKeys {
     underlay: HashSet<v3::PathVector>,
@@ -343,57 +429,12 @@ impl PushedKeys {
     }
 }
 
-/// We retry the initial pull until it succeeds or the session ends. Each
-/// `ddmadm sync` makes an attempt, only starting when the initial
-/// pull has completed.
-#[derive(Debug)]
-pub enum PullState {
-    Idle,
-    InitialPull(PushedKeys),
-    Sync(PushedKeys),
-}
-
-impl PullState {
-    pub fn record(&mut self, update: &v3::Update) {
-        match self {
-            PullState::Idle => {}
-            PullState::InitialPull(keys) | PullState::Sync(keys) => {
-                keys.record(update)
-            }
-        }
-    }
-
-    pub fn finish(&mut self) -> Option<PushedKeys> {
-        match std::mem::replace(self, PullState::Idle) {
-            PullState::Idle => None,
-            PullState::InitialPull(keys) | PullState::Sync(keys) => Some(keys),
-        }
-    }
-
-    pub fn pull_failed(&mut self) {
-        match self {
-            PullState::InitialPull(keys) => *keys = PushedKeys::default(),
-            PullState::Sync(_) => *self = PullState::Idle,
-            PullState::Idle => {}
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ExchangeSession {
     canceled: AtomicBool,
-    /// Even in `PullState::Idle`, we hold this lock while applying a push to
-    /// prevent `expire_peer` from removing routes midway through the update.
-    pending: Mutex<PullState>,
-}
-
-impl Default for ExchangeSession {
-    fn default() -> Self {
-        Self {
-            canceled: AtomicBool::new(false),
-            pending: Mutex::new(PullState::InitialPull(PushedKeys::default())),
-        }
-    }
+    /// We hold this lock while applying a push, even when `pending` is `None`.
+    /// Otherwise, `expire_peer` could remove routes midway through the update.
+    pending: Mutex<Option<PushedKeys>>,
 }
 
 impl ExchangeSession {
@@ -405,22 +446,17 @@ impl ExchangeSession {
         self.canceled.load(Ordering::Acquire)
     }
 
-    pub fn pending(&self) -> MutexGuard<'_, PullState> {
+    pub fn pending(&self) -> MutexGuard<'_, Option<PushedKeys>> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn begin_sync(&self) -> bool {
-        let mut pending = self.pending();
-        if !matches!(*pending, PullState::Idle) {
-            return false;
-        }
-        *pending = PullState::Sync(PushedKeys::default());
-        true
+    pub fn begin_pull(&self) {
+        *self.pending() = Some(PushedKeys::default());
     }
 
     /// Wait for any update in progress and discard the recorded keys.
     pub fn drain_updates(&self) {
-        *self.pending() = PullState::Idle;
+        *self.pending() = None;
     }
 }
 
@@ -542,6 +578,7 @@ pub struct SmContext {
     pub log: Logger,
     pub discovery_stop: Option<Arc<AtomicBool>>,
     pub first_run: bool,
+    pub pending_update: ddm_protocol::v3::Update,
 }
 
 impl SmContext {
@@ -630,32 +667,17 @@ mod tests {
             ..Default::default()
         };
         let withdraw = v3::UnderlayUpdate::withdraw(paths.clone()).into();
-        session.pending().record(&withdraw);
-        let keys = session.pending().finish().unwrap();
+        session.begin_pull();
+        session.pending().as_mut().unwrap().record(&withdraw);
+        let keys = session.pending().take().unwrap();
         let (update, skipped) = keys.filter_pull(resp.clone());
         assert!(update.is_empty());
         assert_eq!(skipped, 1);
 
-        assert!(session.begin_sync());
-        let keys = session.pending().finish().unwrap();
+        session.begin_pull();
+        let keys = session.pending().take().unwrap();
         let (update, skipped) = keys.filter_pull(resp);
         assert_eq!(skipped, 0);
         assert_eq!(update.underlay.unwrap().announce, paths);
-    }
-
-    #[test]
-    fn pulls_are_per_session_and_do_not_overlap() {
-        let a = ExchangeSession::default();
-        let b = ExchangeSession::default();
-        assert!(!a.begin_sync());
-        a.pending().pull_failed();
-        assert!(!a.begin_sync());
-        a.pending().finish();
-        assert!(!b.begin_sync());
-
-        assert!(a.begin_sync());
-        assert!(!a.begin_sync());
-        a.pending().pull_failed();
-        assert!(a.begin_sync());
     }
 }

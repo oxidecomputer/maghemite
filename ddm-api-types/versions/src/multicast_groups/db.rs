@@ -14,6 +14,11 @@ pub struct MulticastRoute {
     pub destination: MulticastDestination,
     pub nexthop: Ipv6Addr,
     pub ifname: String,
+
+    // A server announces a group with an empty path. Each transit router
+    // appends its ID when it redistributes the route. For example, if the
+    // announcement follows `S -> T0 -> T1 -> A`, `T1` records `[T0]` and
+    // `A` records `[T0, T1]`.
     #[serde(default)]
     pub path: Vec<String>,
 }
