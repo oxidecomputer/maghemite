@@ -6,7 +6,7 @@
 //! CHANGE. THESE TYPES CAN BE REMOVED WHEN DDMV3 CLIENTS AND SERVERS NO LONGER
 //! EXIST BUT THEIR DEFINITIONS SHALL NEVER CHANGE.
 
-use std::{collections::HashSet, net::Ipv6Addr};
+use std::{collections::HashSet, hash::Hash, net::Ipv6Addr};
 
 use oxnet::{IpNet, Ipv6Net};
 use schemars::JsonSchema;
@@ -188,6 +188,91 @@ impl UnderlayUpdate {
                 .collect(),
         }
     }
+}
+
+impl Update {
+    /// Split an update into two.
+    ///
+    /// - Underlay + tunnel splits to `Some((underlay, tunnel))`
+    /// - Just underlay splits with `UnderlayUpdate::split`
+    /// - Just tunnel splits with `TunnelUpdate::split`
+    /// - An empty update returns `None`
+    pub fn split(self) -> Option<(Self, Self)> {
+        match self {
+            Self {
+                underlay: Some(u),
+                tunnel: Some(t),
+            } => Some((u.into(), t.into())),
+            Self {
+                underlay: Some(u),
+                tunnel: None,
+            } => u.split().map(|(a, b)| (a.into(), b.into())),
+            Self {
+                underlay: None,
+                tunnel: Some(t),
+            } => t.split().map(|(a, b)| (a.into(), b.into())),
+            Self {
+                underlay: None,
+                tunnel: None,
+            } => None,
+        }
+    }
+}
+
+impl UnderlayUpdate {
+    /// Split an underlay update into two.
+    ///
+    /// An update that contains both announcements and withdraws must first be
+    /// split into a (announce, withdraw) split. Otherwise we could risk
+    /// splitting announcements and withdraws across updates in a way that
+    /// creates unexpected intermediate states at the receiver by perturbing
+    /// source update order.
+    pub fn split(self) -> Option<(Self, Self)> {
+        let Self { announce, withdraw } = self;
+        match (announce.len(), withdraw.len()) {
+            (0, 0 | 1) | (1, 0) => None,
+            (0, _) => {
+                let (a, b) = halve(withdraw);
+                Some((Self::withdraw(a), Self::withdraw(b)))
+            }
+            (_, 0) => {
+                let (a, b) = halve(announce);
+                Some((Self::announce(a), Self::announce(b)))
+            }
+            _ => Some((Self::announce(announce), Self::withdraw(withdraw))),
+        }
+    }
+}
+
+impl TunnelUpdate {
+    /// Split a tunnel update into two.
+    ///
+    /// An update that contains both announcements and withdraws must first be
+    /// split into a (announce, withdraw) split. Otherwise we could risk
+    /// splitting announcements and withdraws across updates in a way that
+    /// creates unexpected intermediate states at the receiver by perturbing
+    /// source update order.
+    pub fn split(self) -> Option<(Self, Self)> {
+        let Self { announce, withdraw } = self;
+        match (announce.len(), withdraw.len()) {
+            (0, 0 | 1) | (1, 0) => None,
+            (0, _) => {
+                let (a, b) = halve(withdraw);
+                Some((Self::withdraw(a), Self::withdraw(b)))
+            }
+            (_, 0) => {
+                let (a, b) = halve(announce);
+                Some((Self::announce(a), Self::announce(b)))
+            }
+            _ => Some((Self::announce(announce), Self::withdraw(withdraw))),
+        }
+    }
+}
+
+fn halve<T: Eq + Hash>(set: HashSet<T>) -> (HashSet<T>, HashSet<T>) {
+    let n = set.len() / 2;
+    let mut it = set.into_iter();
+    (it.by_ref().take(n).collect(), it.collect())
 }
 
 impl From<UnderlayUpdate> for Update {

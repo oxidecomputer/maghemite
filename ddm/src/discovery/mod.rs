@@ -130,6 +130,14 @@ pub enum Version {
 impl Version {
     /// The protocol version this router solicits and clamps peer versions to.
     pub const CURRENT: Self = Self::V3;
+
+    /// How the version appears in HTTP endpoint paths.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+        }
+    }
 }
 
 #[derive(Error, Debug)]

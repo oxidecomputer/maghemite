@@ -167,6 +167,16 @@ pub(crate) fn pull(
     Ok(())
 }
 
+// The maximum number of bytes we can send in a push.
+fn max_push_body(version: Version) -> usize {
+    match version {
+        // While the released version of V3 supports up to 1MB, that happened
+        // mid version. So to be on the safe side for upgrading dev environments
+        // that may have early versions of V3, assume 1KB.
+        Version::V2 | Version::V3 => 1024,
+    }
+}
+
 fn send_update(
     ctx: &SmContext,
     config: Config,
@@ -175,43 +185,37 @@ fn send_update(
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
-    ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
-    match peer.version {
+    // Serialize the payload to send
+    let payload = match peer.version {
         Version::V2 => {
-            send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
+            serde_json::to_string(&v2::Update::from(update.clone()))?
         }
-        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
+        Version::V3 => serde_json::to_string(&update)?,
+    };
+
+    // If the payload is greater than the max push size, split it in two and
+    // recurse. There is technically a case where `update.split()` can return
+    // `None` when there is only 1 announcement or 1 withdraw and the update
+    // cannot be split. In this case there is nothing we can really do, but it
+    // also should not happen in practice. It would require a single
+    // announcement or withdraw to be over the max push limit. Versions of ddm
+    // prior to pending message aggregation and update splitting would also fail
+    // to deliver such updates.
+    if payload.len() > max_push_body(peer.version)
+        && let Some((a, b)) = update.split()
+    {
+        send_update(ctx, config.clone(), a, peer, rt.clone(), log.clone())?;
+        return send_update(ctx, config, b, peer, rt, log);
     }
-}
 
-fn send_update_v2(
-    ctx: &SmContext,
-    config: Config,
-    update: v2::Update,
-    addr: Ipv6Addr,
-    rt: Arc<tokio::runtime::Handle>,
-    log: Logger,
-) -> Result<(), ExchangeError> {
-    let payload = serde_json::to_string(&update)?;
+    // Send the update
+    ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
     let uri = format!(
-        "http://[{}%{}]:{}/v2/push",
-        addr, config.if_index, config.exchange_port,
-    );
-    send_update_common(ctx, uri, payload, config, rt, log)
-}
-
-fn send_update_v3(
-    ctx: &SmContext,
-    config: Config,
-    update: v3::Update,
-    addr: Ipv6Addr,
-    rt: Arc<tokio::runtime::Handle>,
-    log: Logger,
-) -> Result<(), ExchangeError> {
-    let payload = serde_json::to_string(&update)?;
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/push",
-        addr, config.if_index, config.exchange_port,
+        "http://[{}%{}]:{}/{}/push",
+        peer.addr,
+        config.if_index,
+        config.exchange_port,
+        peer.version.path()
     );
     send_update_common(ctx, uri, payload, config, rt, log)
 }
