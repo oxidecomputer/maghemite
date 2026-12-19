@@ -4,13 +4,16 @@
 
 use ddm::admin::{ApiHandlerContext, DDM_STATS_PORT};
 use mg_common::lock;
-use mg_common::smf::get_stats_server_props;
+use mg_common::smf::{get_listen_addresses, get_stats_server_props};
 use slog::{Logger, error, info, warn};
 use smf::PropertyGroup;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 pub(crate) async fn smf_refresh(
     ctx: Arc<Mutex<ApiHandlerContext>>,
+    addr_tx: &watch::Sender<Vec<SocketAddr>>,
     log: Logger,
 ) -> anyhow::Result<()> {
     info!(log, "handling smf refresh");
@@ -37,9 +40,26 @@ pub(crate) async fn smf_refresh(
         }
     };
 
+    refresh_listen_addresses(addr_tx, &prop_group, &log);
     refresh_stats_server(&ctx, prop_group, &log)?;
 
     Ok(())
+}
+
+fn refresh_listen_addresses(
+    addr_tx: &watch::Sender<Vec<SocketAddr>>,
+    pg: &PropertyGroup<'_>,
+    log: &Logger,
+) {
+    match get_listen_addresses(pg) {
+        Ok(addrs) => {
+            info!(log, "listen addresses on smf refresh: {addrs:?}");
+            addr_tx.send_replace(addrs);
+        }
+        Err(e) => {
+            error!(log, "failed to get listen addresses on smf refresh: {e}");
+        }
+    }
 }
 
 fn refresh_stats_server(

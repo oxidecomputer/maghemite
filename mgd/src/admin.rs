@@ -5,11 +5,10 @@
 use crate::{bfd_admin, bgp_admin, rib_admin, static_admin};
 use bfd_admin::BfdContext;
 use bgp_admin::BgpContext;
-use camino::Utf8PathBuf;
 use dropshot::{
-    ApiDescription, ConfigDropshot, HttpError, HttpResponseDeleted,
-    HttpResponseOk, HttpResponseUpdatedNoContent, Path, Query, RequestContext,
-    TypedBody,
+    ApiDescription, ClientSpecifiesVersionInHeader, HttpError,
+    HttpResponseDeleted, HttpResponseOk, HttpResponseUpdatedNoContent, Path,
+    Query, RequestContext, TypedBody, VersionPolicy,
 };
 use mg_api::{MgAdminApi, mg_admin_api_mod};
 use mg_api_types::bfd::{BfdPeerConfig, BfdPeerInfo, DeleteBfdPeerPathParams};
@@ -34,17 +33,16 @@ use mg_api_types::static_routes::{
 };
 use mg_api_types::switch::SwitchIdentifiers;
 use mg_api_types_versions::{v1, v2, v4, v5};
+use mg_common::api_server::ApiServerParams;
 use mg_common::stats::MgLowerStats;
 use oxnet::IpNet;
 use rdb::Db;
-use slog::{Logger, error, info, o};
-use slog_error_chain::InlineErrorChain;
+use slog::{Logger, o};
 use std::collections::HashMap;
+use std::net::IpAddr;
 #[cfg(all(feature = "mg-lower", target_os = "illumos"))]
 use std::net::Ipv6Addr;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tokio::task::JoinHandle;
 
 const UNIT_API_SERVER: &str = "api_server";
 
@@ -60,62 +58,37 @@ pub struct HandlerContext {
     pub oximeter_port: u16,
 }
 
-pub fn start_server(
-    log: Logger,
-    addr: IpAddr,
-    port: u16,
-    admin_port_file: Option<Utf8PathBuf>,
+pub fn api_server_params(
+    log: &Logger,
     context: Arc<HandlerContext>,
-) -> Result<JoinHandle<()>, String> {
-    let sa = SocketAddr::new(addr, port);
-    let ds_config = ConfigDropshot {
-        bind_address: sa,
-        default_request_body_max_bytes: 1024 * 1024 * 1024,
-        ..Default::default()
-    };
-
-    let ds_log = log.new(o!(
-        "component" => crate::COMPONENT_MGD,
-        "module" => crate::MOD_ADMIN,
-        "unit" => UNIT_API_SERVER
-    ));
-
-    let api = api_description();
-
-    // Bind the port synchronously, so bind failures propagate to the caller and
-    // (in case of binding to port 0) the OS-assigned port is known.
-    let server = dropshot::ServerBuilder::new(api, context, ds_log)
-        .config(ds_config)
-        .version_policy(dropshot::VersionPolicy::Dynamic(Box::new(
-            dropshot::ClientSpecifiesVersionInHeader::new(
-                omicron_common::api::VERSION_HEADER,
-                mg_api::latest_version(),
-            )
-            // Reject requests for versions older than the oldest one that
-            // this server still supports.
-            .min_version(mg_api::oldest_version()),
-        )))
-        .start()
-        .map_err(|e| format!("admin: server start error: {e:?}"))?;
-
-    let bound = server.local_addr();
-    info!(log, "listening on {bound}");
-
-    if let Some(path) = admin_port_file {
-        port_file::write(&path, bound).map_err(|e| {
-            // Render the full error chain.
-            InlineErrorChain::new(&e).to_string()
-        })?;
+) -> ApiServerParams<Arc<HandlerContext>> {
+    ApiServerParams {
+        api: admin_api,
+        version_policy: admin_version_policy,
+        context,
+        request_body_max_bytes: 1024 * 1024 * 1024,
+        log: log.new(o!(
+            "component" => crate::COMPONENT_MGD,
+            "module" => crate::MOD_ADMIN,
+            "unit" => UNIT_API_SERVER
+        )),
     }
+}
 
-    Ok(tokio::spawn(async move {
-        match server.await {
-            Ok(()) => info!(log, "admin: server exited"),
-            Err(e) => error!(log, "admin: server error {e:?}";
-                "error" => format!("{e}")
-            ),
-        }
-    }))
+fn admin_api() -> Result<ApiDescription<Arc<HandlerContext>>, String> {
+    Ok(api_description())
+}
+
+fn admin_version_policy() -> VersionPolicy {
+    VersionPolicy::Dynamic(Box::new(
+        ClientSpecifiesVersionInHeader::new(
+            omicron_common::api::VERSION_HEADER,
+            mg_api::latest_version(),
+        )
+        // Reject requests for versions older than the oldest one that
+        // this server still supports.
+        .min_version(mg_api::oldest_version()),
+    ))
 }
 
 pub enum MgAdminApiImpl {}

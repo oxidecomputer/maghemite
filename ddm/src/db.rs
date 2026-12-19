@@ -41,6 +41,13 @@ impl DbDataSender {
     {
         self.sender.send_modify(modify);
     }
+
+    pub fn send_if_modified<F>(&self, modify: F) -> bool
+    where
+        F: FnOnce(&mut DbData) -> bool,
+    {
+        self.sender.send_if_modified(modify)
+    }
 }
 
 #[derive(Clone)]
@@ -124,29 +131,111 @@ impl Db {
             .count()
     }
 
-    pub fn import(&self, r: &HashSet<Route>) {
-        self.data.send_modify(|d| d.imported.extend(r.clone()));
-    }
-
-    pub fn import_tunnel(&self, r: &HashSet<TunnelRoute>) {
-        self.data
-            .send_modify(|d| d.imported_tunnel.extend(r.clone()));
-    }
-
-    pub fn delete_import(&self, r: &HashSet<Route>) {
-        self.data.send_modify(|d| {
-            for x in r {
-                d.imported.remove(x);
+    /// Add `routes` to the imported set.
+    ///
+    /// Returns the path vectors that became reachable. Routes that were
+    /// already imported change nothing and are not returned.
+    pub fn import(&self, routes: &HashSet<Route>) -> HashSet<PathVector> {
+        let mut added_paths = HashSet::new();
+        self.data.send_if_modified(|d| {
+            let mut modified = false;
+            for r in routes {
+                if d.imported.contains(r) {
+                    continue;
+                }
+                let reachable = d.imported.iter().any(|x| {
+                    x.destination == r.destination && x.path == r.path
+                });
+                d.imported.insert(r.clone());
+                modified = true;
+                if !reachable {
+                    added_paths.insert(PathVector::from(r.clone()));
+                }
             }
+            modified
         });
+        added_paths
     }
 
-    pub fn delete_import_tunnel(&self, r: &HashSet<TunnelRoute>) {
-        self.data.send_modify(|d| {
-            for x in r {
-                d.imported_tunnel.remove(x);
+    /// Add `routes` to the imported tunnel set.
+    ///
+    /// Returns the tunnel origins that became reachable.
+    pub fn import_tunnel(
+        &self,
+        routes: &HashSet<TunnelRoute>,
+    ) -> HashSet<TunnelOrigin> {
+        let mut added_origins = HashSet::new();
+        self.data.send_if_modified(|d| {
+            let mut modified = false;
+            for r in routes {
+                if d.imported_tunnel.contains(r) {
+                    continue;
+                }
+                let reachable =
+                    d.imported_tunnel.iter().any(|x| x.origin == r.origin);
+                d.imported_tunnel.insert(*r);
+                modified = true;
+                if !reachable {
+                    added_origins.insert(r.origin);
+                }
             }
+            modified
         });
+        added_origins
+    }
+
+    /// Remove `routes` from the imported set.
+    ///
+    /// Returns the path vectors that are no longer reachable. Routes that
+    /// were not imported change nothing and are not returned.
+    pub fn delete_import(
+        &self,
+        routes: &HashSet<Route>,
+    ) -> HashSet<PathVector> {
+        let mut removed_paths = HashSet::new();
+        self.data.send_if_modified(|d| {
+            let mut modified = false;
+            for r in routes {
+                if !d.imported.remove(r) {
+                    continue;
+                }
+                modified = true;
+                let reachable = d.imported.iter().any(|x| {
+                    x.destination == r.destination && x.path == r.path
+                });
+                if !reachable {
+                    removed_paths.insert(PathVector::from(r.clone()));
+                }
+            }
+            modified
+        });
+        removed_paths
+    }
+
+    /// Remove `routes` from the imported tunnel set.
+    ///
+    /// Returns the tunnel origins that are no longer reachable.
+    pub fn delete_import_tunnel(
+        &self,
+        routes: &HashSet<TunnelRoute>,
+    ) -> HashSet<TunnelOrigin> {
+        let mut removed_origins = HashSet::new();
+        self.data.send_if_modified(|d| {
+            let mut modified = false;
+            for r in routes {
+                if !d.imported_tunnel.remove(r) {
+                    continue;
+                }
+                modified = true;
+                let reachable =
+                    d.imported_tunnel.iter().any(|x| x.origin == r.origin);
+                if !reachable {
+                    removed_origins.insert(r.origin);
+                }
+            }
+            modified
+        });
+        removed_origins
     }
 
     /// Mark `prefixes` as originated.
@@ -353,6 +442,7 @@ pub fn effective_route_set(
 mod test {
     use super::*;
     use pretty_assertions::assert_eq;
+    use proptest::prelude::*;
     use std::collections::HashSet;
 
     #[test]
@@ -460,5 +550,336 @@ mod test {
         ]);
         let expected = HashSet::from([tnl_route("fd01::/64", "fd00:a::1", 0)]);
         assert_eq!(effective_route_set(&full), expected);
+    }
+
+    fn route(nexthop: &str) -> Route {
+        Route {
+            destination: "fd00:1::/64".parse().unwrap(),
+            nexthop: nexthop.parse().unwrap(),
+            ifname: "test0".to_string(),
+            path: vec!["server0".to_string()],
+        }
+    }
+
+    fn path_vector() -> PathVector {
+        PathVector {
+            destination: "fd00:1::/64".parse().unwrap(),
+            path: vec!["server0".to_string()],
+        }
+    }
+
+    fn tunnel_route(nexthop: &str) -> TunnelRoute {
+        TunnelRoute {
+            origin: tunnel_origin(),
+            nexthop: nexthop.parse().unwrap(),
+        }
+    }
+
+    fn tunnel_origin() -> TunnelOrigin {
+        TunnelOrigin {
+            overlay_prefix: "10.0.0.0/24".parse().unwrap(),
+            boundary_addr: "fd00:a::1".parse().unwrap(),
+            vni: 99,
+            metric: 100,
+        }
+    }
+
+    #[test]
+    fn test_import_returns_only_newly_reachable_path_vectors() {
+        let db = Db::new();
+
+        assert_eq!(
+            db.import(&HashSet::from([route("fe80::1")])),
+            HashSet::from([path_vector()]),
+        );
+
+        // The same route again changes nothing.
+        assert_eq!(
+            db.import(&HashSet::from([route("fe80::1")])),
+            HashSet::new()
+        );
+
+        // The same destination and path through another nexthop is a new
+        // route, but the path vector was already reachable.
+        assert_eq!(
+            db.import(&HashSet::from([route("fe80::2")])),
+            HashSet::new()
+        );
+        assert_eq!(db.imported().len(), 2);
+    }
+
+    #[test]
+    fn test_delete_import_returns_only_unreachable_path_vectors() {
+        let db = Db::new();
+        db.import(&HashSet::from([route("fe80::1"), route("fe80::2")]));
+
+        // fe80::2 still provides the path vector.
+        assert_eq!(
+            db.delete_import(&HashSet::from([route("fe80::1")])),
+            HashSet::new(),
+        );
+
+        // Deleting a route that isn't imported changes nothing.
+        assert_eq!(
+            db.delete_import(&HashSet::from([route("fe80::1")])),
+            HashSet::new(),
+        );
+
+        assert_eq!(
+            db.delete_import(&HashSet::from([route("fe80::2")])),
+            HashSet::from([path_vector()]),
+        );
+        assert!(db.imported().is_empty());
+    }
+
+    #[test]
+    fn test_import_tunnel_returns_only_newly_reachable_origins() {
+        let db = Db::new();
+
+        assert_eq!(
+            db.import_tunnel(&HashSet::from([tunnel_route("fe80::1")])),
+            HashSet::from([tunnel_origin()]),
+        );
+
+        // The same route again changes nothing.
+        assert_eq!(
+            db.import_tunnel(&HashSet::from([tunnel_route("fe80::1")])),
+            HashSet::new(),
+        );
+
+        // The same origin through another nexthop is a new route, but the
+        // origin was already reachable.
+        assert_eq!(
+            db.import_tunnel(&HashSet::from([tunnel_route("fe80::2")])),
+            HashSet::new(),
+        );
+        assert_eq!(db.imported_tunnel().len(), 2);
+    }
+
+    #[test]
+    fn test_delete_import_tunnel_returns_only_unreachable_origins() {
+        let db = Db::new();
+        db.import_tunnel(&HashSet::from([
+            tunnel_route("fe80::1"),
+            tunnel_route("fe80::2"),
+        ]));
+
+        // fe80::2 still provides the origin.
+        assert_eq!(
+            db.delete_import_tunnel(&HashSet::from([tunnel_route("fe80::1")])),
+            HashSet::new(),
+        );
+
+        // Deleting a route that isn't imported changes nothing.
+        assert_eq!(
+            db.delete_import_tunnel(&HashSet::from([tunnel_route("fe80::1")])),
+            HashSet::new(),
+        );
+
+        assert_eq!(
+            db.delete_import_tunnel(&HashSet::from([tunnel_route("fe80::2")])),
+            HashSet::from([tunnel_origin()]),
+        );
+        assert!(db.imported_tunnel().is_empty());
+    }
+
+    #[test]
+    fn test_import_notifies_watchers_only_on_change() {
+        let db = Db::new();
+        let mut rx = db.watch();
+
+        db.import(&HashSet::from([route("fe80::1")]));
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+
+        db.import(&HashSet::from([route("fe80::1")]));
+        db.delete_import(&HashSet::from([route("fe80::2")]));
+        assert!(!rx.has_changed().unwrap());
+    }
+
+    /// An import or a delete of a batch of routes.
+    #[derive(Debug, Clone)]
+    enum Op<R> {
+        Import(HashSet<R>),
+        Delete(HashSet<R>),
+    }
+
+    /// The nexthops of the generated routes. There are more nexthops than
+    /// destinations or paths so that the same destination and path is often
+    /// learned through more than one nexthop.
+    const NEXTHOPS: [&str; 3] = ["fe80::1", "fe80::2", "fe80::3"];
+
+    fn route_strategy() -> impl Strategy<Value = Route> + Clone {
+        let destinations = ["fd00:1::/64", "fd00:2::/64"];
+        let paths = [vec!["server0"], vec!["server0", "transit0"]];
+        (0..destinations.len(), 0..paths.len(), 0..NEXTHOPS.len()).prop_map(
+            move |(d, p, n)| Route {
+                destination: destinations[d].parse().unwrap(),
+                nexthop: NEXTHOPS[n].parse().unwrap(),
+                // An interface goes with each nexthop, as it does for real
+                // peers.
+                ifname: format!("test{n}"),
+                path: paths[p].iter().map(|s| s.to_string()).collect(),
+            },
+        )
+    }
+
+    fn tunnel_route_strategy() -> impl Strategy<Value = TunnelRoute> + Clone {
+        let prefixes = ["10.0.0.0/24", "10.1.0.0/24"];
+        (0..prefixes.len(), 0..NEXTHOPS.len()).prop_map(move |(p, n)| {
+            TunnelRoute {
+                origin: TunnelOrigin {
+                    overlay_prefix: prefixes[p].parse().unwrap(),
+                    boundary_addr: "fd00:a::1".parse().unwrap(),
+                    vni: 99,
+                    metric: 100,
+                },
+                nexthop: NEXTHOPS[n].parse().unwrap(),
+            }
+        })
+    }
+
+    fn ops_strategy<R: std::hash::Hash + Eq + std::fmt::Debug + Clone>(
+        route: impl Strategy<Value = R> + Clone,
+    ) -> impl Strategy<Value = Vec<Op<R>>> {
+        let batch = proptest::collection::hash_set(route, 0..4);
+        let op = prop_oneof![
+            batch.clone().prop_map(Op::Import),
+            batch.prop_map(Op::Delete),
+        ];
+        proptest::collection::vec(op, 0..32)
+    }
+
+    fn path_vectors(routes: &HashSet<Route>) -> HashSet<PathVector> {
+        routes.iter().cloned().map(PathVector::from).collect()
+    }
+
+    fn origins(routes: &HashSet<TunnelRoute>) -> HashSet<TunnelOrigin> {
+        routes.iter().map(|r| r.origin).collect()
+    }
+
+    proptest! {
+        /// `import` returns exactly the path vectors that the call added to
+        /// the set of reachable path vectors, and `delete_import` returns
+        /// exactly the ones it removed. Watchers are notified only when the
+        /// imported set changed.
+        #[test]
+        fn prop_import_and_delete_return_reachability_changes(
+            ops in ops_strategy(route_strategy()),
+        ) {
+            let db = Db::new();
+            let mut rx = db.watch();
+            let mut model = HashSet::new();
+
+            for op in ops {
+                let model_before = model.clone();
+                let before = path_vectors(&model);
+                match op {
+                    Op::Import(routes) => {
+                        let added_paths = db.import(&routes);
+                        model.extend(routes);
+                        let after = path_vectors(&model);
+                        prop_assert_eq!(
+                            added_paths,
+                            after.difference(&before).cloned().collect(),
+                        );
+                    }
+                    Op::Delete(routes) => {
+                        let removed_paths = db.delete_import(&routes);
+                        model.retain(|r| !routes.contains(r));
+                        let after = path_vectors(&model);
+                        prop_assert_eq!(
+                            removed_paths,
+                            before.difference(&after).cloned().collect(),
+                        );
+                    }
+                }
+                prop_assert_eq!(db.imported(), model.clone());
+                prop_assert_eq!(rx.has_changed().unwrap(), model != model_before);
+                rx.mark_unchanged();
+            }
+        }
+
+        /// `import_tunnel` and `delete_import_tunnel` return exactly the
+        /// tunnel origins that the call made reachable or unreachable.
+        /// Watchers are notified only when the imported tunnel set changed.
+        #[test]
+        fn prop_tunnel_import_and_delete_return_reachability_changes(
+            ops in ops_strategy(tunnel_route_strategy()),
+        ) {
+            let db = Db::new();
+            let mut rx = db.watch();
+            let mut model = HashSet::new();
+
+            for op in ops {
+                let model_before = model.clone();
+                let before = origins(&model);
+                match op {
+                    Op::Import(routes) => {
+                        let added_origins = db.import_tunnel(&routes);
+                        model.extend(routes);
+                        let after = origins(&model);
+                        prop_assert_eq!(
+                            added_origins,
+                            after.difference(&before).copied().collect(),
+                        );
+                    }
+                    Op::Delete(routes) => {
+                        let removed_origins = db.delete_import_tunnel(&routes);
+                        model.retain(|r| !routes.contains(r));
+                        let after = origins(&model);
+                        prop_assert_eq!(
+                            removed_origins,
+                            before.difference(&after).copied().collect(),
+                        );
+                    }
+                }
+                prop_assert_eq!(db.imported_tunnel(), model.clone());
+                prop_assert_eq!(rx.has_changed().unwrap(), model != model_before);
+                rx.mark_unchanged();
+            }
+        }
+    }
+
+    /// Several threads import and delete the same path vector through
+    /// different nexthops at the same time, as the exchange servers for two
+    /// links to the same transit router can. Over the whole run, the number of
+    /// times the path vector became reachable must equal the number of times
+    /// it became unreachable. If they differ, a downstream peer was told about
+    /// it twice or was never told it went away.
+    #[test]
+    fn test_concurrent_import_and_delete_balance() {
+        const ITERATIONS: usize = 10_000;
+        let db = Db::new();
+        let barrier = std::sync::Barrier::new(NEXTHOPS.len());
+
+        let (added_paths, removed_paths) = std::thread::scope(|s| {
+            let handles: Vec<_> = NEXTHOPS
+                .iter()
+                .map(|nexthop| {
+                    let db = &db;
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        let routes = HashSet::from([route(nexthop)]);
+                        let mut added_paths = 0;
+                        let mut removed_paths = 0;
+                        barrier.wait();
+                        for _ in 0..ITERATIONS {
+                            added_paths += db.import(&routes).len();
+                            removed_paths += db.delete_import(&routes).len();
+                        }
+                        (added_paths, removed_paths)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold((0, 0), |(a, w), (ta, tw)| (a + ta, w + tw))
+        });
+
+        assert!(db.imported().is_empty());
+        assert!(added_paths > 0);
+        assert_eq!(added_paths, removed_paths);
     }
 }

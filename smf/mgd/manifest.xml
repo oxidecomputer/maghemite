@@ -5,9 +5,14 @@
 
 <service name='oxide/mgd' type='service' version='1'>
   <create_default_instance enabled='false' />
+
   <dependency name='network' grouping='require_all' restart_on='none'
     type='service'>
-  <service_fmri value='svc:/milestone/network:default' />
+    <service_fmri value='svc:/milestone/network:default' />
+  </dependency>
+
+  <dependency name='zone_network_setup' grouping='require_all' restart_on='none' type='service'>
+    <service_fmri value='svc:/oxide/zone-network-setup:default' />
   </dependency>
 
   <exec_method type='method' name='start'
@@ -19,8 +24,7 @@
   <exec_method type='method' name='stop' exec=':kill' timeout_seconds='0' />
 
   <property_group name='config' type='application'>
-     <propval name='admin_host' type='astring' value='::' />
-     <propval name='admin_port' type='count' value='4676' />
+     <propval name='address' type='astring' value='[::1]:4676' />
      <propval name='dns_servers' type='astring' value='unknown' />
      <propval name='rack_uuid' type='astring' value='unknown' />
      <propval name='sled_uuid' type='astring' value='unknown' />
