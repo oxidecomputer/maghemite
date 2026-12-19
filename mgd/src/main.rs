@@ -17,6 +17,9 @@ use mg_api_types::bgp::config::{
 use mg_api_types::rdb::neighbor::{BgpNeighborInfo, BgpUnnumberedNeighborInfo};
 use mg_api_types::rdb::router::BgpRouterInfo;
 use mg_api_types_versions::v11;
+use mg_common::api_server::{
+    ApiServerSet, spawn_api_server_manager, write_port_file,
+};
 use mg_common::cli::oxide_cli_style;
 use mg_common::lock;
 use mg_common::log::init_logger;
@@ -147,8 +150,16 @@ fn main() -> anyhow::Result<()> {
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     let log = init_logger();
 
+    let listen_addresses = if mg_common::smf::is_smf_active() {
+        mg_common::smf::get_listen_addresses_from_smf()
+            .context("read listen addresses from smf")?
+    } else {
+        vec![SocketAddr::new(args.admin_addr, args.admin_port)]
+    };
+    let (addr_tx, mut addr_rx) = tokio::sync::watch::channel(listen_addresses);
+
     let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(1);
-    handle_signals(sig_rx, log.clone())
+    handle_signals(sig_rx, addr_tx, log.clone())
         .await
         .context("set up refresh signal handler")?;
 
@@ -260,16 +271,24 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     }
 
-    let j = admin::start_server(
-        log.clone(),
-        args.admin_addr,
-        args.admin_port,
-        args.admin_port_file,
-        context.clone(),
-    )
-    .map_err(anyhow::Error::msg)
-    .context("start admin API server")?;
-    j.await.context("admin API server task failed")?;
+    let params = admin::api_server_params(&log, context.clone());
+    let mut servers = ApiServerSet::new(params, &log);
+    let initial = addr_rx.borrow_and_update().clone();
+    servers.reconcile(&initial).await;
+
+    if let Some(path) = args.admin_port_file {
+        let bound = *servers
+            .local_addrs()
+            .first()
+            .context("no mgd admin API server running")?;
+        write_port_file(&path, bound)
+            .map_err(anyhow::Error::msg)
+            .context("write mgd admin port file")?;
+    }
+
+    spawn_api_server_manager(servers, addr_rx)
+        .await
+        .context("API server manager task failed")?;
     Ok(())
 }
 

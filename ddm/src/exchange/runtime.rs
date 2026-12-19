@@ -11,7 +11,7 @@ use super::ExchangeError;
 use crate::db::Route;
 use crate::discovery::Version;
 use crate::sm::{Config, Event, PeerEvent, PeerIdentity, SmContext};
-use crate::{err, inf, wrn};
+use crate::{dbg, err, inf, wrn};
 use ddm_api_types::db::{RouterKind, TunnelRoute};
 use ddm_protocol::{v2, v3};
 use dropshot::ApiDescription;
@@ -30,10 +30,11 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use slog::{Logger, o};
+use slog_error_chain::InlineErrorChain;
 use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -153,22 +154,27 @@ pub(crate) fn pull(
     ctx: &SmContext,
     peer: &PeerIdentity,
     rt: Arc<tokio::runtime::Handle>,
-    stop: Arc<AtomicBool>,
 ) -> Result<(), ExchangeError> {
     let pr: v3::PullResponse = match peer.version {
         Version::V2 => do_pull_v2(ctx, peer.addr, &rt)?.into(),
         Version::V3 => do_pull(ctx, peer.addr, &rt)?,
     };
 
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-
     let update = v3::Update::announce(pr);
 
     handle_update(&update, ctx, peer);
 
     Ok(())
+}
+
+// The maximum number of bytes we can send in a push.
+fn max_push_body(version: Version) -> usize {
+    match version {
+        // While the released version of V3 supports up to 1MB, that happened
+        // mid version. So to be on the safe side for upgrading dev environments
+        // that may have early versions of V3, assume 1KB.
+        Version::V2 | Version::V3 => 1024,
+    }
 }
 
 fn send_update(
@@ -179,43 +185,45 @@ fn send_update(
     rt: Arc<tokio::runtime::Handle>,
     log: Logger,
 ) -> Result<(), ExchangeError> {
-    ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
-    match peer.version {
+    // Serialize the payload to send
+    let payload = match peer.version {
         Version::V2 => {
-            send_update_v2(ctx, config, update.into(), peer.addr, rt, log)
+            serde_json::to_string(&v2::Update::from(update.clone()))?
         }
-        Version::V3 => send_update_v3(ctx, config, update, peer.addr, rt, log),
+        Version::V3 => serde_json::to_string(&update)?,
+    };
+
+    // If the payload is greater than the max push size, split it in two and
+    // recurse. There is technically a case where `update.split()` can return
+    // `None` when there is only 1 announcement or 1 withdraw and the update
+    // cannot be split. In this case the update will be sent anyway, but it also
+    // should not happen in practice. It would require a single announcement or
+    // withdraw to be over the max push limit. Versions of ddm prior to pending
+    // message aggregation and update splitting would also fail to deliver such
+    // updates.
+    if payload.len() > max_push_body(peer.version) {
+        dbg!(
+            log,
+            ctx.config.if_name,
+            "update is oversized ({} bytes), splitting",
+            payload.len(),
+        );
+        if let Some((a, b)) = update.split() {
+            send_update(ctx, config.clone(), a, peer, rt.clone(), log.clone())?;
+            return send_update(ctx, config, b, peer, rt, log);
+        } else {
+            err!(log, ctx.config.if_name, "update is unsplittable: {payload}");
+        }
     }
-}
 
-fn send_update_v2(
-    ctx: &SmContext,
-    config: Config,
-    update: v2::Update,
-    addr: Ipv6Addr,
-    rt: Arc<tokio::runtime::Handle>,
-    log: Logger,
-) -> Result<(), ExchangeError> {
-    let payload = serde_json::to_string(&update)?;
+    // Send the update
+    ctx.stats.updates_sent.fetch_add(1, Ordering::Relaxed);
     let uri = format!(
-        "http://[{}%{}]:{}/v2/push",
-        addr, config.if_index, config.exchange_port,
-    );
-    send_update_common(ctx, uri, payload, config, rt, log)
-}
-
-fn send_update_v3(
-    ctx: &SmContext,
-    config: Config,
-    update: v3::Update,
-    addr: Ipv6Addr,
-    rt: Arc<tokio::runtime::Handle>,
-    log: Logger,
-) -> Result<(), ExchangeError> {
-    let payload = serde_json::to_string(&update)?;
-    let uri = format!(
-        "http://[{}%{}]:{}/v3/push",
-        addr, config.if_index, config.exchange_port,
+        "http://[{}%{}]:{}/{}/push",
+        peer.addr,
+        config.if_index,
+        config.exchange_port,
+        peer.version.path()
     );
     send_update_common(ctx, uri, payload, config, rt, log)
 }
@@ -262,7 +270,7 @@ fn send_update_common(
                     config.if_name,
                     "peer request error to {}: {}",
                     uri,
-                    e,
+                    InlineErrorChain::new(&e),
                 );
                 ctx.stats.update_send_fail.fetch_add(1, Ordering::Relaxed);
                 Err(e.into())
@@ -297,6 +305,7 @@ pub fn handler(
 
     let config = ConfigDropshot {
         bind_address: sa.into(),
+        default_request_body_max_bytes: 1024 * 1024, // 1 MB
         ..Default::default()
     };
 
@@ -489,20 +498,25 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
         return;
     }
 
+    // Redistribute only what changed in the db. Most of a periodic pull is
+    // routes we already have, and pushing those to every other peer again
+    // tells them nothing new.
+    let mut changes = v3::Update::default();
+
     if let Some(underlay_update) = &update.underlay {
-        handle_underlay_update(underlay_update, ctx, peer);
+        changes.underlay = handle_underlay_update(underlay_update, ctx, peer);
     }
 
     if let Some(tunnel_update) = &update.tunnel {
-        handle_tunnel_update(tunnel_update, ctx, peer);
+        changes.tunnel = handle_tunnel_update(tunnel_update, ctx, peer);
     }
 
     // distribute updates, unless there is nothing to distribute
 
     if ctx.config.kind == RouterKind::Transit
-        && let Err(e) = ctx
-            .tx
-            .send(Event::Peer(PeerEvent::Redistribute(update.clone())))
+        && !changes.is_empty()
+        && let Err(e) =
+            ctx.tx.send(Event::Peer(PeerEvent::Redistribute(changes)))
     {
         wrn!(
             ctx.log,
@@ -512,11 +526,14 @@ fn handle_update(update: &v3::Update, ctx: &SmContext, peer: &PeerIdentity) {
     }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which tunnel origins are reachable, or `None` if
+/// nothing changed.
 fn handle_tunnel_update(
     update: &v3::TunnelUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::TunnelUpdate> {
     let mut import = HashSet::new();
     let mut remove = HashSet::new();
     let db = &ctx.db;
@@ -532,7 +549,7 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.import_tunnel(&import);
+    let added_origins = db.import_tunnel(&import);
 
     for x in &update.withdraw {
         remove.insert(TunnelRoute {
@@ -545,14 +562,27 @@ fn handle_tunnel_update(
             nexthop: peer.addr,
         });
     }
-    db.delete_import_tunnel(&remove);
+    let removed_origins = db.delete_import_tunnel(&remove);
+
+    let changes = v3::TunnelUpdate {
+        announce: added_origins,
+        withdraw: removed_origins,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }
 
+/// Apply `update` from `peer` to the db, returning the announcements and
+/// withdrawals that changed which path vectors are reachable, or `None` if
+/// nothing changed.
 fn handle_underlay_update(
     update: &v3::UnderlayUpdate,
     ctx: &SmContext,
     peer: &PeerIdentity,
-) {
+) -> Option<v3::UnderlayUpdate> {
     let mut import = HashSet::new();
     let db = &ctx.db;
 
@@ -569,7 +599,7 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.import(&import);
+    let added_paths = db.import(&import);
 
     let mut withdraw = HashSet::new();
     for prefix in &update.withdraw {
@@ -580,5 +610,15 @@ fn handle_underlay_update(
             path: prefix.path.clone(),
         });
     }
-    db.delete_import(&withdraw);
+    let removed_paths = db.delete_import(&withdraw);
+
+    let changes = v3::UnderlayUpdate {
+        announce: added_paths,
+        withdraw: removed_paths,
+    };
+    if changes.is_empty() {
+        None
+    } else {
+        Some(changes)
+    }
 }

@@ -5,12 +5,15 @@
 use crate::smf::smf_refresh;
 use ddm::admin::ApiHandlerContext;
 use slog::{Logger, error, info};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 
 pub(crate) async fn handle_signals(
     mut ch: Receiver<Arc<Mutex<ApiHandlerContext>>>,
+    addr_tx: watch::Sender<Vec<SocketAddr>>,
     log: Logger,
 ) -> anyhow::Result<()> {
     let mut sigusr1 = signal(SignalKind::user_defined1())?;
@@ -26,7 +29,9 @@ pub(crate) async fn handle_signals(
 
         loop {
             sigusr1.recv().await;
-            if let Err(e) = smf_refresh(ctx.clone(), log.clone()).await {
+            if let Err(e) =
+                smf_refresh(ctx.clone(), &addr_tx, log.clone()).await
+            {
                 error!(log, "smf update on sigusr1 failed: {e}");
             }
         }
