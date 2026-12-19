@@ -336,7 +336,7 @@ dependencies = [
  "mg-api-types",
  "mg-common",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdb",
  "slog",
  "slog-error-chain",
@@ -368,7 +368,7 @@ dependencies = [
  "pretty-hex",
  "pretty_assertions",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdb",
  "rhai",
  "schemars 0.8.22",
@@ -4016,7 +4016,7 @@ dependencies = [
  "prettyplease",
  "propolis-client",
  "quote",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "reqwest 0.13.5",
  "ron",
@@ -4058,7 +4058,7 @@ dependencies = [
  "nvpair",
  "nvpair-sys",
  "oxnet",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rusty-doors",
  "socket2",
  "thiserror 2.0.21",
@@ -4401,7 +4401,7 @@ dependencies = [
  "ddm-api-types-versions 0.1.0",
  "ddm-api-types-versions 0.1.0 (git+https://github.com/oxidecomputer/maghemite?rev=fc9563cea463926d1a7f57b9c920044246cc8b63)",
  "oxnet",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde_json",
  "slog",
  "slog-async",
@@ -4466,7 +4466,7 @@ dependencies = [
  "oximeter-producer",
  "oxnet",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rdb",
  "slog",
  "slog-error-chain",
@@ -5342,7 +5342,7 @@ dependencies = [
  "cfg-if",
  "illumos-sys-hdrs 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
  "opte 0.1.0 (git+https://github.com/oxidecomputer/opte?rev=b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5)",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "tabwriter",
  "uuid",
@@ -6370,7 +6370,7 @@ dependencies = [
  "chacha20 0.10.1",
  "core_detect",
  "num-traits",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xorshift",
  "regex-syntax",
  "rusty-fork",
@@ -6446,7 +6446,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -6517,9 +6517,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20 0.10.1",
  "getrandom 0.4.3",
