@@ -338,15 +338,20 @@ the corresponding client version".)
 
 ## Where does my type live?
 
-Open `mg-api-types-versions/src/latest.rs` and search for the
-type. The `pub use crate::vN::path::to::TypeName;` line points
-straight at the canonical version module on disk. That is the only
-place the type is defined.
+Open `mg-api-types/versions/src/latest.rs` and search for the type.
+For a versioned type, the `pub use` declaration presents the version module,
+then look for that module's `#[path]` in `lib.rs` to find the source directory.
+For example, `MulticastRouteKey` was introduced in `multicast_support/mrib.rs`.
 
-For the *facade* path business logic uses, strip
-`mg_api_types_versions::latest::` from the front:
-`mg_api_types_versions::latest::rdb::rib::AddressFamily` is reached as
-`mg_api_types::rdb::rib::AddressFamily`.
+The facade (`mg-api-types/src/mrib.rs`) re-exports `latest::mrib::*`, and
+any domain logic can import the key as `mg_api_types::mrib::MulticastRouteKey`.
+
+Maghemite uses Dendrite's validated address types for the multicast groups
+and unicast sources (`ExternalMulticastIpv4`/`ExternalMulticastIpv6` and
+`UnicastAddrV4`/`UnicastAddrV6`, re-exported from `dpd-types-versions` in
+`multicast_support/mrib.rs`). The IPv4 and IPv6 keys pair a group with an
+optional source of the same IP address family, where source-specific
+multicast (SSM) groups require a source.
 
 ## Walkthrough: adding a new published type to the latest version
 
