@@ -717,8 +717,8 @@ async fn run_trio_tests(
         let failed_announces = || -> Result<usize> {
             Ok(zt1
                 .zexec(
-                    "grep -c 'tfportrear0_0] expiring peer .* failed announce' \
-                    /opt/ddmd.log || true",
+                    "grep -c 'tfportrear0_0/v6] expiring peer \
+                    .* failed announce' /opt/ddmd.log || true",
                 )?
                 .trim()
                 .parse()?)
@@ -1665,6 +1665,33 @@ async fn run_sextet_tests(
     };
     t1.set_external_peers(&ext_peers_qsfp0).await?;
     t2.set_external_peers(&ext_peers_qsfp1).await?;
+    assert_peer_counts!(PeerCounts::default().server(1).transit(3));
+
+    //
+    // A request with a single invalid name is rejected in its entirety;
+    // t1 keeps qsfp0. We use "z-invalid" to ensure that a valid name sorts
+    // first within the `BTreeSet`, catching a partial update.
+    //
+
+    let ext_peers_mixed = ExternalPeers {
+        address_objects: [QSFP1, "tfportqsfp1_0/z-invalid"]
+            .map(String::from)
+            .into(),
+    };
+    let err = t1.set_external_peers(&ext_peers_mixed).await.unwrap_err();
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(400), "{err}");
+    assert_eq!(t1.get_external_peers().await?.into_inner(), ext_peers_qsfp0);
+
+    // `peer_count` would miss a qsfp1 session in `Init` or `Solicit`.
+    let t1_external: BTreeSet<String> = t1
+        .get_peers()
+        .await?
+        .into_inner()
+        .into_iter()
+        .filter(|(_, info)| info.external)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(t1_external, ext_peers_qsfp0.address_objects);
     assert_peer_counts!(PeerCounts::default().server(1).transit(3));
 
     //

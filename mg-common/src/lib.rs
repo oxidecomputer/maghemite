@@ -5,6 +5,7 @@
 pub mod api_server;
 pub mod cli;
 pub mod log;
+pub mod net;
 pub mod nexus;
 pub mod smf;
 pub mod stats;

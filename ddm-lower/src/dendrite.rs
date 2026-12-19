@@ -4,13 +4,15 @@
 
 //! The dendrite backend for ddm-lower
 
-use crate::{InterfaceName, Route};
+use crate::Route;
 use dpd_client::Error as ProgenitorError;
 use dpd_client::types::error::ConversionError;
 use dpd_client::types::{
     Ipv6Route, Ipv6RouteUpdate, LinkId, PortId, Qsfp, Rear,
 };
 use dpd_client::{Client, ClientState};
+use mg_common::net::{InterfaceName, InterfaceNameError};
+use oxnet::Ipv6Net;
 use slog::Logger;
 use slog::{error, info, o};
 use slog_error_chain::SlogInlineError;
@@ -21,6 +23,8 @@ const DDM_DPD_TAG: &str = "ddmd";
 
 #[derive(thiserror::Error, Debug, SlogInlineError)]
 pub enum Error {
+    #[error("invalid tfport interface name")]
+    InvalidInterfaceName(#[from] InterfaceNameError),
     #[error("invalid port prefix: expected tfportrear or tfportqsfp, got {0}")]
     InvalidPortPrefix(InterfaceName),
     #[error("invalid rear port name {port_name} for interface {ifname}")]
@@ -89,11 +93,7 @@ impl DendriteBackend {
                     .targets
                     .into_iter()
                     .filter(|t| t.tag == DDM_DPD_TAG)
-                    .map(move |t| Route {
-                        dest,
-                        gw: t.tgt_ip,
-                        ifname: ifname_for_port_link(&t.port_id, &t.link_id),
-                    })
+                    .filter_map(move |t| self.route_from_target(dest, t))
             }));
 
             page_token = page.next_page;
@@ -103,6 +103,39 @@ impl DendriteBackend {
         }
 
         Ok(routes)
+    }
+
+    fn route_from_target(
+        &self,
+        dest: Ipv6Net,
+        target: Ipv6Route,
+    ) -> Option<Route> {
+        let ifname = ifname_for_port_link(&target.port_id, &target.link_id)
+            .map_err(Error::from)
+            .inspect_err(|error| {
+                // TODO: Report the number of invalid targets from the last
+                // complete listing.
+                //
+                // A skipped route is never "viewed" as installed, meaning that
+                // the reconciler won't remove it and this may be the only
+                // signal.
+                error!(
+                    self.log,
+                    "skipping target with invalid tfport name";
+                    "dest" => %dest,
+                    "nexthop" => %target.tgt_ip,
+                    "port_id" => %target.port_id,
+                    "link_id" => target.link_id.0,
+                    error
+                );
+            })
+            .ok()?;
+
+        Some(Route {
+            dest,
+            gw: target.tgt_ip,
+            ifname,
+        })
     }
 
     /// Add underlay routes to dendrite, returning any errors encountered.
@@ -236,7 +269,6 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
         .as_str()
         .strip_prefix("tfportrear")
         .and_then(|x| x.strip_suffix("_0"))
-        .map(|x| x.trim())
         .and_then(|x| x.parse::<u8>().ok())
     {
         let port_name = format!("rear{}", egress_port_num);
@@ -252,7 +284,6 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
         .as_str()
         .strip_prefix("tfportqsfp")
         .and_then(|x| x.strip_suffix("_0"))
-        .map(|x| x.trim())
         .and_then(|x| x.parse::<u8>().ok())
     {
         let port_name = format!("qsfp{}", egress_port_num);
@@ -274,17 +305,20 @@ fn port_id_for_ifname(ifname: &InterfaceName) -> Result<PortId, Error> {
 //
 // This must agree with `tfport_name` in dendrite's tfportd, which is what
 // actually names these devices.
-fn ifname_for_port_link(port_id: &PortId, link_id: &LinkId) -> InterfaceName {
+fn ifname_for_port_link(
+    port_id: &PortId,
+    link_id: &LinkId,
+) -> Result<InterfaceName, InterfaceNameError> {
     InterfaceName::new(format!("tfport{port_id}_{}", link_id.0))
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
     fn ifname(s: &str) -> InterfaceName {
-        InterfaceName::new(s)
+        s.parse().unwrap()
     }
 
     #[test]
@@ -292,7 +326,7 @@ mod test {
         for name in ["tfportrear0_0", "tfportrear31_0", "tfportqsfp7_0"] {
             let port_id = port_id_for_ifname(&ifname(name)).unwrap();
             assert_eq!(
-                ifname_for_port_link(&port_id, &LinkId(0)),
+                ifname_for_port_link(&port_id, &LinkId(0)).unwrap(),
                 ifname(name),
                 "{name}"
             );
@@ -304,9 +338,29 @@ mod test {
             ifname_for_port_link(
                 &port_id_for_ifname(&ifname("tfportqsfp1_0")).unwrap(),
                 &LinkId(2),
-            ),
+            )
+            .unwrap(),
             ifname("tfportqsfp1_2"),
         );
+    }
+
+    #[test]
+    fn test_ifname_for_max_link_id() {
+        // Given dpd's current `PortId` and `LinkId` types, the longest tfport
+        // names are 16 bytes (`LIFNAMSIZ - 1` is 31). We still handle the
+        // error in `list_underlay_routes` because a change in dpd's port
+        // naming convention shouldn't abort ddmd.
+        for (port, name) in [
+            ("int0", "tfportint0_255"),
+            ("rear31", "tfportrear31_255"),
+            ("qsfp31", "tfportqsfp31_255"),
+        ] {
+            let port_id = PortId::try_from(port).unwrap();
+            assert_eq!(
+                ifname_for_port_link(&port_id, &LinkId(u8::MAX)).unwrap(),
+                ifname(name),
+            );
+        }
     }
 
     #[test]

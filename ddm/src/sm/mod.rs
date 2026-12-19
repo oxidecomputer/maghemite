@@ -14,6 +14,7 @@ use ddm_api_types::net::TunnelOrigin;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate};
 use iddqd::{IdOrdItem, id_upcast};
+use mg_common::net::AddrObj;
 use oxnet::Ipv6Net;
 use slog::Logger;
 use std::collections::{BTreeMap, HashSet};
@@ -48,7 +49,7 @@ pub enum AdminEvent {
     /// identified by its address object name, can be reached using the
     /// provided sender.
     NewExternalPeer {
-        aobj_name: String,
+        addrobj_name: AddrObj,
         tx: Sender<Event>,
     },
 
@@ -187,12 +188,9 @@ pub struct Config {
     /// Interface this state machine is associated with.
     pub if_index: u32,
 
-    /// Interface name this state machine is associated with.
-    pub if_name: String,
-
     /// Address object name the state machine uses for peering. Must correspond
     /// to IPv6 link local address.
-    pub aobj_name: String,
+    pub addrobj_name: AddrObj,
 
     /// Link local Ipv6 address this state machine is associated with
     pub addr: Ipv6Addr,
@@ -290,7 +288,6 @@ impl Display for PeerIdentity {
 #[derive(Clone, Debug)]
 pub struct InterfaceState {
     pub if_index: u32,
-    pub if_name: String,
     pub external: bool,
     pub fsm_state: FsmState,
     pub last_fsm_state_change: Instant,
@@ -336,7 +333,6 @@ impl Default for InterfaceState {
     fn default() -> Self {
         Self {
             if_index: 0,
-            if_name: String::new(),
             external: false,
             fsm_state: FsmState::Init,
             last_fsm_state_change: Instant::now(),
@@ -362,10 +358,9 @@ impl Interface {
         self.0.send_modify(|i| i.transition(state));
     }
 
-    pub fn set_if_info(&self, index: u32, name: String) {
+    pub fn set_if_info(&self, index: u32) {
         self.0.send_modify(|i| {
             i.if_index = index;
-            i.if_name = name;
         });
     }
 
@@ -396,7 +391,7 @@ pub struct SmContext {
     pub config: Config,
     pub db: Db,
     pub tx: Sender<Event>,
-    pub event_channels: BTreeMap<String, Sender<Event>>,
+    pub event_channels: BTreeMap<AddrObj, Sender<Event>>,
     pub rt: Arc<tokio::runtime::Handle>,
     pub router_id: String,
     pub iface: Interface,
@@ -422,10 +417,10 @@ impl SmContext {
 }
 
 impl IdOrdItem for SmContext {
-    type Key<'a> = &'a str;
+    type Key<'a> = &'a AddrObj;
 
     fn key(&self) -> Self::Key<'_> {
-        &self.config.aobj_name
+        &self.config.addrobj_name
     }
 
     id_upcast!();
@@ -447,7 +442,7 @@ impl StateMachine {
 #[cfg(target_os = "illumos")]
 pub(crate) fn send(
     e: Event,
-    event_channels: &mut BTreeMap<String, Sender<Event>>,
+    event_channels: &mut BTreeMap<AddrObj, Sender<Event>>,
 ) {
     event_channels.retain(|_, tx| tx.send(e.clone()).is_ok());
 }

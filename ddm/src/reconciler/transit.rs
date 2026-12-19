@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use std::net::SocketAddrV6;
 use tokio::time::MissedTickBehavior;
 
-/// Tag used in log entries where the state machines use an interface name.
+/// Tag used in log entries where the state machines use an address object
+/// name.
 const LOG_TAG: &str = "transit_reconciler";
 
 /// A reconciler for transit routers that applies the desired underlay routes

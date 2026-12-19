@@ -22,6 +22,10 @@ camino.workspace = true
 port-file.workspace = true
 slog-error-chain.workspace = true
 tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 # We need this on illumos, but must omit it on other platforms
 [target.'cfg(target_os = "illumos")'.dependencies.libnet]
