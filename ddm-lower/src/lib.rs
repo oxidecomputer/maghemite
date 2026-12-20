@@ -7,55 +7,16 @@
 //!
 //!  The underlying platform is either dendrite or illumos.
 
-use derive_more::Display;
+use mg_common::net::InterfaceName;
 use oxnet::Ipv6Net;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
 
 pub mod dendrite;
 #[cfg(target_os = "illumos")]
 pub mod illumos;
 
-// An illumos ifname
-#[derive(
-    Debug,
-    Clone,
-    Deserialize,
-    Serialize,
-    JsonSchema,
-    Display,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-)]
-pub struct InterfaceName(String);
-
-impl InterfaceName {
-    pub fn new(name: impl Into<String>) -> InterfaceName {
-        InterfaceName(name.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 // A route that can be installed in the underlying platform
-#[derive(
-    Debug,
-    Clone,
-    Deserialize,
-    Serialize,
-    JsonSchema,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Route {
     pub dest: Ipv6Net,
     pub gw: Ipv6Addr,

@@ -4,8 +4,9 @@
 
 //! The illumos backend for ddm-lower
 
-use crate::{InterfaceName, Route};
+use crate::Route;
 use ddm_api_types::net::TunnelOrigin;
+use mg_common::net::InterfaceName;
 use opte_ioctl::{self, OpteHdl};
 use oxide_vpc::api::{
     ClearVirt2BoundaryReq, IpCidr, Ipv4Cidr, Ipv4PrefixLen, Ipv6Cidr,
@@ -329,35 +330,20 @@ impl IllumosBackend {
     /// We only return an error if we fail to retrieve any routes. Errors
     /// parsing routes are logged internally.
     pub fn get_owned_routes(&self) -> Result<HashSet<Route>, Error> {
-        // Get the interfaces as strings for use below.
-        // This is so we don't allocate for every route in order to create an
-        // `InterfaceName`, but instead allocate only this small hashset of
-        // references.
-        let routable_interfaces: HashSet<_> = self
-            .routable_interfaces
-            .iter()
-            .map(|s| s.0.as_str())
-            .collect();
-
         let routes = libnet::get_routes()
             .map_err(Error::GetRoutes)?
             .iter()
             .filter_map(|r| {
-                let Some(nexthop_iface) = &r.ifx else {
-                    return None;
-                };
                 let IpAddr::V6(dest) = r.dest else {
                     return None;
                 };
                 let IpAddr::V6(gw) = r.gw else {
                     return None;
                 };
-                if !routable_interfaces.contains(nexthop_iface.as_str()) {
-                    return None;
-                }
                 if dest.is_unicast_link_local() {
                     return None;
                 }
+                let ifname = self.routable_interfaces.get(r.ifx.as_deref()?)?;
 
                 let mask: u8 = match r.mask.try_into() {
                     Ok(mask) => mask,
@@ -384,7 +370,7 @@ impl IllumosBackend {
                 Some(Route {
                     dest,
                     gw,
-                    ifname: InterfaceName::new(nexthop_iface),
+                    ifname: ifname.clone(),
                 })
             })
             .collect();

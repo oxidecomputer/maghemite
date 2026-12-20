@@ -4,14 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-derive_more.workspace = true
 ddm-api-types.workspace = true
 dpd-client.workspace = true
 libc.workspace = true
+mg-common.workspace = true
 oxnet.workspace = true
 reqwest.workspace = true
-schemars.workspace = true
-serde.workspace = true
 slog.workspace = true
 slog-error-chain.workspace = true
 thiserror.workspace = true

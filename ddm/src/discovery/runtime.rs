@@ -11,6 +11,7 @@ use super::{DiscoveryError, Version};
 use crate::sm::{Config, DiscoveryEvent, Event, PeerIdentity, SessionStats};
 use crate::{dbg, err, inf, trc, wrn};
 use ddm_api_types::db::RouterKind;
+use mg_common::net::AddrObj;
 use serde::{Deserialize, Serialize};
 use slog::Logger;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -126,7 +127,7 @@ pub(crate) fn handler(
     let mc = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
     let uc = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
 
-    dbg!(log, config.if_name, "starting discovery handler");
+    dbg!(log, config.addrobj_name, "starting discovery handler");
 
     let mc_sa: SockAddr =
         SocketAddrV6::new(DDM_MADDR, DDM_PORT, 0, config.if_index).into();
@@ -182,11 +183,11 @@ fn send_solicitations(
     spawn(move || {
         loop {
             if stop.load(Ordering::Relaxed) {
-                inf!(ctx.log, ctx.config.if_name, "stopping solicitor");
+                inf!(ctx.log, ctx.config.addrobj_name, "stopping solicitor");
                 break;
             }
             if let Err(e) = solicit(&ctx) {
-                err!(ctx.log, ctx.config.if_name, "solicit failed: {}", e);
+                err!(ctx.log, ctx.config.addrobj_name, "solicit failed: {e}");
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -225,7 +226,7 @@ fn neighbor(
                 if dt > ctx.config.expire_threshold {
                     wrn!(
                         &ctx.log,
-                        ctx.config.if_name,
+                        ctx.config.addrobj_name,
                         "neighbor {} expire",
                         &n.peer_id,
                     );
@@ -235,7 +236,7 @@ fn neighbor(
                 } else if dt > missed_solicit_threshold {
                     wrn!(
                         &ctx.log,
-                        ctx.config.if_name,
+                        ctx.config.addrobj_name,
                         "neighbor {} missed solicit interval",
                         &n.peer_id,
                     );
@@ -249,17 +250,28 @@ fn neighbor(
             if stop.load(Ordering::Relaxed) {
                 inf!(
                     &ctx.log,
-                    ctx.config.if_name,
+                    ctx.config.addrobj_name,
                     "stopping discovery neighbor thread",
                 );
-                let event = ctx.event.clone();
-                let log = ctx.log.clone();
-                let if_name = ctx.config.if_name.clone();
-                let wait = ctx.config.discovery_read_timeout;
-                drop(ctx);
+                // Drop the socket handles held by this thread before sleeping.
+                // The other threads then get time to exit before the next
+                // handler tries binding the same unicast address.
+                //
+                // We keep `config` for the timeout and address object name, and
+                // `event` and `log` for use in `emit_solicit_fail`.
+                let DiscoveryHandlerContext {
+                    hostname,
+                    config,
+                    mc_socket,
+                    uc_socket,
+                    advertisements: adv_tx,
+                    log,
+                    event,
+                } = ctx;
+                drop((hostname, mc_socket, uc_socket, adv_tx));
                 // Ensure read handlers have registered the stop event.
-                sleep(wait);
-                emit_solicit_fail(event, log, &if_name);
+                sleep(config.discovery_read_timeout);
+                emit_solicit_fail(event, log, &config.addrobj_name);
                 break;
             }
         }
@@ -280,13 +292,13 @@ fn listen(
             if stop.load(Ordering::Relaxed) {
                 inf!(
                     &ctx.log,
-                    ctx.config.if_name,
+                    ctx.config.addrobj_name,
                     "stopping discovery handler"
                 );
                 if let Err(e) = s.shutdown(Shutdown::Both) {
                     wrn!(
                         &ctx.log,
-                        ctx.config.if_name,
+                        ctx.config.addrobj_name,
                         "failed to shut down discovery socket {e:?}",
                     );
                 }
@@ -307,7 +319,7 @@ fn recv(
             if e.kind() != std::io::ErrorKind::WouldBlock {
                 err!(
                     ctx.log,
-                    ctx.config.if_name,
+                    ctx.config.addrobj_name,
                     "discovery recv: {}",
                     e.kind()
                 );
@@ -320,7 +332,7 @@ fn recv(
     let addr = match sa.as_socket_ipv6() {
         Some(sa) => *sa.ip(),
         None => {
-            err!(ctx.log, ctx.config.if_name, "non-v6 neighbor? {:?}", sa);
+            err!(ctx.log, ctx.config.addrobj_name, "non-v6 neighbor? {sa:?}");
             return None;
         }
     };
@@ -330,12 +342,12 @@ fn recv(
     let msg: DiscoveryPacket = match ispf::from_bytes_be(ibuf) {
         Ok(msg) => msg,
         Err(e) => {
-            err!(ctx.log, ctx.config.if_name, "parse discovery msg {}", e);
+            err!(ctx.log, ctx.config.addrobj_name, "parse discovery msg {e}");
             return None;
         }
     };
 
-    trc!(ctx.log, ctx.config.if_name, "recv: {:?}", msg);
+    trc!(ctx.log, ctx.config.addrobj_name, "recv: {msg:?}");
 
     Some((addr, msg))
 }
@@ -363,7 +375,7 @@ fn handle_msg(
                 // our solicitation.
                 wrn!(
                     ctx.log,
-                    ctx.config.if_name,
+                    ctx.config.addrobj_name,
                     "protocol error: advertisement version {} > {}",
                     msg.version,
                     u8::from(Version::CURRENT),
@@ -379,7 +391,11 @@ fn handle_msg(
 
         // The peer router is sending us a dead version. Log a warning and drop.
         Err(e) => {
-            wrn!(ctx.log, ctx.config.if_name, "dead protocol version: {e}");
+            wrn!(
+                ctx.log,
+                ctx.config.addrobj_name,
+                "dead protocol version: {e}"
+            );
             return;
         }
     };
@@ -412,11 +428,11 @@ fn handle_solicitation(
     stats: &Arc<SessionStats>,
     version: Version,
 ) {
-    trc!(&ctx.log, ctx.config.if_name, "solicit from {}", hostname);
+    trc!(&ctx.log, ctx.config.addrobj_name, "solicit from {hostname}");
     stats.solicitations_received.fetch_add(1, Ordering::Relaxed);
 
     if let Err(e) = advertise(ctx, Some(*sender), stats, version) {
-        err!(ctx.log, ctx.config.if_name, "icmp advertise: {}", e);
+        err!(ctx.log, ctx.config.addrobj_name, "icmp advertise: {e}");
     }
 }
 
@@ -428,7 +444,7 @@ fn handle_advertisement(
 ) {
     trc!(
         &ctx.log,
-        ctx.config.if_name,
+        ctx.config.addrobj_name,
         "advert from {}",
         &peer_id.hostname
     );
@@ -443,7 +459,7 @@ fn handle_advertisement(
         Err(TrySendError::Full(peer_id)) => {
             inf!(
                 ctx.log,
-                ctx.config.if_name,
+                ctx.config.addrobj_name,
                 "advertisement queue full, dropping advert from {peer_id}"
             );
         }
@@ -453,7 +469,7 @@ fn handle_advertisement(
             if !stop.load(Ordering::Relaxed) {
                 err!(
                     ctx.log,
-                    ctx.config.if_name,
+                    ctx.config.addrobj_name,
                     "send advertisement: neighbor thread exited"
                 );
             }
@@ -478,10 +494,9 @@ fn update_neighbor(
             if peer_id != nbr.peer_id {
                 inf!(
                     ctx.log,
-                    ctx.config.if_name,
-                    "nbr {} -> {}",
-                    nbr.peer_id,
-                    peer_id
+                    ctx.config.addrobj_name,
+                    "nbr {} -> {peer_id}",
+                    nbr.peer_id
                 );
                 nbr.peer_id = peer_id;
                 // TODO: This name should be updated, but that requires oximeter
@@ -497,7 +512,7 @@ fn update_neighbor(
             emit_nbr_update(ctx, nbr.peer_id.clone());
         }
         None => {
-            inf!(ctx.log, ctx.config.if_name, "nbr is {peer_id}",);
+            inf!(ctx.log, ctx.config.addrobj_name, "nbr is {peer_id}",);
             *nbr = Some(Neighbor {
                 peer_id: peer_id.clone(),
                 last_seen: Instant::now(),
@@ -511,19 +526,23 @@ fn update_neighbor(
 
 fn emit_nbr_update(ctx: &DiscoveryHandlerContext, peer: PeerIdentity) {
     if let Err(e) = ctx.event.send(DiscoveryEvent::Advertise(peer).into()) {
-        err!(ctx.log, ctx.config.if_name, "send nbr event: {}", e);
+        err!(ctx.log, ctx.config.addrobj_name, "send nbr event: {e}");
     }
 }
 
 fn emit_nbr_expire(ctx: &DiscoveryHandlerContext) {
     if let Err(e) = ctx.event.send(DiscoveryEvent::Expire.into()) {
-        err!(ctx.log, ctx.config.if_name, "send nbr expire: {}", e);
+        err!(ctx.log, ctx.config.addrobj_name, "send nbr expire: {e}");
     }
 }
 
-fn emit_solicit_fail(event: Sender<Event>, log: Logger, if_name: &str) {
+fn emit_solicit_fail(
+    event: Sender<Event>,
+    log: Logger,
+    addrobj_name: &AddrObj,
+) {
     if let Err(e) = event.send(DiscoveryEvent::SolicitFail.into()) {
-        err!(log, if_name, "send solicit fail: {}", e);
+        err!(log, addrobj_name, "send solicit fail: {e}");
     }
 }
 
