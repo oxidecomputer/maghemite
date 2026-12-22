@@ -179,6 +179,28 @@ pub mod rdb {
     pub use crate::impls::rdb::constants::DEFAULT_RIB_PRIORITY_STATIC;
 }
 
+pub mod mrib {
+    pub use crate::v15::mrib::EmbeddedIpv4;
+    pub use crate::v15::mrib::ExternalMulticastIp;
+    pub use crate::v15::mrib::ExternalMulticastIpError;
+    pub use crate::v15::mrib::ExternalMulticastIpFamily;
+    pub use crate::v15::mrib::ExternalMulticastIpv4;
+    pub use crate::v15::mrib::ExternalMulticastIpv6;
+    pub use crate::v15::mrib::InvalidEmbeddedRp;
+    pub use crate::v15::mrib::InvalidMulticastSource;
+    pub use crate::v15::mrib::MulticastRoute;
+    pub use crate::v15::mrib::MulticastRouteError;
+    pub use crate::v15::mrib::MulticastRouteKey;
+    pub use crate::v15::mrib::MulticastRouteKeyV4;
+    pub use crate::v15::mrib::MulticastRouteKeyV6;
+    pub use crate::v15::mrib::MulticastSourceError;
+    pub use crate::v15::mrib::MulticastSourceProtocol;
+    pub use crate::v15::mrib::UnderlayMulticastError;
+    pub use crate::v15::mrib::UnderlayMulticastIpv6;
+    pub use crate::v15::mrib::UnicastAddrV4;
+    pub use crate::v15::mrib::UnicastAddrV6;
+}
+
 pub mod ndp {
     pub use crate::v5::ndp::NdpInterface;
     pub use crate::v5::ndp::NdpInterfaceSelector;
