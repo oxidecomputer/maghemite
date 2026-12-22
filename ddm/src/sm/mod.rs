@@ -7,10 +7,11 @@
 //! in the [`state`] submodule and is illumos-only, since it reads interface
 //! addressing through `libnet`.
 
-use crate::db::Db;
+use crate::db::{Db, MulticastPeer};
 use crate::discovery::{self, Version};
 use ddm_api_types::db::{Peer, PeerInfo, PeerStatus, RouterKind};
-use ddm_api_types::net::TunnelOrigin;
+use ddm_api_types::net::{MulticastDestination, TunnelOrigin};
+use ddm_protocol::v3;
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 use ddm_protocol::v3::{PathVector, TunnelUpdate, UnderlayUpdate};
 use iddqd::{IdOrdItem, id_upcast};
@@ -19,9 +20,9 @@ use slog::Logger;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 use std::net::Ipv6Addr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -32,16 +33,16 @@ pub(crate) mod state;
 
 #[derive(Debug, Clone)]
 pub enum AdminEvent {
-    /// Announce a set of IPv6 prefixes
+    /// Announce locally originated routes.
     Announce(PrefixSet),
 
-    /// Withdraw a set of IPv6 prefixes
+    /// Withdraw locally originated routes.
     Withdraw(PrefixSet),
 
-    /// Expire the peer at the specified address
+    /// Expire the peer at the specified address.
     Expire(Ipv6Addr),
 
-    /// Synchronize with active peers by pulling their prefixes.
+    /// Pull routes from active peers.
     Sync,
 
     /// A new external peer has been added to the router. Its state machine,
@@ -60,6 +61,7 @@ pub enum AdminEvent {
 pub enum PrefixSet {
     Underlay(HashSet<Ipv6Net>),
     Tunnel(HashSet<TunnelOrigin>),
+    Multicast(HashSet<MulticastDestination>),
 }
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
@@ -80,6 +82,10 @@ impl PrefixSet {
             PrefixSet::Tunnel(endpoints) => {
                 TunnelUpdate::announce(endpoints).into()
             }
+            PrefixSet::Multicast(dsts) => {
+                v3::MulticastUpdate::announce(Self::multicast_paths(dsts))
+                    .into()
+            }
         }
     }
 
@@ -99,21 +105,34 @@ impl PrefixSet {
             PrefixSet::Tunnel(endpoints) => {
                 TunnelUpdate::withdraw(endpoints).into()
             }
+            PrefixSet::Multicast(dsts) => {
+                v3::MulticastUpdate::withdraw(Self::multicast_paths(dsts))
+                    .into()
+            }
         }
+    }
+
+    fn multicast_paths(
+        dsts: HashSet<MulticastDestination>,
+    ) -> HashSet<v3::MulticastPathVector> {
+        dsts.into_iter()
+            .map(|destination| v3::MulticastPathVector {
+                destination,
+                path: Vec::new(),
+            })
+            .collect()
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum PeerEvent {
-    /// Upon reception of this event, a state machine is to push the update to
-    /// its peer.
-    Push(ddm_protocol::v3::Update),
+    /// Send the update to the peer on this interface.
+    Push(Arc<v3::Update>),
 
-    /// Upon reception of this event, a state machine is to redistribute the
-    /// update to it's sibling routers through it's event channels. The state
-    /// machine is responsible for maintaining the path vector and performing
-    /// loop breaking.
-    Redistribute(ddm_protocol::v3::Update),
+    /// Forward the update to the other state machines.
+    ///
+    /// On expiry, we forward only the withdrawals from queued updates.
+    Redistribute(Box<v3::Update>),
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +155,9 @@ pub enum Event {
     Discovery(DiscoveryEvent),
     Peer(PeerEvent),
     Admin(AdminEvent),
+    /// On a transit router, `drain_withdrawals` queues this marker and
+    /// reads through it before the state machine leaves `Exchange`.
+    DrainComplete,
 }
 
 impl From<DiscoveryEvent> for Event {
@@ -256,6 +278,16 @@ pub struct PeerIdentity {
     pub version: Version,
 }
 
+impl PeerIdentity {
+    pub fn mcast_peer<'a>(&'a self, ifname: &'a str) -> MulticastPeer<'a> {
+        MulticastPeer {
+            router_id: &self.hostname,
+            nexthop: self.addr,
+            ifname,
+        }
+    }
+}
+
 impl From<PeerIdentity> for Peer {
     fn from(p: PeerIdentity) -> Self {
         let PeerIdentity {
@@ -294,6 +326,138 @@ pub struct InterfaceState {
     pub external: bool,
     pub fsm_state: FsmState,
     pub last_fsm_state_change: Instant,
+}
+
+/// Route keys recorded from pushes while a pull from this peer is pending.
+///
+/// Suppose that a transit router `T` has two paths (`A` and `B`) to the same
+/// underlay prefix. The last two columns show the state on server router
+/// `S` during its initial pull from `T`.
+///
+/// ```text
+///     T                               S        pending    RIB
+///     |<------- initial pull ---------|        Some({})   {}
+///     | reads {A, B}                  |
+///     |------ push withdraw(A) ------>|        Some({A})  {}
+///     |------ pull response {A, B} -->|        None       {B}
+/// ```
+///
+/// Two announcements of the same path (one via a push and one via a pull)
+/// commute. A withdrawal and an announcement do not: if `S` applied the
+/// entire response above, it would install `A` after `T` withdrew it.
+///
+/// We use `PushedKeys` and the local RIB as a compacted log of push
+/// effects. We record each key once per pull and drop the corresponding
+/// routes from the response. In this case `S` records `A` even though its
+/// RIB is empty and imports just `B`.
+///
+/// For reference, [DBLog] (section 3.2) removes rows from a query result if
+/// their primary keys appear between two watermarks in the source database's
+/// change log. In DDM, `S` records the route keys from each push it processes
+/// during the pull, as `S` can't tell whether `T` sent a push before or after
+/// reading its RIB.
+///
+/// Suppose instead that `T` withdraws `A` and learns it again before
+/// reading its RIB for the pull. If the response reaches `S` ahead of the
+/// withdrawal, `S` installs `A` and then removes it. We rely on the
+/// subsequent announcement from `T` to reinstall `A`.
+///
+/// We track each underlay path and tunnel origin as its own key. For
+/// multicast, a peer can replace the path to a destination with a single
+/// announcement, and we track just the destination.
+///
+/// [DBLog]: https://arxiv.org/html/2010.12597#S3.SS2
+#[derive(Debug, Default)]
+pub struct PushedKeys {
+    underlay: HashSet<v3::PathVector>,
+    tunnel: HashSet<v3::TunnelOrigin>,
+    multicast: HashSet<v3::MulticastDestination>,
+}
+
+impl PushedKeys {
+    /// Record the keys of both announcements and withdrawals. A peer may
+    /// withdraw a route it has already included in a pending pull response.
+    ///
+    /// Note: a pushed multicast announcement could also have a newer path
+    /// than the response contains for this destination.
+    pub fn record(&mut self, update: &v3::Update) {
+        if let Some(u) = &update.underlay {
+            self.underlay
+                .extend(u.announce.iter().chain(&u.withdraw).cloned());
+        }
+        if let Some(t) = &update.tunnel {
+            self.tunnel.extend(t.announce.iter().chain(&t.withdraw));
+        }
+        if let Some(m) = &update.multicast {
+            self.multicast.extend(
+                m.announce
+                    .iter()
+                    .chain(&m.withdraw)
+                    .map(|pv| pv.destination),
+            );
+        }
+    }
+
+    pub fn filter_pull(
+        self,
+        mut pull: v3::PullResponse,
+    ) -> (v3::Update, usize) {
+        fn retain<T>(
+            section: &mut Option<HashSet<T>>,
+            keep: impl FnMut(&T) -> bool,
+        ) -> usize {
+            let Some(routes) = section else {
+                return 0;
+            };
+            let pulled = routes.len();
+            routes.retain(keep);
+            let skipped = pulled - routes.len();
+            if routes.is_empty() {
+                *section = None;
+            }
+            skipped
+        }
+
+        let underlay =
+            retain(&mut pull.underlay, |pv| !self.underlay.contains(pv));
+        let tunnel =
+            retain(&mut pull.tunnel, |origin| !self.tunnel.contains(origin));
+        let multicast = retain(&mut pull.multicast, |pv| {
+            !self.multicast.contains(&pv.destination)
+        });
+        (v3::Update::announce(pull), underlay + tunnel + multicast)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ExchangeSession {
+    canceled: AtomicBool,
+    /// We hold this lock while applying a push, even when `pending` is `None`.
+    /// Otherwise, `expire_peer` could remove routes midway through the update.
+    pending: Mutex<Option<PushedKeys>>,
+}
+
+impl ExchangeSession {
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::Release);
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
+    }
+
+    pub fn pending(&self) -> MutexGuard<'_, Option<PushedKeys>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn begin_pull(&self) {
+        *self.pending() = Some(PushedKeys::default());
+    }
+
+    /// Wait for any update in progress and discard the recorded keys.
+    pub fn drain_updates(&self) {
+        *self.pending() = None;
+    }
 }
 
 impl InterfaceState {
@@ -351,26 +515,36 @@ impl Default for InterfaceState {
 /// (`send` silently drops updates when there are no receivers), and readers
 /// get a clone rather than a guard that would block the next update.
 #[derive(Clone)]
-pub struct Interface(watch::Sender<InterfaceState>);
+pub struct Interface {
+    state: watch::Sender<InterfaceState>,
+    session: Arc<Mutex<Option<Arc<ExchangeSession>>>>,
+}
 
 impl Interface {
     pub fn new(state: InterfaceState) -> Self {
-        Self(watch::Sender::new(state))
+        Self {
+            state: watch::Sender::new(state),
+            session: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn transition(&self, state: FsmState) {
-        self.0.send_modify(|i| i.transition(state));
+        self.state.send_modify(|i| i.transition(state));
     }
 
     pub fn set_if_info(&self, index: u32, name: String) {
-        self.0.send_modify(|i| {
+        self.state.send_modify(|i| {
             i.if_index = index;
             i.if_name = name;
         });
     }
 
     pub fn snapshot(&self) -> InterfaceState {
-        self.0.borrow().clone()
+        self.state.borrow().clone()
+    }
+
+    pub fn session(&self) -> MutexGuard<'_, Option<Arc<ExchangeSession>>> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -419,6 +593,11 @@ impl SmContext {
             None => (0, 0),
         }
     }
+
+    pub fn mcast_path_element(&self) -> Option<&str> {
+        (self.config.kind == RouterKind::Transit)
+            .then_some(self.router_id.as_str())
+    }
 }
 
 impl IdOrdItem for SmContext {
@@ -436,7 +615,7 @@ pub struct StateMachine {
     pub rx: Option<Receiver<Event>>,
 }
 
-#[cfg(not(target_os = "illumos"))]
+#[cfg(not(all(feature = "backend", target_os = "illumos")))]
 impl StateMachine {
     pub fn run(&mut self) -> Result<(), SmError> {
         Ok(())
@@ -444,10 +623,61 @@ impl StateMachine {
 }
 
 /// Send an event to all sibling channels, removing any channels that are dead.
-#[cfg(target_os = "illumos")]
+#[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) fn send(
     e: Event,
     event_channels: &mut BTreeMap<String, Sender<Event>>,
 ) {
     event_channels.retain(|_, tx| tx.send(e.clone()).is_ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use ddm_protocol::v3;
+
+    use super::{ExchangeSession, Interface, InterfaceState};
+
+    #[test]
+    fn poisoned_session_lock_allows_cleanup() {
+        let iface = Interface::new(InterfaceState::default());
+        *iface.session() = Some(Arc::new(ExchangeSession::default()));
+        let res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = iface.session();
+                panic!("panic while holding the session lock");
+            }));
+        assert!(res.is_err());
+        assert!(iface.session.is_poisoned());
+
+        assert!(iface.session().take().is_some());
+    }
+
+    #[test]
+    fn pushed_keys_filter_only_the_current_pull() {
+        let session = ExchangeSession::default();
+        let paths = HashSet::from([v3::PathVector {
+            destination: "fd00:1::/64".parse().unwrap(),
+            path: vec!["peer".into()],
+        }]);
+        let resp = v3::PullResponse {
+            underlay: Some(paths.clone()),
+            ..Default::default()
+        };
+        let withdraw = v3::UnderlayUpdate::withdraw(paths.clone()).into();
+        session.begin_pull();
+        session.pending().as_mut().unwrap().record(&withdraw);
+        let keys = session.pending().take().unwrap();
+        let (update, skipped) = keys.filter_pull(resp.clone());
+        assert!(update.is_empty());
+        assert_eq!(skipped, 1);
+
+        session.begin_pull();
+        let keys = session.pending().take().unwrap();
+        let (update, skipped) = keys.filter_pull(resp);
+        assert_eq!(skipped, 0);
+        assert_eq!(update.underlay.unwrap().announce, paths);
+    }
 }

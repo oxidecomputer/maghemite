@@ -19,6 +19,8 @@ pub mod db {
     pub use crate::v5::db::Peer;
     pub use crate::v5::db::PeerInfo;
     pub use crate::v5::db::PeerStatus;
+
+    pub use crate::v6::db::MulticastRoute;
 }
 
 pub mod exchange {
@@ -27,6 +29,14 @@ pub mod exchange {
 
 pub mod net {
     pub use crate::v1::net::TunnelOrigin;
+
+    pub use crate::v6::net::ExternalMulticastIp;
+    pub use crate::v6::net::ExternalMulticastIpError;
+    pub use crate::v6::net::MulticastDestination;
+    pub use crate::v6::net::MulticastRouteError;
+    pub use crate::v6::net::MulticastRouteKey;
+    pub use crate::v6::net::UnderlayMulticastError;
+    pub use crate::v6::net::UnderlayMulticastIpv6;
 }
 
 pub mod external_peers {

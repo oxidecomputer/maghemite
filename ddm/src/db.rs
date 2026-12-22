@@ -12,53 +12,72 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv6Addr;
 use tokio::sync::watch;
 
+mod mcast;
+
+pub use mcast::{
+    ImportedMulticast, MulticastDbData, MulticastPathSnapshot, MulticastPeer,
+    MulticastRibChanges,
+};
+
 /// A wrapper around a [`watch::Sender`] that only exposes methods relevant
 /// to [`Db`].
 ///
 /// The inner watch channel maintains the data in an RwLock. This means that we
 /// should hold borrows for as short a time as possible to not block the sender.
 #[derive(Clone)]
-struct DbDataSender {
-    sender: watch::Sender<DbData>,
+struct DbDataSender<T> {
+    sender: watch::Sender<T>,
 }
 
-impl DbDataSender {
-    pub fn new(sender: watch::Sender<DbData>) -> DbDataSender {
-        Self { sender }
+impl<T: Default> DbDataSender<T> {
+    fn new() -> Self {
+        Self {
+            sender: watch::Sender::new(T::default()),
+        }
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<DbData> {
+    fn subscribe(&self) -> watch::Receiver<T> {
         self.sender.subscribe()
     }
 
-    pub fn borrow(&self) -> watch::Ref<'_, DbData> {
+    fn borrow(&self) -> watch::Ref<'_, T> {
         self.sender.borrow()
     }
 
-    pub fn send_modify<F>(&self, modify: F)
+    fn send_modify<F>(&self, modify: F)
     where
-        F: FnOnce(&mut DbData),
+        F: FnOnce(&mut T),
     {
         self.sender.send_modify(modify);
     }
 
-    pub fn send_if_modified<F>(&self, modify: F) -> bool
+    fn send_if_modified<F>(&self, modify: F) -> bool
     where
-        F: FnOnce(&mut DbData) -> bool,
+        F: FnOnce(&mut T) -> bool,
     {
         self.sender.send_if_modified(modify)
     }
 }
 
+/// Unicast and multicast routes for a router, stored in separate `watch`
+/// channels, with underlay and tunnel routes in the unicast channel. Each
+/// channel notifies only its own subscribers.
+///
+/// The channels have separate locks and are updated independently, so a
+/// reader can borrow one table while a writer updates the other. Peer expiry
+/// removes a peer's unicast routes before its multicast routes, and a reader
+/// of both tables can see the peer's multicast routes after its unicast
+/// routes are gone.
 #[derive(Clone)]
 pub struct Db {
-    data: DbDataSender,
+    unicast: DbDataSender<UnicastDbData>,
+    mcast: DbDataSender<MulticastDbData>,
 }
 
 // All state is held in memory only. Sled-agent's DDM reconciler re-advertises
 // underlay prefixes, mg-lower re-advertises tunnel endpoints.
 #[derive(Default, Clone)]
-pub struct DbData {
+pub struct UnicastDbData {
     pub imported: HashSet<Route>,
     pub imported_tunnel: HashSet<TunnelRoute>,
     pub external_peers: BTreeSet<String>,
@@ -74,17 +93,18 @@ const _: () = {
 impl Db {
     pub fn new() -> Self {
         Self {
-            data: DbDataSender::new(watch::Sender::new(DbData::default())),
+            unicast: DbDataSender::new(),
+            mcast: DbDataSender::new(),
         }
     }
 
-    /// A receiver that is notified whenever the database changes.
-    pub fn watch(&self) -> watch::Receiver<DbData> {
-        self.data.subscribe()
+    /// Subscribe to unicast updates (see [`Self::watch_mcast`] for multicast).
+    pub fn watch(&self) -> watch::Receiver<UnicastDbData> {
+        self.unicast.subscribe()
     }
 
     pub fn imported(&self) -> HashSet<Route> {
-        self.data.borrow().imported.clone()
+        self.unicast.borrow().imported.clone()
     }
 
     /// Imported routes for which `filter` returns true.
@@ -92,7 +112,7 @@ impl Db {
         &self,
         filter: impl Fn(&Route) -> bool,
     ) -> HashSet<Route> {
-        self.data
+        self.unicast
             .borrow()
             .imported
             .iter()
@@ -108,7 +128,7 @@ impl Db {
 
     /// The number of imported routes learned from the peer at `nexthop`.
     pub fn imported_count_from(&self, nexthop: Ipv6Addr) -> usize {
-        self.data
+        self.unicast
             .borrow()
             .imported
             .iter()
@@ -117,13 +137,13 @@ impl Db {
     }
 
     pub fn imported_tunnel(&self) -> HashSet<TunnelRoute> {
-        self.data.borrow().imported_tunnel.clone()
+        self.unicast.borrow().imported_tunnel.clone()
     }
 
     /// The number of imported tunnel routes learned from the peer at
     /// `nexthop`.
     pub fn imported_tunnel_count_from(&self, nexthop: Ipv6Addr) -> usize {
-        self.data
+        self.unicast
             .borrow()
             .imported_tunnel
             .iter()
@@ -137,7 +157,7 @@ impl Db {
     /// already imported change nothing and are not returned.
     pub fn import(&self, routes: &HashSet<Route>) -> HashSet<PathVector> {
         let mut added_paths = HashSet::new();
-        self.data.send_if_modified(|d| {
+        self.unicast.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
                 if d.imported.contains(r) {
@@ -165,7 +185,7 @@ impl Db {
         routes: &HashSet<TunnelRoute>,
     ) -> HashSet<TunnelOrigin> {
         let mut added_origins = HashSet::new();
-        self.data.send_if_modified(|d| {
+        self.unicast.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
                 if d.imported_tunnel.contains(r) {
@@ -193,7 +213,7 @@ impl Db {
         routes: &HashSet<Route>,
     ) -> HashSet<PathVector> {
         let mut removed_paths = HashSet::new();
-        self.data.send_if_modified(|d| {
+        self.unicast.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
                 if !d.imported.remove(r) {
@@ -220,7 +240,7 @@ impl Db {
         routes: &HashSet<TunnelRoute>,
     ) -> HashSet<TunnelOrigin> {
         let mut removed_origins = HashSet::new();
-        self.data.send_if_modified(|d| {
+        self.unicast.send_if_modified(|d| {
             let mut modified = false;
             for r in routes {
                 if !d.imported_tunnel.remove(r) {
@@ -238,47 +258,47 @@ impl Db {
         removed_origins
     }
 
-    /// Mark `prefixes` as originated.
+    /// Record `prefixes` as locally originated underlay prefixes.
     pub fn originate(&self, prefixes: &HashSet<Ipv6Net>) {
-        self.data
+        self.unicast
             .send_modify(|d| d.originated.extend(prefixes.iter().copied()));
     }
 
-    /// Mark `origins` as originated.
+    /// Record `origins` as locally originated tunnel endpoints.
     pub fn originate_tunnel(&self, origins: &HashSet<TunnelOrigin>) {
-        self.data.send_modify(|d| {
+        self.unicast.send_modify(|d| {
             d.originated_tunnel.extend(origins.iter().copied())
         });
     }
 
     pub fn originated(&self) -> HashSet<Ipv6Net> {
-        self.data.borrow().originated.clone()
+        self.unicast.borrow().originated.clone()
     }
 
     pub fn originated_count(&self) -> usize {
-        self.data.borrow().originated.len()
+        self.unicast.borrow().originated.len()
     }
 
     pub fn originated_tunnel(&self) -> HashSet<TunnelOrigin> {
-        self.data.borrow().originated_tunnel.clone()
+        self.unicast.borrow().originated_tunnel.clone()
     }
 
     pub fn originated_tunnel_count(&self) -> usize {
-        self.data.borrow().originated_tunnel.len()
+        self.unicast.borrow().originated_tunnel.len()
     }
 
-    /// Stop marking `prefixes` as originated.
+    /// Remove `prefixes` from the set of locally originated underlay prefixes.
     pub fn withdraw(&self, prefixes: &HashSet<Ipv6Net>) {
-        self.data.send_modify(|d| {
+        self.unicast.send_modify(|d| {
             for p in prefixes {
                 d.originated.remove(p);
             }
         });
     }
 
-    /// Stop marking `origins` as originated.
+    /// Remove `origins` from the set of locally originated tunnel endpoints.
     pub fn withdraw_tunnel(&self, origins: &HashSet<TunnelOrigin>) {
-        self.data.send_modify(|d| {
+        self.unicast.send_modify(|d| {
             for o in origins {
                 d.originated_tunnel.remove(o);
             }
@@ -293,7 +313,7 @@ impl Db {
         // handy set-algebra operations.
         let mut removed = HashSet::new();
         let mut tnl_removed = HashSet::new();
-        self.data.send_modify(|d| {
+        self.unicast.send_modify(|d| {
             for x in &d.imported {
                 if x.nexthop == nexthop {
                     removed.insert(x.clone());
@@ -316,11 +336,11 @@ impl Db {
     }
 
     pub fn get_external_peers(&self) -> BTreeSet<String> {
-        self.data.borrow().external_peers.clone()
+        self.unicast.borrow().external_peers.clone()
     }
 
     pub fn set_external_peers(&mut self, value: BTreeSet<String>) {
-        self.data.send_modify(|d| d.external_peers = value);
+        self.unicast.send_modify(|d| d.external_peers = value);
     }
 }
 

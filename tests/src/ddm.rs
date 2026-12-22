@@ -2,15 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use client_common::{eprintln_nopipe, println_nopipe};
 use ddm_admin_client::Client;
 use ddm_api_types_versions::latest::db::{Peer, PeerInfo, PeerStatus};
 use ddm_api_types_versions::latest::external_peers::ExternalPeers;
-use ddm_api_types_versions::latest::net::TunnelOrigin;
+use ddm_api_types_versions::latest::net::{
+    MulticastDestination, MulticastRouteKey, TunnelOrigin,
+};
 use oxnet::Ipv6Net;
 use slog::{Drain, Logger};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::net::Ipv6Addr;
 use std::ops::{Deref, DerefMut};
@@ -597,6 +599,13 @@ impl ServerAdmin {
         })
     }
 
+    fn current(&self) -> Option<&Client> {
+        match self {
+            Self::Current(c) => Some(c),
+            Self::Prev(_) => None,
+        }
+    }
+
     async fn advertise_prefixes(&self, prefixes: &[Ipv6Net]) -> Result<()> {
         match self {
             Self::Current(c) => {
@@ -690,6 +699,10 @@ async fn run_trio_tests(
     zt1: &RouterZone<'_>,
     softnpu: &SoftnpuZone<'_>,
 ) -> Result<()> {
+    ensure!(
+        !zs1.prev_release,
+        "multicast trio needs s1 on the current release"
+    );
     let log = init_logger();
     let s1 = ServerAdmin::new(zs1, "http://10.0.0.1:8000", &log)?;
     let s2 = ServerAdmin::new(zs2, "http://10.0.0.2:8000", &log)?;
@@ -1003,6 +1016,25 @@ async fn run_trio_tests(
 
     println_nopipe!("tunnel endpoint withdraw passed");
 
+    let s1_client = s1
+        .current()
+        .context("multicast trio needs s1 on the current release")?;
+    run_trio_mcast(zs1, s1_client, s2.current(), &t1).await?;
+
+    let s2_version = if zs2.prev_release { 2 } else { 3 };
+    wait_for_eq!(peer_version(&t1, &zs1.zone.name).await?, Some(3));
+    wait_for_eq!(peer_version(&t1, &zs2.zone.name).await?, Some(s2_version));
+
+    let s2_prefixes = prefix_count(&s2).await?;
+    s1.advertise_prefixes(&["fd00:5::/64".parse().unwrap()])
+        .await?;
+    wait_for_eq!(prefix_count(&s2).await?, s2_prefixes + 1);
+    s1.withdraw_prefixes(&["fd00:5::/64".parse().unwrap()])
+        .await?;
+    wait_for_eq!(prefix_count(&s2).await?, s2_prefixes);
+
+    println_nopipe!("unicast after multicast passed");
+
     // Restart s1 with an exchange port t1 doesn't use, so that each router
     // still discovers the other but neither can pull from the other. Both
     // should give up on the initial pulls and return to Solicit, rather than
@@ -1071,6 +1103,90 @@ async fn run_trio_tests(
     wait_for_eq!(prefix_count(&t1).await?, 4);
 
     println_nopipe!("initial pull give-up passed");
+
+    Ok(())
+}
+
+async fn run_trio_mcast(
+    zs1: &RouterZone<'_>,
+    s1: &Client,
+    s2: Option<&Client>,
+    t1: &Client,
+) -> Result<()> {
+    wait_for_eq!(multicast_originated_count(t1).await?, 0);
+
+    let destination_v4 = asm_destination("233.252.0.1", "ff04::100");
+    let destination_v6 = asm_destination("ff0e::1", "ff04::101");
+
+    t1.advertise_multicast_groups(&vec![destination_v4, destination_v6])
+        .await?;
+
+    wait_for_eq!(multicast_originated_count(t1).await?, 2);
+    for s in std::iter::once(s1).chain(s2) {
+        wait_for_eq!(multicast_group_count(s).await?, 2);
+    }
+    assert_eq!(multicast_group_count(t1).await?, 0);
+
+    println_nopipe!("multicast group advertise passed");
+
+    zs1.stop_router()?;
+    wait_for_eq!(peer_version(t1, &zs1.zone.name).await?, None);
+    zs1.start_router(false)?;
+    wait_for_eq!(multicast_group_count(s1).await.ok(), Some(2));
+
+    println_nopipe!("multicast router restart passed");
+
+    t1.withdraw_multicast_groups(&vec![destination_v4, destination_v6])
+        .await?;
+
+    wait_for_eq!(multicast_originated_count(t1).await?, 0);
+    for s in std::iter::once(s1).chain(s2) {
+        wait_for_eq!(multicast_group_count(s).await?, 0);
+    }
+    assert_eq!(multicast_group_count(t1).await?, 0);
+
+    println_nopipe!("multicast group withdraw passed");
+
+    let mut groups = vec![destination_v4];
+    for i in 2..=16 {
+        groups.push(asm_destination(
+            &format!("233.252.0.{i}"),
+            &format!("ff04::1{i:02x}"),
+        ));
+    }
+    let expected: HashSet<_> = groups.iter().copied().collect();
+    let s1_pushes = || zs1.updates_sent("sl0/v6");
+    wait_for_eq!(s1_pushes().is_ok(), true);
+
+    let before = s1_pushes()?;
+    s1.advertise_multicast_groups(&groups).await?;
+
+    wait_for_eq!(multicast_originated_count(s1).await?, groups.len());
+    wait_for_eq!((s1_pushes()? >= before + 2), true);
+    for s in std::iter::once(t1).chain(s2) {
+        wait_for_eq!(
+            s.get_multicast_groups()
+                .await?
+                .iter()
+                .map(|route| route.destination)
+                .collect::<HashSet<_>>(),
+            expected
+        );
+    }
+    assert_eq!(multicast_group_count(s1).await?, 0);
+
+    println_nopipe!("multicast server-originated redistribution passed");
+
+    let before = s1_pushes()?;
+    s1.withdraw_multicast_groups(&groups).await?;
+
+    wait_for_eq!(multicast_originated_count(s1).await?, 0);
+    wait_for_eq!((s1_pushes()? >= before + 2), true);
+    for s in std::iter::once(t1).chain(s2) {
+        wait_for_eq!(multicast_group_count(s).await?, 0);
+    }
+
+    println_nopipe!("multicast server-originated withdraw passed");
 
     Ok(())
 }
@@ -1171,7 +1287,7 @@ async fn run_quartet_tests(
     _zs1: &RouterZone<'_>,
     _zs2: &RouterZone<'_>,
     zs3: &RouterZone<'_>,
-    _zt1: &RouterZone<'_>,
+    zt1: &RouterZone<'_>,
 ) -> Result<()> {
     let log = init_logger();
     let s1 = Client::new("http://10.0.0.1:8000", log.clone())?;
@@ -1224,7 +1340,129 @@ async fn run_quartet_tests(
     // s3 should be able to ping s1 even after s2 withdrew s1's prefix
     retry_cmd!(zs3.zexec("ping fd00:1::1"), 1, 10);
 
+    run_quartet_mcast_failover(&s1, &s2, &s3, (&t1, &zt1.zone.name)).await?;
+    run_quartet_mcast_rejoin(zs3, &s1, &s3, (&t1, &zt1.zone.name)).await
+}
+
+async fn run_quartet_mcast_failover(
+    withdrawn: &Client,
+    remaining: &Client,
+    s3: &Client,
+    t1: (&Client, &str),
+) -> Result<()> {
+    let dst = asm_destination("233.252.0.10", "ff04::110");
+    let (t1, t1_name) = t1;
+    let via_t1 = Some(vec![t1_name.to_string()]);
+
+    withdrawn.advertise_multicast_groups(&vec![dst]).await?;
+    remaining.advertise_multicast_groups(&vec![dst]).await?;
+
+    wait_for_multicast("both multicast origins to converge", async || {
+        Ok(multicast_group_count(t1).await? == 2
+            && multicast_group_count(withdrawn).await? == 1
+            && multicast_group_count(remaining).await? == 1
+            && multicast_path(s3, dst).await? == via_t1)
+    })
+    .await?;
+    println_nopipe!("multicast dual origination passed");
+
+    let observe_failover = wait_for_multicast(
+        "the multicast withdrawal to converge",
+        async || {
+            let path = multicast_path(s3, dst).await?;
+            ensure!(
+                path == via_t1,
+                "s3 path changed during failover: {path:?}"
+            );
+            Ok(multicast_group_count(t1).await? == 1
+                && multicast_group_count(withdrawn).await? == 1
+                && multicast_group_count(remaining).await? == 0)
+        },
+    );
+    tokio::try_join!(observe_failover, async {
+        withdrawn.withdraw_multicast_groups(&vec![dst]).await?;
+        Ok(())
+    })?;
+    let path = multicast_path(s3, dst).await?;
+    ensure!(path == via_t1, "s3 path changed after failover: {path:?}");
+    println_nopipe!("multicast failover passed");
+
+    remaining.withdraw_multicast_groups(&vec![dst]).await?;
+    wait_for_multicast(
+        "the final multicast withdrawal to converge",
+        async || {
+            Ok(multicast_group_count(t1).await? == 0
+                && multicast_group_count(withdrawn).await? == 0
+                && multicast_group_count(s3).await? == 0)
+        },
+    )
+    .await?;
+    println_nopipe!("multicast final withdrawal passed");
+
     Ok(())
+}
+
+async fn run_quartet_mcast_rejoin(
+    zs3: &RouterZone<'_>,
+    s1: &Client,
+    s3: &Client,
+    t1: (&Client, &str),
+) -> Result<()> {
+    let (t1, t1_name) = t1;
+    let dst = asm_destination("233.252.0.11", "ff04::111");
+
+    zs3.stop_router()?;
+    wait_for_eq!(peer_version(t1, &zs3.zone.name).await?, None);
+    s1.advertise_multicast_groups(&vec![dst]).await?;
+    wait_for_eq!(multicast_group_count(t1).await?, 1);
+
+    zs3.start_router(false)?;
+    wait_for_eq!(peer_count(s3).await.ok(), Some(1));
+    let via_t1 = Some(vec![t1_name.to_string()]);
+    wait_for_multicast("s3 to import the subscription via t1", async || {
+        Ok(multicast_path(s3, dst).await? == via_t1)
+    })
+    .await?;
+
+    s1.withdraw_multicast_groups(&vec![dst]).await?;
+    wait_for_multicast("the multicast withdrawal to reach s3", async || {
+        Ok(multicast_group_count(t1).await? == 0
+            && multicast_group_count(s3).await? == 0)
+    })
+    .await?;
+
+    Ok(())
+}
+
+async fn wait_for_multicast(
+    condition: &str,
+    mut check: impl AsyncFnMut() -> Result<bool>,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !check().await? {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("timed out waiting for {condition}"))?
+}
+
+async fn multicast_path(
+    client: &Client,
+    destination: MulticastDestination,
+) -> Result<Option<Vec<String>>> {
+    let mut routes = client
+        .get_multicast_groups()
+        .await?
+        .into_inner()
+        .into_iter()
+        .filter(|route| route.destination == destination);
+    let Some(route) = routes.next() else {
+        return Ok(None);
+    };
+    ensure!(routes.next().is_none(), "imported multiple paths");
+    Ok(Some(route.path))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2014,6 +2252,15 @@ fn exchange_peer(info: &PeerInfo) -> Option<&Peer> {
     }
 }
 
+async fn peer_version(c: &Client, host: &str) -> Result<Option<u8>> {
+    Ok(c.get_peers()
+        .await?
+        .values()
+        .filter_map(exchange_peer)
+        .find(|peer| peer.host == host)
+        .map(|peer| peer.version))
+}
+
 /// The number of routing sessions that have discovered a peer.
 async fn peer_count(c: &impl RouterCounts) -> Result<usize> {
     c.peer_count().await
@@ -2025,6 +2272,21 @@ async fn tunnel_endpoint_count(c: &impl RouterCounts) -> Result<usize> {
 
 async fn tunnel_originated_endpoint_count(c: &Client) -> Result<usize> {
     Ok(c.get_originated_tunnel_endpoints().await?.len())
+}
+
+async fn multicast_group_count(c: &Client) -> Result<usize> {
+    Ok(c.get_multicast_groups().await?.len())
+}
+
+async fn multicast_originated_count(c: &Client) -> Result<usize> {
+    Ok(c.get_originated_multicast_groups().await?.len())
+}
+
+fn asm_destination(group: &str, underlay: &str) -> MulticastDestination {
+    MulticastDestination {
+        key: MulticastRouteKey::any_source(group.parse().unwrap()).unwrap(),
+        underlay_group: underlay.parse().unwrap(),
+    }
 }
 
 fn init_logger() -> Logger {

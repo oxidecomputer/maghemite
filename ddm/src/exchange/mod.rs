@@ -2,33 +2,40 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! This module implements the ddm router prefix exchange mechanisms. These
-//! mechanisms are responsible for announcing and withdrawing prefix sets to
-//! and from peers.
+//! DDM route exchange over HTTP.
 //!
-//! The module has a set of request initiators and request handlers for
-//! announcing, withdrawing, and synchronizing routes with a given peer.
-//! Communication between peers is over HTTP(s) requests.
+//! A push can include both announcements and withdrawals, while a pull
+//! response contains only announcements. Omitting a route from a response
+//! means that the existing local RIB entry is left unchanged.
 //!
-//! This module only contains basic mechanisms for prefix information exchange
-//! with peers. How those mechanisms are used in the overall state machine
-//! model of a ddm router is defined in the state machine implementation in
-//! [`crate::sm`].
+//! While a pull is pending, we apply each push from the peer and record
+//! the keys it announces or withdraws (see [`crate::sm::PushedKeys`]).
+//! Entries for these keys are discarded when we apply the response. Otherwise,
+//! we could reinstall a route after processing its withdrawal.
 //!
-//! The wire types ([`Update`], [`UnderlayUpdate`], [`TunnelUpdate`], and
-//! their versioned counterparts) are platform-agnostic and stay in this
-//! module. The runtime helpers that drive the HTTP exchange protocol live
-//! in the [`runtime`] submodule and are illumos-only.
+//! The same rule applies to the initial pull, periodic pulls, and pulls
+//! requested via `ddmadm sync`. The state machine in [`crate::sm`] holds
+//! outbound pushes until the first scheduled pull succeeds, even if a
+//! manual pull succeeds between attempts.
+//!
+//! Note: the wire types are in `ddm_protocol`, and we build the HTTP client and
+//! server on illumos with the `backend` feature.
 
 use thiserror::Error;
+
+#[cfg(any(test, all(feature = "backend", target_os = "illumos")))]
+mod mcast;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
 mod runtime;
 
 #[cfg(all(feature = "backend", target_os = "illumos"))]
+pub(crate) use mcast::refresh_multicast_update;
+
+#[cfg(all(feature = "backend", target_os = "illumos"))]
 pub(crate) use runtime::{
-    announce_tunnel, announce_underlay, do_pull, handler, pull,
-    withdraw_tunnel, withdraw_underlay,
+    announce_multicast, announce_tunnel, announce_underlay, do_pull, handler,
+    pull, withdraw_multicast, withdraw_tunnel, withdraw_underlay,
 };
 
 #[derive(Error, Debug)]
