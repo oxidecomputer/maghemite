@@ -1186,16 +1186,40 @@ impl Db {
                 // `MulticastSourceProtocol` causes a compile error.
                 //
                 // TODO: Handle dynamically learned origins (IGMP, MLD) here.
-                let MulticastSourceProtocol::Static = route.source_protocol;
+                let MulticastSourceProtocol::Static { .. } =
+                    route.source_protocol;
                 (route.key, route)
             })
             .collect();
         self.notify_mrib(self.mrib.add_routes(routes.into_values()));
     }
 
-    /// Remove multicast routes from the MRIB.
-    pub fn remove_mcast_routes(&self, keys: &[MulticastRouteKey]) {
-        self.notify_mrib(self.mrib.remove_routes(keys));
+    /// Remove multicast routes added under `group_id`.
+    pub fn remove_group_mcast_routes(
+        &self,
+        group_id: uuid::Uuid,
+        keys: &[MulticastRouteKey],
+    ) {
+        self.notify_mrib(self.mrib.remove_group_routes(group_id, keys));
+    }
+
+    /// Remove every route of each group added under its group ID.
+    pub fn remove_mcast_groups(&self, groups: &[StaticMulticastGroupKey]) {
+        self.notify_mrib(self.mrib.remove_groups(groups));
+    }
+
+    /// Get all static multicast routes from the MRIB.
+    pub fn get_static_mcast_routes(&self) -> Vec<MulticastRoute> {
+        self.mrib
+            .get_routes(None)
+            .into_values()
+            .filter(|route| {
+                matches!(
+                    route.source_protocol,
+                    MulticastSourceProtocol::Static { .. }
+                )
+            })
+            .collect()
     }
 
     /// Get a multicast route from the MRIB.
@@ -1521,12 +1545,13 @@ mod test {
         StaticRouteKey,
         db::{Db, STATIC4_ROUTES, STATIC6_ROUTES},
         rib::RibPrefix,
-        test::{TestDb, underlay_group},
+        test::{TEST_GROUP_ID, TestDb, grouped_route, underlay_group},
         types::{
             Asn, ExternalMulticastIp, ExternalMulticastIpv4,
             ExternalMulticastIpv6, MulticastRoute, MulticastRouteKey,
-            MulticastSourceProtocol, PrefixDbKey, UnderlayMulticastIpv6,
-            UnicastAddrV4, UnicastAddrV6, test_helpers::path_vecs_equal,
+            MulticastSourceProtocol, PrefixDbKey, StaticMulticastGroupKey,
+            UnderlayMulticastIpv6, UnicastAddrV4, UnicastAddrV6,
+            test_helpers::path_vecs_equal,
         },
     };
     use client_common::eprintln_nopipe;
@@ -1874,11 +1899,7 @@ mod test {
         let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 9, 9, 9))
             .expect("valid mcast");
         let key = MulticastRouteKey::source_specific_v4(source, group);
-        db.add_mcast_routes([MulticastRoute::new(
-            key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        )]);
+        db.add_mcast_routes([grouped_route(key)]);
         assert!(
             db.get_mcast_routes(None).contains_key(&key),
             "(S,G) without a unicast route to its source is added"
@@ -1903,7 +1924,7 @@ mod test {
         assert!(rx.try_recv().is_err(), "unicast changes notified the MRIB");
         assert!(db.get_mcast_routes(None).contains_key(&key));
 
-        db.remove_mcast_routes(&[key]);
+        db.remove_group_mcast_routes(TEST_GROUP_ID, &[key]);
         let n = rx.try_recv().expect("removing a route notifies");
         assert!(n.changed.contains(&key));
         assert!(db.get_mcast_routes(None).is_empty());
@@ -1927,7 +1948,9 @@ mod test {
         let route = MulticastRoute::new(
             key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
         db.add_mcast_routes([route]);
 
@@ -1944,7 +1967,9 @@ mod test {
         let replay = MulticastRoute::new(
             key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
         db.add_mcast_routes([replay.clone()]);
         assert!(
@@ -1967,8 +1992,6 @@ mod test {
 
         let after = db.get_mcast_route(&key).expect("route in the MRIB");
         assert_eq!(after, before, "unchanged replay changed the MRIB");
-
-        db.remove_mcast_routes(&[key]);
     }
 
     #[test]
@@ -1986,7 +2009,9 @@ mod test {
         let route = MulticastRoute::new(
             key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
         db.add_mcast_routes([route.clone()]);
         assert_eq!(db.get_mcast_route(&key), Some(route.clone()));
@@ -2013,8 +2038,6 @@ mod test {
         let n = rx.try_recv().expect("update notifies");
         assert_eq!(n.changed, [key].into_iter().collect());
         assert!(rx.try_recv().is_err(), "one notification per update");
-
-        db.remove_mcast_routes(&[key]);
     }
 
     #[test]
@@ -2030,7 +2053,9 @@ mod test {
         let star_g_route = MulticastRoute::new(
             star_g_key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
 
         db.add_mcast_routes([star_g_route]);
@@ -2048,7 +2073,9 @@ mod test {
         let sg_route = MulticastRoute::new(
             sg_key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
 
         db.add_mcast_routes([sg_route]);
@@ -2065,7 +2092,9 @@ mod test {
         let v6_star_g_route = MulticastRoute::new(
             v6_star_g_key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
 
         db.add_mcast_routes([v6_star_g_route]);
@@ -2088,7 +2117,9 @@ mod test {
         let v6_sg_route = MulticastRoute::new(
             v6_sg_key,
             underlay_group(),
-            MulticastSourceProtocol::Static,
+            MulticastSourceProtocol::Static {
+                group_id: TEST_GROUP_ID,
+            },
         );
 
         db.add_mcast_routes([v6_sg_route]);
@@ -2097,8 +2128,154 @@ mod test {
             db.get_mcast_route(&v6_sg_key).is_some(),
             "IPv6 (S,G) should be in the MRIB"
         );
+    }
 
-        db.remove_mcast_routes(&[star_g_key, sg_key, v6_star_g_key, v6_sg_key]);
+    #[test]
+    fn test_mrib_remove_static_groups() {
+        let log = init_file_logger("mrib_remove_groups.log");
+        let db = crate::test::get_test_db("mrib_remove_groups", log)
+            .expect("create db");
+
+        let group = ExternalMulticastIpv4::new(Ipv4Addr::new(232, 1, 1, 1))
+            .expect("valid mcast");
+        let other_group =
+            ExternalMulticastIpv4::new(Ipv4Addr::new(232, 1, 1, 2))
+                .expect("valid mcast");
+        let source = |last| {
+            UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, last))
+                .expect("valid unicast")
+        };
+        let asm_group = ExternalMulticastIp::new("225.6.6.6".parse().unwrap())
+            .expect("valid mcast");
+        let asm_key =
+            MulticastRouteKey::any_source(asm_group).expect("ASM group");
+        let removed = [
+            MulticastRouteKey::source_specific_v4(source(1), group),
+            MulticastRouteKey::source_specific_v4(source(2), group),
+            asm_key,
+        ];
+        let kept = [
+            MulticastRouteKey::source_specific_v4(source(1), other_group),
+            MulticastRouteKey::source_specific_v4(source(3), group),
+            MulticastRouteKey::source_specific_v4(source(4), group),
+            MulticastRouteKey::any_source(
+                ExternalMulticastIp::new("225.5.5.5".parse().unwrap())
+                    .expect("valid mcast"),
+            )
+            .expect("ASM group"),
+        ];
+        let ssm_id = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+        let asm_id = "00000000-0000-0000-0000-000000000002".parse().unwrap();
+        let replacement_id =
+            "00000000-0000-0000-0000-000000000003".parse().unwrap();
+        let other_id = "00000000-0000-0000-0000-000000000004".parse().unwrap();
+        let routes: Vec<_> = removed
+            .into_iter()
+            .zip([ssm_id, ssm_id, asm_id])
+            .chain(kept.into_iter().zip([
+                ssm_id,
+                replacement_id,
+                other_id,
+                other_id,
+            ]))
+            .map(|(key, group_id)| {
+                MulticastRoute::new(
+                    key,
+                    underlay_group(),
+                    MulticastSourceProtocol::Static { group_id },
+                )
+            })
+            .collect();
+        db.add_mcast_routes(routes);
+        assert!(db.get_mcast_route(&asm_key).is_some());
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+        let groups = [
+            StaticMulticastGroupKey {
+                group: removed[0].group(),
+                group_id: ssm_id,
+            },
+            StaticMulticastGroupKey {
+                group: asm_key.group(),
+                group_id: asm_id,
+            },
+        ];
+        db.remove_mcast_groups(&groups);
+
+        assert_eq!(
+            rx.try_recv().expect("notification").changed,
+            removed.iter().copied().collect(),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(db.get_mcast_route(&asm_key).is_none());
+        for key in &removed {
+            assert!(db.get_mcast_route(key).is_none(), "{key} not removed");
+        }
+        for key in &kept {
+            assert!(db.get_mcast_route(key).is_some(), "{key} removed");
+        }
+
+        db.remove_mcast_groups(&groups);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(db.get_static_mcast_routes().len(), kept.len());
+    }
+
+    #[test]
+    fn test_mrib_remove_group_static_routes() {
+        let log = init_file_logger("mrib_remove_group_routes.log");
+        let db = crate::test::get_test_db("mrib_remove_group_routes", log)
+            .expect("create db");
+        let key = MulticastRouteKey::any_source(
+            ExternalMulticastIp::new("225.7.7.7".parse().unwrap())
+                .expect("valid mcast"),
+        )
+        .expect("ASM group");
+        let group_id = uuid::Uuid::new_v4();
+        db.add_mcast_routes([MulticastRoute::new(
+            key,
+            underlay_group(),
+            MulticastSourceProtocol::Static { group_id },
+        )]);
+
+        db.remove_group_mcast_routes(uuid::Uuid::new_v4(), &[key]);
+        assert!(db.get_mcast_route(&key).is_some());
+
+        db.remove_group_mcast_routes(group_id, &[key]);
+        assert!(db.get_mcast_route(&key).is_none());
+    }
+
+    #[test]
+    fn test_mrib_stale_group_remove_keeps_route() {
+        let log = init_file_logger("mrib_stale_remove.log");
+        let db = crate::test::get_test_db("mrib_stale_remove", log)
+            .expect("create db");
+        let group = ExternalMulticastIp::new("239.3.3.3".parse().unwrap())
+            .expect("valid mcast");
+        let key = MulticastRouteKey::any_source(group).expect("ASM group");
+        let route = |group_id| {
+            MulticastRoute::new(
+                key,
+                underlay_group(),
+                MulticastSourceProtocol::Static { group_id },
+            )
+        };
+        let stale_id = uuid::Uuid::from_u128(1);
+        let current_id = uuid::Uuid::from_u128(2);
+
+        db.add_mcast_routes([route(stale_id)]);
+        db.add_mcast_routes([route(current_id)]);
+
+        let (tx, rx) = mpsc::channel();
+        db.watch_mrib("test".to_string(), tx);
+        db.remove_group_mcast_routes(stale_id, &[key]);
+        db.remove_mcast_groups(&[StaticMulticastGroupKey {
+            group,
+            group_id: stale_id,
+        }]);
+
+        assert!(rx.try_recv().is_err(), "stale removes notified");
+        assert_eq!(db.get_mcast_route(&key), Some(route(current_id)));
     }
 
     #[test]
@@ -2119,13 +2296,7 @@ mod test {
                 .expect("valid mcast"),
         );
         let keys = [star_g, sg];
-        let routes = keys.map(|key| {
-            MulticastRoute::new(
-                key,
-                underlay_group(),
-                MulticastSourceProtocol::Static,
-            )
-        });
+        let routes = keys.map(grouped_route);
 
         for _ in 0..1000 {
             let start = Barrier::new(2);
@@ -2136,7 +2307,7 @@ mod test {
                 });
                 scope.spawn(|| {
                     start.wait();
-                    db.remove_mcast_routes(&keys);
+                    db.remove_group_mcast_routes(TEST_GROUP_ID, &keys);
                 });
             });
 
@@ -2149,7 +2320,7 @@ mod test {
                 "batches interleaved in the MRIB: {configured:?}"
             );
 
-            db.remove_mcast_routes(&keys);
+            db.remove_group_mcast_routes(TEST_GROUP_ID, &keys);
         }
     }
 
@@ -2177,24 +2348,16 @@ mod test {
         let keys: Vec<MulticastRouteKey> =
             std::iter::once(any_source).chain(source_specific).collect();
 
-        let routes: Vec<MulticastRoute> = keys
-            .iter()
-            .map(|key| {
-                MulticastRoute::new(
-                    *key,
-                    underlay_group(),
-                    MulticastSourceProtocol::Static,
-                )
-            })
-            .collect();
+        let routes: Vec<MulticastRoute> =
+            keys.iter().copied().map(grouped_route).collect();
 
-        db.add_mcast_routes(routes.clone());
+        db.add_mcast_routes(routes);
         let n = rx.try_recv().expect("add notifies");
         assert_eq!(n.changed, keys.iter().copied().collect());
         assert!(rx.try_recv().is_err(), "one notification per add");
         assert_eq!(db.get_mcast_routes(None).len(), keys.len());
 
-        db.remove_mcast_routes(&keys);
+        db.remove_group_mcast_routes(TEST_GROUP_ID, &keys);
         let n = rx.try_recv().expect("remove notifies");
         assert_eq!(n.changed, keys.iter().copied().collect());
         assert!(rx.try_recv().is_err(), "one notification per remove");

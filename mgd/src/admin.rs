@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::{bfd_admin, bgp_admin, rib_admin, static_admin};
+use crate::{bfd_admin, bgp_admin, mrib_admin, rib_admin, static_admin};
 use bfd_admin::BfdContext;
 use bgp_admin::BgpContext;
 use dropshot::{
@@ -22,6 +22,10 @@ use mg_api_types::bgp::history::Origin6;
 use mg_api_types::bgp::session::{
     ExportedSelector, FsmHistoryRequest, FsmHistoryResponse,
     MessageHistoryRequest, MessageHistoryResponse,
+};
+use mg_api_types::mrib::{
+    MribAddStaticRequest, MribDeleteStaticGroupRequest,
+    MribDeleteStaticRequest, MribQuery, MulticastRoute,
 };
 use mg_api_types::ndp::{NdpInterface, NdpInterfaceSelector, NdpManagerState};
 use mg_api_types::rib::{
@@ -651,6 +655,40 @@ impl MgAdminApi for MgAdminApiImpl {
         request: Query<NdpInterfaceSelector>,
     ) -> Result<HttpResponseOk<NdpInterface>, HttpError> {
         bgp_admin::get_ndp_interface_detail(ctx, request).await
+    }
+
+    async fn get_mrib(
+        rqctx: RequestContext<Self::Context>,
+        query: Query<MribQuery>,
+    ) -> Result<HttpResponseOk<Vec<MulticastRoute>>, HttpError> {
+        mrib_admin::get_mrib(rqctx, query).await
+    }
+
+    async fn static_add_mcast_route(
+        rqctx: RequestContext<Self::Context>,
+        request: TypedBody<MribAddStaticRequest>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        mrib_admin::static_add_mcast_route(rqctx, request).await
+    }
+
+    async fn static_remove_mcast_route(
+        rqctx: RequestContext<Self::Context>,
+        request: TypedBody<MribDeleteStaticRequest>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        mrib_admin::static_remove_mcast_route(rqctx, request).await
+    }
+
+    async fn static_remove_mcast_group(
+        rqctx: RequestContext<Self::Context>,
+        request: TypedBody<MribDeleteStaticGroupRequest>,
+    ) -> Result<HttpResponseDeleted, HttpError> {
+        mrib_admin::static_remove_mcast_group(rqctx, request).await
+    }
+
+    async fn static_list_mcast_routes(
+        rqctx: RequestContext<Self::Context>,
+    ) -> Result<HttpResponseOk<Vec<MulticastRoute>>, HttpError> {
+        mrib_admin::static_list_mcast_routes(rqctx).await
     }
 }
 

@@ -43,7 +43,7 @@
 //! Route updates release the route lock before notifying watchers.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -51,9 +51,13 @@ use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use mg_api_types::rdb::rib::AddressFamily;
 use mg_common::{lock, read_lock, write_lock};
 use slog::Logger;
+use uuid::Uuid;
 
 use crate::log::rdb_log;
-use crate::types::{MribChangeNotification, MulticastRoute, MulticastRouteKey};
+use crate::types::{
+    MribChangeNotification, MulticastRoute, MulticastRouteKey,
+    MulticastSourceProtocol, StaticMulticastGroupKey,
+};
 
 /// Log unit for MRIB operations.
 const UNIT_MRIB: &str = "mrib";
@@ -134,8 +138,8 @@ impl Mrib {
 
     /// Notify all watchers of MRIB changes.
     ///
-    /// [`Self::add_routes`] and [`Self::remove_routes`] do not trigger
-    /// notifications.
+    /// [`Self::add_routes`], [`Self::remove_group_routes`], and
+    /// [`Self::remove_groups`] do not trigger notifications.
     ///
     /// [`crate::Db`] calls this once per operation, with all keys that the
     /// operation modified.
@@ -178,25 +182,16 @@ impl Mrib {
     /// TODO: If we split the MRIB into input and installed tables (see
     /// [`Mrib`]), consider getters like unicast's `full_rib` and `loc_rib`.
     pub(crate) fn get_routes(&self, af: Option<AddressFamily>) -> MribTable {
-        Self::filter_routes(&lock!(self.routes), af)
-    }
-
-    fn filter_routes(
-        table: &MribTable,
-        af: Option<AddressFamily>,
-    ) -> MribTable {
-        let filter = |route: &&MulticastRoute| -> bool {
-            matches!(
-                (af, &route.key),
-                (None, _)
-                    | (Some(AddressFamily::Ipv4), MulticastRouteKey::V4(_))
-                    | (Some(AddressFamily::Ipv6), MulticastRouteKey::V6(_))
-            )
-        };
-
-        table
+        lock!(self.routes)
             .values()
-            .filter(filter)
+            .filter(|route| {
+                matches!(
+                    (af, &route.key),
+                    (None, _)
+                        | (Some(AddressFamily::Ipv4), MulticastRouteKey::V4(_))
+                        | (Some(AddressFamily::Ipv6), MulticastRouteKey::V6(_))
+                )
+            })
             .map(|route| (route.key, route.clone()))
             .collect()
     }
@@ -244,18 +239,107 @@ impl Mrib {
         changed
     }
 
-    /// Remove multicast routes.
+    /// Remove the `keys` that were added under `group_id`.
     ///
-    /// Returns the keys that were removed.
-    pub(crate) fn remove_routes(
+    /// Returns the removed keys that belonged to `group_id`.
+    pub(crate) fn remove_group_routes(
         &self,
+        group_id: Uuid,
         keys: &[MulticastRouteKey],
     ) -> BTreeSet<MulticastRouteKey> {
-        let mut table = lock!(self.routes);
-        keys.iter()
-            .filter(|key| table.remove(key).is_some())
-            .copied()
+        // Record each removal under the lock keeping the batch atomic and
+        // then log after the guard drops.
+        let removals: Vec<(MulticastRouteKey, Result<(), Option<Uuid>>)> = {
+            let mut table = lock!(self.routes);
+            keys.iter()
+                .map(|key| {
+                    let removal = match table.entry(*key) {
+                        Entry::Occupied(e) => {
+                            let MulticastSourceProtocol::Static {
+                                group_id: owner,
+                            } = e.get().source_protocol;
+                            if owner == group_id {
+                                e.remove();
+                                Ok(())
+                            } else {
+                                Err(Some(owner))
+                            }
+                        }
+                        Entry::Vacant(_) => Err(None),
+                    };
+                    (*key, removal)
+                })
+                .collect()
+        };
+
+        removals
+            .into_iter()
+            .filter_map(|(key, removal)| match removal {
+                Ok(()) => Some(key),
+                Err(None) => {
+                    rdb_log!(
+                        self,
+                        debug,
+                        "static multicast route {key} not found for group \
+                         {group_id}";
+                        "key" => key.to_string(),
+                        "group_id" => group_id.to_string()
+                    );
+                    None
+                }
+                Err(Some(owner)) => {
+                    rdb_log!(
+                        self,
+                        warn,
+                        "static multicast route {key} belongs to group \
+                         {owner}, not {group_id}";
+                        "key" => key.to_string(),
+                        "group_id" => group_id.to_string(),
+                        "owner_group_id" => owner.to_string()
+                    );
+                    None
+                }
+            })
             .collect()
+    }
+
+    /// Remove each group's routes that were added under the group's ID.
+    ///
+    /// Returns the removed keys.
+    pub(crate) fn remove_groups(
+        &self,
+        groups: &[StaticMulticastGroupKey],
+    ) -> BTreeSet<MulticastRouteKey> {
+        let mut unmatched: HashSet<StaticMulticastGroupKey> =
+            groups.iter().copied().collect();
+        let groups = unmatched.clone();
+        let mut removed = BTreeSet::new();
+        lock!(self.routes).retain(|key, route| {
+            let MulticastSourceProtocol::Static { group_id } =
+                route.source_protocol;
+            let group = StaticMulticastGroupKey {
+                group: key.group(),
+                group_id,
+            };
+            let in_group = groups.contains(&group);
+            if in_group {
+                unmatched.remove(&group);
+                removed.insert(*key);
+            }
+            !in_group
+        });
+        unmatched.iter().for_each(|group| {
+            rdb_log!(
+                self,
+                debug,
+                "no static multicast routes found for group {} ({})",
+                group.group,
+                group.group_id;
+                "group" => group.group.to_string(),
+                "group_id" => group.group_id.to_string()
+            )
+        });
+        removed
     }
 }
 
@@ -267,10 +351,10 @@ mod tests {
     use mg_common::log::*;
 
     use super::*;
-    use crate::test::underlay_group;
+    use crate::test::{TEST_GROUP_ID, grouped_route};
     use crate::types::{
         ExternalMulticastIp, ExternalMulticastIpv4, ExternalMulticastIpv6,
-        MulticastSourceProtocol, UnicastAddrV4, UnicastAddrV6,
+        UnicastAddrV4, UnicastAddrV6,
     };
 
     #[test]
@@ -284,15 +368,13 @@ mod tests {
         let group = ExternalMulticastIp::new("225.3.3.3".parse().unwrap())
             .expect("valid mcast");
         let key = MulticastRouteKey::any_source(group).expect("ASM group");
-        let route = MulticastRoute::new(
-            key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        );
 
         // The caller batches notifications after updating the route table.
-        assert!(mrib.add_routes([route]).contains(&key));
-        assert!(mrib.remove_routes(&[key]).contains(&key));
+        assert!(mrib.add_routes([grouped_route(key)]).contains(&key));
+        assert!(
+            mrib.remove_group_routes(TEST_GROUP_ID, &[key])
+                .contains(&key)
+        );
         assert!(rx.try_recv().is_err());
 
         mrib.notify(MribChangeNotification::from(key));
@@ -359,30 +441,23 @@ mod tests {
         let group = ExternalMulticastIp::new("225.4.4.4".parse().unwrap())
             .expect("valid mcast");
         let key = MulticastRouteKey::any_source(group).expect("ASM group");
-        let route = MulticastRoute::new(
-            key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        );
-
-        mrib.add_routes([route]);
+        mrib.add_routes([grouped_route(key)]);
 
         let source = UnicastAddrV4::new(Ipv4Addr::new(10, 0, 0, 1))
             .expect("valid unicast");
         let group_v4 = ExternalMulticastIpv4::new(Ipv4Addr::new(225, 4, 4, 4))
             .expect("valid mcast");
         let key_sg = MulticastRouteKey::source_specific_v4(source, group_v4);
-        mrib.add_routes([MulticastRoute::new(
-            key_sg,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        )]);
+        mrib.add_routes([grouped_route(key_sg)]);
 
         assert_eq!(mrib.get_routes(None).len(), 2);
         assert!(mrib.get_route(&key).is_some());
         assert!(mrib.get_route(&key_sg).is_some());
 
-        assert!(mrib.remove_routes(&[key]).contains(&key));
+        assert!(
+            mrib.remove_group_routes(TEST_GROUP_ID, &[key])
+                .contains(&key)
+        );
         assert_eq!(mrib.get_routes(None).len(), 1);
         assert!(mrib.get_route(&key).is_none());
         assert!(mrib.get_route(&key_sg).is_some());
@@ -397,13 +472,7 @@ mod tests {
         let group = ExternalMulticastIp::new("ff0e::1".parse().unwrap())
             .expect("valid mcast");
         let key = MulticastRouteKey::any_source(group).expect("ASM group");
-        let route = MulticastRoute::new(
-            key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        );
-
-        mrib.add_routes([route]);
+        mrib.add_routes([grouped_route(key)]);
         assert!(mrib.get_route(&key).is_some());
 
         // IPv6 source-specific multicast route (S,G)
@@ -415,13 +484,7 @@ mod tests {
         ))
         .expect("valid mcast");
         let key_sg = MulticastRouteKey::source_specific_v6(source, group_v6);
-        let route_sg = MulticastRoute::new(
-            key_sg,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        );
-
-        mrib.add_routes([route_sg]);
+        mrib.add_routes([grouped_route(key_sg)]);
         assert_eq!(mrib.get_routes(None).len(), 2);
 
         let v6_routes = mrib.get_routes(Some(AddressFamily::Ipv6));
@@ -434,11 +497,7 @@ mod tests {
                 .expect("valid mcast"),
         )
         .expect("ASM group");
-        mrib.add_routes([MulticastRoute::new(
-            v4_key,
-            underlay_group(),
-            MulticastSourceProtocol::Static,
-        )]);
+        mrib.add_routes([grouped_route(v4_key)]);
         assert_eq!(mrib.get_routes(None).len(), 3);
         assert_eq!(mrib.get_routes(Some(AddressFamily::Ipv6)).len(), 2);
         let v4_routes = mrib.get_routes(Some(AddressFamily::Ipv4));
@@ -449,7 +508,7 @@ mod tests {
         assert!(v6_routes.contains_key(&key_sg));
 
         assert_eq!(
-            mrib.remove_routes(&[key, key_sg, v4_key]),
+            mrib.remove_group_routes(TEST_GROUP_ID, &[key, key_sg, v4_key]),
             BTreeSet::from([key, key_sg, v4_key])
         );
         assert_eq!(mrib.get_routes(None).len(), 0);

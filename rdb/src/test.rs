@@ -5,7 +5,10 @@
 //! Test utilities for rdb tests.
 
 #[cfg(test)]
-use crate::types::UnderlayMulticastIpv6;
+use crate::types::{
+    MulticastRoute, MulticastRouteKey, MulticastSourceProtocol,
+    UnderlayMulticastIpv6,
+};
 use crate::{Db, error::Error};
 use client_common::eprintln_nopipe;
 use slog::Logger;
@@ -19,6 +22,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) fn underlay_group() -> UnderlayMulticastIpv6 {
     UnderlayMulticastIpv6::new(Ipv6Addr::new(0xff04, 0, 0, 0, 0, 0, 0, 1))
         .expect("valid test underlay address")
+}
+
+#[cfg(test)]
+pub(crate) const TEST_GROUP_ID: uuid::Uuid = uuid::Uuid::from_u128(1);
+
+#[cfg(test)]
+pub(crate) fn grouped_route(key: MulticastRouteKey) -> MulticastRoute {
+    MulticastRoute::new(
+        key,
+        underlay_group(),
+        MulticastSourceProtocol::Static {
+            group_id: TEST_GROUP_ID,
+        },
+    )
 }
 
 /// A test database wrapper that automatically cleans up the database directory
