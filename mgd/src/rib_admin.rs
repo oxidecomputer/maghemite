@@ -69,10 +69,7 @@ pub async fn read_bestpath_fanout(
     ctx: RequestContext<Arc<HandlerContext>>,
 ) -> Result<HttpResponseOk<BestpathFanoutResponse>, HttpError> {
     let ctx = ctx.context();
-    let fanout = ctx
-        .db
-        .get_bestpath_fanout()
-        .map_err(|e| HttpError::for_internal_error(format!("{e}")))?;
+    let fanout = ctx.db.get_bestpath_fanout();
 
     Ok(HttpResponseOk(BestpathFanoutResponse { fanout }))
 }
