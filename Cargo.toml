@@ -157,11 +157,11 @@ derive_more = {version = "2.1.1", features = ["full"]}
 
 [workspace.dependencies.opte-ioctl]
 git = "https://github.com/oxidecomputer/opte"
-rev = "b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+rev = "00c03a5cd9419b76748bc395aca9bcf6c22781c4"
 
 [workspace.dependencies.oxide-vpc]
 git = "https://github.com/oxidecomputer/opte"
-rev = "b1fd305a4fdc6cb4a3131b162b2d2e1ed936bfe5"
+rev = "00c03a5cd9419b76748bc395aca9bcf6c22781c4"
 
 [workspace.dependencies.dpd-client]
 git = "https://github.com/oxidecomputer/dendrite"
